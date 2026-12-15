@@ -4,7 +4,10 @@ use crate::amqp_convert::{amqp_to_new_message, broker_to_amqp_message};
 use crate::cassette::{CassetteRecorder, ConnectionRecorder, FrameDir};
 use crate::management::handle_management_request;
 use crate::store::BrokerStore;
-use crate::wire::{EntityName, EntityTarget, LockToken, ReceiveMode, ServiceBusError, SubQueue};
+use crate::wire::{
+    EntityName, EntityTarget, LockToken, ReceiveMode, ServiceBusError, SubQueue,
+    subscription_storage_path,
+};
 use azbus_amqp::{
     AmqpError, AmqpMessage, Attach, Begin, CbsRequest, DeliveryState, Detach, Disposition,
     ErrorCondition, Flow, Frame, FrameType, MAX_FRAME_SIZE, Open, Performative, ProtocolHeader,
@@ -146,6 +149,9 @@ enum LinkKind {
     },
     QueueInbound {
         queue: EntityName,
+    },
+    TopicInbound {
+        topic: EntityName,
     },
     QueueOutbound {
         queue: EntityName,
@@ -441,31 +447,78 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                         })
                     }
                 },
+                Ok(false) => {
+                    if server_role == Role::Receiver
+                        && sub_queue == SubQueue::Main
+                        && broker
+                            .store
+                            .topic_exists(name.clone())
+                            .await
+                            .unwrap_or(false)
+                    {
+                        Ok(LinkKind::TopicInbound { topic: name })
+                    } else {
+                        Err(ServiceBusError::EntityNotFound(name.to_string()))
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+        Ok(EntityTarget::Subscription {
+            topic,
+            subscription,
+            sub_queue,
+        }) => match broker
+            .store
+            .subscription_exists(topic.clone(), subscription.clone())
+            .await
+        {
+            Ok(true) if server_role == Role::Sender => {
+                let mode = if client_attach.snd_settle_mode == Some(1) {
+                    ReceiveMode::ReceiveAndDelete
+                } else {
+                    ReceiveMode::PeekLock
+                };
+                Ok(LinkKind::QueueOutbound {
+                    queue: subscription_storage_path(&topic, &subscription),
+                    sub_queue,
+                    mode,
+                })
+            }
+            Ok(true) => Err(ServiceBusError::InvalidArgument(
+                "cannot attach sender link directly to a subscription".to_owned(),
+            )),
+            Ok(false) => Err(ServiceBusError::EntityNotFound(address.to_owned())),
+            Err(err) => Err(err),
+        },
+        Ok(EntityTarget::Management {
+            entity: Some(name),
+            sub_queue,
+        }) => {
+            let exists = match broker.store.receiver_entity_exists(name.clone()).await {
+                Ok(true) => Ok(true),
+                Ok(false) => broker.store.topic_exists(name.clone()).await,
+                Err(err) => Err(err),
+            };
+            match exists {
+                Ok(true) => match server_role {
+                    Role::Receiver => Ok(LinkKind::ManagementInbound {
+                        queue: name,
+                        sub_queue,
+                    }),
+                    Role::Sender => Ok(LinkKind::ManagementOutbound {
+                        reply_to: client_attach
+                            .target
+                            .as_ref()
+                            .and_then(|t| t.address.clone()),
+                        queued: VecDeque::new(),
+                    }),
+                },
                 Ok(false) => Err(ServiceBusError::EntityNotFound(name.to_string())),
                 Err(err) => Err(err),
             }
         }
-        Ok(EntityTarget::Management {
-            entity: Some(name),
-            sub_queue,
-        }) => match broker.store.queue_exists(name.clone()).await {
-            Ok(true) => match server_role {
-                Role::Receiver => Ok(LinkKind::ManagementInbound {
-                    queue: name,
-                    sub_queue,
-                }),
-                Role::Sender => Ok(LinkKind::ManagementOutbound {
-                    reply_to: client_attach
-                        .target
-                        .as_ref()
-                        .and_then(|t| t.address.clone()),
-                    queued: VecDeque::new(),
-                }),
-            },
-            Ok(false) => Err(ServiceBusError::EntityNotFound(name.to_string())),
-            Err(err) => Err(err),
-        },
-        Ok(EntityTarget::Management { entity: None, .. } | EntityTarget::Subscription { .. }) => {
+        Ok(EntityTarget::Management { entity: None, .. }) => {
             Err(ServiceBusError::EntityNotFound(address.to_owned()))
         }
         Err(err) => Err(err),
@@ -696,6 +749,20 @@ async fn handle_transfer<S: AsyncWrite + Unpin>(
                 AmqpMessage::decode_transfer_payload(completed.message_format, &completed.payload)?;
             let domain_msgs = messages.iter().map(amqp_to_new_message).collect();
             match broker.store.enqueue(queue, domain_msgs).await {
+                Ok(_) => {
+                    broker.notify_waiters();
+                    DeliveryState::Accepted
+                }
+                Err(err) => DeliveryState::Rejected {
+                    error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
+                },
+            }
+        }
+        LinkKind::TopicInbound { topic } => {
+            let messages =
+                AmqpMessage::decode_transfer_payload(completed.message_format, &completed.payload)?;
+            let domain_msgs = messages.iter().map(amqp_to_new_message).collect();
+            match broker.store.publish_to_topic(topic, domain_msgs).await {
                 Ok(_) => {
                     broker.notify_waiters();
                     DeliveryState::Accepted

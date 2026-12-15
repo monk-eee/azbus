@@ -86,4 +86,33 @@ var dlqMsg = await dlqReceiver.ReceiveMessageAsync(TimeSpan.FromSeconds(5))
 if (dlqMsg.Body.ToString() != "batch-item-1" || dlqMsg.DeadLetterReason != "PoisonOrder")
     throw new InvalidOperationException($"Unexpected DLQ msg: {dlqMsg.Body} / {dlqMsg.DeadLetterReason}");
 
-Console.WriteLine("DOTNET_SDK_SPIKE_OK: single + batch + peek + renew + complete + dead-letter + defer/receive-deferred + schedule/cancel + DLQ passed");
+// 7. Topic fan-out + SQL-92 filter & action verification (`events` -> `all` and `urgent`).
+await using var topicSender = client.CreateSender("events");
+var urgentEvt = new ServiceBusMessage("topic-urgent") { MessageId = "evt-1" };
+urgentEvt.ApplicationProperties["region"] = "apac";
+urgentEvt.ApplicationProperties["priority"] = 5;
+var lowEvt = new ServiceBusMessage("topic-low") { MessageId = "evt-2" };
+lowEvt.ApplicationProperties["region"] = "emea";
+lowEvt.ApplicationProperties["priority"] = 1;
+await topicSender.SendMessageAsync(urgentEvt);
+await topicSender.SendMessageAsync(lowEvt);
+
+await using var urgentSub = client.CreateReceiver("events", "urgent");
+var uMsg = await urgentSub.ReceiveMessageAsync(TimeSpan.FromSeconds(5))
+    ?? throw new InvalidOperationException("Expected urgent subscription message");
+if (uMsg.Body.ToString() != "topic-urgent" || !Equals(uMsg.ApplicationProperties["processed_by"], "urgent-sub"))
+    throw new InvalidOperationException($"Unexpected urgent sub msg: {uMsg.Body}");
+await urgentSub.CompleteMessageAsync(uMsg);
+
+await using var allSub = client.CreateReceiver("events", "all", new ServiceBusReceiverOptions
+{
+    ReceiveMode = ServiceBusReceiveMode.ReceiveAndDelete,
+});
+var a1 = await allSub.ReceiveMessageAsync(TimeSpan.FromSeconds(5))
+    ?? throw new InvalidOperationException("Expected all sub msg 1");
+var a2 = await allSub.ReceiveMessageAsync(TimeSpan.FromSeconds(5))
+    ?? throw new InvalidOperationException("Expected all sub msg 2");
+if (a1.Body.ToString() != "topic-urgent" || a2.Body.ToString() != "topic-low")
+    throw new InvalidOperationException("Unexpected all subscription messages");
+
+Console.WriteLine("DOTNET_SDK_SPIKE_OK: queue + $management + topics/subscriptions/SQL-92 filter+action passed");

@@ -143,7 +143,15 @@ impl EntityTarget {
                 } else {
                     (prefix, SubQueue::Main)
                 };
-            let entity = EntityName::parse(entity_raw)?;
+            let entity = if let Some((topic_raw, sub_raw)) =
+                split_once_ignore_case(entity_raw, "/subscriptions/")
+            {
+                let topic = EntityName::parse(topic_raw)?;
+                let sub = EntityName::parse(sub_raw)?;
+                subscription_storage_path(&topic, &sub)
+            } else {
+                EntityName::parse(entity_raw)?
+            };
             return Ok(Self::Management {
                 entity: Some(entity),
                 sub_queue,
@@ -261,6 +269,105 @@ pub enum ReceiveMode {
     PeekLock,
     /// Remove from the queue immediately upon delivery.
     ReceiveAndDelete,
+}
+
+/// Canonical internal `entity_path` key for a topic subscription in SQLite.
+pub fn subscription_storage_path(topic: &EntityName, subscription: &EntityName) -> EntityName {
+    EntityName(format!(
+        "{}/subscriptions/{}",
+        topic.as_str(),
+        subscription.as_str()
+    ))
+}
+
+/// Topic configuration metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicConfig {
+    pub name: EntityName,
+    pub default_ttl_ms: u64,
+}
+
+impl TopicConfig {
+    pub fn new(name: EntityName) -> Self {
+        Self {
+            name,
+            default_ttl_ms: DEFAULT_MESSAGE_TTL_MS,
+        }
+    }
+}
+
+/// Subscription configuration metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionConfig {
+    pub topic: EntityName,
+    pub name: EntityName,
+    pub lock_duration_ms: u64,
+    pub max_delivery_count: u32,
+    pub default_ttl_ms: u64,
+    pub dead_letter_on_expiration: bool,
+    pub dead_letter_on_filter_exception: bool,
+}
+
+impl SubscriptionConfig {
+    pub fn new(topic: EntityName, name: EntityName) -> Self {
+        Self {
+            topic,
+            name,
+            lock_duration_ms: DEFAULT_LOCK_DURATION_MS,
+            max_delivery_count: DEFAULT_MAX_DELIVERY_COUNT,
+            default_ttl_ms: DEFAULT_MESSAGE_TTL_MS,
+            dead_letter_on_expiration: false,
+            dead_letter_on_filter_exception: true,
+        }
+    }
+
+    pub fn storage_path(&self) -> EntityName {
+        subscription_storage_path(&self.topic, &self.name)
+    }
+}
+
+/// Serializable subscription rule filter specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RuleFilterSpec {
+    True,
+    False,
+    Sql { expression: String },
+    Correlation(CorrelationFilterSpec),
+}
+
+/// Serializable exact-match correlation filter specification.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct CorrelationFilterSpec {
+    pub content_type: Option<String>,
+    pub correlation_id: Option<String>,
+    pub message_id: Option<String>,
+    pub reply_to: Option<String>,
+    pub reply_to_session_id: Option<String>,
+    pub session_id: Option<String>,
+    pub subject: Option<String>,
+    pub to: Option<String>,
+    #[serde(default)]
+    pub properties: BTreeMap<String, PropertyValue>,
+}
+
+/// Subscription rule definition (name + filter + optional SQL action).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuleConfig {
+    pub name: String,
+    pub filter: RuleFilterSpec,
+    pub action_sql: Option<String>,
+}
+
+impl RuleConfig {
+    /// Default catch-all `$Default` rule (`1=1`).
+    pub fn default_rule() -> Self {
+        Self {
+            name: "$Default".to_owned(),
+            filter: RuleFilterSpec::True,
+            action_sql: None,
+        }
+    }
 }
 
 /// Queue configuration metadata.

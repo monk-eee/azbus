@@ -2,13 +2,15 @@
 
 use crate::store::BrokerStore;
 use crate::wire::{
-    DEFAULT_LOCK_DURATION_MS, DEFAULT_MAX_DELIVERY_COUNT, DEFAULT_MESSAGE_TTL_MS, EntityName,
-    QueueConfig,
+    CorrelationFilterSpec, DEFAULT_LOCK_DURATION_MS, DEFAULT_MAX_DELIVERY_COUNT,
+    DEFAULT_MESSAGE_TTL_MS, EntityName, PropertyValue, QueueConfig, RuleConfig, RuleFilterSpec,
+    SubscriptionConfig, TopicConfig,
 };
 use azuniverse_clock::parse_duration;
 use azuniverse_seed::{DEFAULT_MAX_SEED_FILE_BYTES, load_seed_file, parse_seed_str};
 use ohno::{AppError, IntoAppError as _};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Top-level `azbus.toml` seed document.
@@ -19,6 +21,8 @@ pub struct SeedDocument {
     pub namespace: Option<NamespaceSeed>,
     #[serde(default)]
     pub queues: Vec<QueueSeed>,
+    #[serde(default)]
+    pub topics: Vec<TopicSeed>,
 }
 
 /// Optional `[namespace]` metadata in `azbus.toml`.
@@ -38,6 +42,62 @@ pub struct QueueSeed {
     pub default_message_ttl: Option<String>,
     #[serde(default)]
     pub dead_lettering_on_message_expiration: bool,
+}
+
+/// One `[[topics]]` entry in `azbus.toml`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TopicSeed {
+    pub name: String,
+    pub default_message_ttl: Option<String>,
+    #[serde(default)]
+    pub subscriptions: Vec<SubscriptionSeed>,
+}
+
+/// One `[[topics.subscriptions]]` entry in `azbus.toml`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionSeed {
+    pub name: String,
+    pub lock_duration: Option<String>,
+    pub max_delivery_count: Option<u32>,
+    pub default_message_ttl: Option<String>,
+    #[serde(default)]
+    pub dead_lettering_on_message_expiration: bool,
+    #[serde(default = "default_true")]
+    pub dead_lettering_on_filter_evaluation_exceptions: bool,
+    #[serde(default)]
+    pub rules: Vec<RuleSeed>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// One `[[topics.subscriptions.rules]]` entry in `azbus.toml`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleSeed {
+    pub name: String,
+    pub sql_filter: Option<String>,
+    pub sql_action: Option<String>,
+    pub correlation_filter: Option<CorrelationSeed>,
+}
+
+/// Optional `correlation_filter` table inside a seeded rule.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorrelationSeed {
+    pub content_type: Option<String>,
+    pub correlation_id: Option<String>,
+    pub message_id: Option<String>,
+    pub reply_to: Option<String>,
+    pub reply_to_session_id: Option<String>,
+    pub session_id: Option<String>,
+    pub subject: Option<String>,
+    pub to: Option<String>,
+    #[serde(default)]
+    pub properties: BTreeMap<String, String>,
 }
 
 impl QueueSeed {
@@ -110,7 +170,98 @@ async fn apply_seed_document(store: &BrokerStore, doc: &SeedDocument) -> Result<
             .await
             .into_app_err("failed to apply seeded queue")?;
     }
-    Ok(configs.len())
+
+    let mut total = configs.len();
+    for topic_seed in &doc.topics {
+        let topic_name =
+            EntityName::parse(&topic_seed.name).into_app_err("invalid topic name in seed file")?;
+        let topic_ttl = match &topic_seed.default_message_ttl {
+            Some(raw) => duration_ms(raw, "default_message_ttl")?,
+            None => DEFAULT_MESSAGE_TTL_MS,
+        };
+        store
+            .ensure_topic(TopicConfig {
+                name: topic_name.clone(),
+                default_ttl_ms: topic_ttl,
+            })
+            .await
+            .into_app_err("failed to apply seeded topic")?;
+        total += 1;
+
+        for sub_seed in &topic_seed.subscriptions {
+            let sub_name = EntityName::parse(&sub_seed.name)
+                .into_app_err("invalid subscription name in seed file")?;
+            let lock_duration_ms = match &sub_seed.lock_duration {
+                Some(raw) => duration_ms(raw, "lock_duration")?,
+                None => DEFAULT_LOCK_DURATION_MS,
+            };
+            let sub_ttl = match &sub_seed.default_message_ttl {
+                Some(raw) => duration_ms(raw, "default_message_ttl")?,
+                None => topic_ttl,
+            };
+            let with_default = sub_seed.rules.is_empty();
+            store
+                .ensure_subscription(
+                    SubscriptionConfig {
+                        topic: topic_name.clone(),
+                        name: sub_name.clone(),
+                        lock_duration_ms,
+                        max_delivery_count: sub_seed
+                            .max_delivery_count
+                            .unwrap_or(DEFAULT_MAX_DELIVERY_COUNT),
+                        default_ttl_ms: sub_ttl,
+                        dead_letter_on_expiration: sub_seed.dead_lettering_on_message_expiration,
+                        dead_letter_on_filter_exception: sub_seed
+                            .dead_lettering_on_filter_evaluation_exceptions,
+                    },
+                    with_default,
+                )
+                .await
+                .into_app_err("failed to apply seeded subscription")?;
+            total += 1;
+
+            for rule_seed in &sub_seed.rules {
+                let filter = if let Some(sql) = &rule_seed.sql_filter {
+                    RuleFilterSpec::Sql {
+                        expression: sql.clone(),
+                    }
+                } else if let Some(corr) = &rule_seed.correlation_filter {
+                    let props = corr
+                        .properties
+                        .iter()
+                        .map(|(k, v)| (k.clone(), PropertyValue::String(v.clone())))
+                        .collect();
+                    RuleFilterSpec::Correlation(CorrelationFilterSpec {
+                        content_type: corr.content_type.clone(),
+                        correlation_id: corr.correlation_id.clone(),
+                        message_id: corr.message_id.clone(),
+                        reply_to: corr.reply_to.clone(),
+                        reply_to_session_id: corr.reply_to_session_id.clone(),
+                        session_id: corr.session_id.clone(),
+                        subject: corr.subject.clone(),
+                        to: corr.to.clone(),
+                        properties: props,
+                    })
+                } else {
+                    RuleFilterSpec::True
+                };
+                store
+                    .upsert_rule(
+                        topic_name.clone(),
+                        sub_name.clone(),
+                        RuleConfig {
+                            name: rule_seed.name.clone(),
+                            filter,
+                            action_sql: rule_seed.sql_action.clone(),
+                        },
+                    )
+                    .await
+                    .into_app_err("failed to apply seeded subscription rule")?;
+            }
+        }
+    }
+
+    Ok(total)
 }
 
 #[cfg(test)]

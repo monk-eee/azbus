@@ -7,7 +7,9 @@ pub mod cli;
 pub mod filter;
 pub mod management;
 pub mod seed;
+pub mod sql_filter;
 pub mod store;
+pub mod store_topics;
 pub mod wire;
 
 use crate::amqp_conn::{BrokerState, serve_connection};

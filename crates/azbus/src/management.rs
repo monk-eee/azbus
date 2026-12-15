@@ -341,7 +341,20 @@ async fn handle_schedule(
         to_enqueue.push(domain);
     }
 
-    match broker.store.enqueue(queue.clone(), to_enqueue).await {
+    let enqueue_res = if broker
+        .store
+        .topic_exists(queue.clone())
+        .await
+        .unwrap_or(false)
+    {
+        broker
+            .store
+            .publish_to_topic(queue.clone(), to_enqueue)
+            .await
+    } else {
+        broker.store.enqueue(queue.clone(), to_enqueue).await
+    };
+    match enqueue_res {
         Ok(seqs) => {
             broker.notify_waiters();
             let seq_values: Vec<Value> = seqs.into_iter().map(|s| Value::Long(s.0)).collect();

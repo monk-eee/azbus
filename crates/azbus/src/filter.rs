@@ -1,12 +1,12 @@
 //! Azure Service Bus subscription rule filters and rule actions.
-//!
-//! Supports `True`, `False`, and `Correlation` filters now; the full SQL-92
-//! `SqlFilter` and `SqlRuleAction` AST parser/evaluator lands in `v0.2.0`
-//! ([ADR-0008](../../docs/adr.d/0008-atompub-filters-and-conformance.md)).
 
-use crate::wire::{BrokerMessage, PropertyValue};
+use crate::sql_filter::{
+    SqlError, apply_sql_action, eval_sql_filter, parse_sql_action, parse_sql_filter,
+};
+use crate::wire::{
+    BrokerMessage, CorrelationFilterSpec, NewMessage, PropertyValue, RuleConfig, RuleFilterSpec,
+};
 use std::collections::BTreeMap;
-use std::fmt;
 
 /// Subscription rule filter definition.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,7 +17,7 @@ pub enum RuleFilter {
     False,
     /// Matches exact system and/or custom application properties.
     Correlation(CorrelationFilter),
-    /// Azure Service Bus SQL-92 filter expression (evaluated in `v0.2.0`).
+    /// Azure Service Bus SQL-92 filter expression.
     Sql(String),
 }
 
@@ -53,6 +53,22 @@ impl CorrelationFilter {
     }
 }
 
+/// Returns `true` when `spec` matches inbound message `message`.
+pub fn matches_correlation_spec(spec: &CorrelationFilterSpec, message: &NewMessage) -> bool {
+    matches_opt(&spec.content_type, &message.content_type)
+        && matches_opt(&spec.correlation_id, &message.correlation_id)
+        && matches_opt(&spec.message_id, &message.message_id)
+        && matches_opt(&spec.reply_to, &message.reply_to)
+        && matches_opt(&spec.reply_to_session_id, &message.reply_to_session_id)
+        && matches_opt(&spec.session_id, &message.session_id)
+        && matches_opt(&spec.subject, &message.subject)
+        && matches_opt(&spec.to, &message.to)
+        && spec
+            .properties
+            .iter()
+            .all(|(key, expected)| message.application_properties.get(key) == Some(expected))
+}
+
 fn matches_opt(expected: &Option<String>, actual: &Option<String>) -> bool {
     match expected {
         None => true,
@@ -60,43 +76,66 @@ fn matches_opt(expected: &Option<String>, actual: &Option<String>) -> bool {
     }
 }
 
-/// Filter evaluation error.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FilterError {
-    /// SQL-92 evaluation is not yet implemented for this expression.
-    UnsupportedSql(String),
-}
-
-impl fmt::Display for FilterError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnsupportedSql(expr) => {
-                write!(
-                    f,
-                    "SQL-92 filter expression `{expr}` is not yet supported in v0.1.0"
-                )
-            }
+/// Evaluates `rule` against a cloned inbound message, applying `rule.action_sql` if matched.
+///
+/// # Errors
+///
+/// Returns [`SqlError`] if SQL filter or rule-action parsing/evaluation fails.
+pub fn evaluate_rule(
+    rule: &RuleConfig,
+    inbound: &NewMessage,
+) -> Result<Option<NewMessage>, SqlError> {
+    let matched = match &rule.filter {
+        RuleFilterSpec::True => true,
+        RuleFilterSpec::False => false,
+        RuleFilterSpec::Correlation(corr) => matches_correlation_spec(corr, inbound),
+        RuleFilterSpec::Sql { expression } => {
+            let ast = parse_sql_filter(expression)?;
+            eval_sql_filter(&ast, inbound)?
         }
+    };
+    if !matched {
+        return Ok(None);
     }
+    let mut out = inbound.clone();
+    if let Some(action_sql) = &rule.action_sql
+        && !action_sql.trim().is_empty()
+    {
+        let stmts = parse_sql_action(action_sql)?;
+        apply_sql_action(&stmts, &mut out)?;
+    }
+    Ok(Some(out))
 }
-
-impl std::error::Error for FilterError {}
 
 /// Evaluates `filter` against `message`.
 ///
 /// # Errors
 ///
-/// Returns [`FilterError`] if the expression cannot be evaluated.
-pub fn evaluate_filter(filter: &RuleFilter, message: &BrokerMessage) -> Result<bool, FilterError> {
+/// Returns [`SqlError`] if the expression cannot be evaluated.
+pub fn evaluate_filter(filter: &RuleFilter, message: &BrokerMessage) -> Result<bool, SqlError> {
     match filter {
         RuleFilter::True => Ok(true),
         RuleFilter::False => Ok(false),
         RuleFilter::Correlation(corr) => Ok(corr.matches(message)),
-        RuleFilter::Sql(expr) => match expr.trim() {
-            "1=1" | "1 = 1" => Ok(true),
-            "1=0" | "1 = 0" => Ok(false),
-            other => Err(FilterError::UnsupportedSql(other.to_owned())),
-        },
+        RuleFilter::Sql(expr) => {
+            let ast = parse_sql_filter(expr)?;
+            let probe = NewMessage {
+                message_id: message.message_id.clone(),
+                correlation_id: message.correlation_id.clone(),
+                session_id: message.session_id.clone(),
+                partition_key: message.partition_key.clone(),
+                content_type: message.content_type.clone(),
+                subject: message.subject.clone(),
+                to: message.to.clone(),
+                reply_to: message.reply_to.clone(),
+                reply_to_session_id: message.reply_to_session_id.clone(),
+                ttl_ms: None,
+                scheduled_enqueue_ms: message.scheduled_enqueue_ms,
+                application_properties: message.application_properties.clone(),
+                body: Vec::new(),
+            };
+            eval_sql_filter(&ast, &probe)
+        }
     }
 }
 
