@@ -1,0 +1,48 @@
+# Releases and packaging
+
+Azbus ships native binaries for six targets, a non-root Azure Linux OCI image,
+a Homebrew formula (`azbus.rb`), `cargo-binstall` metadata, and two crates on
+crates.io (`azbus-amqp` and `azbus`).
+
+## Release targets
+
+| Platform | Target triple | Archive |
+| --- | --- | --- |
+| Linux x64 (glibc) | `x86_64-unknown-linux-gnu` | `azbus-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 (glibc) | `aarch64-unknown-linux-gnu` | `azbus-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS Intel | `x86_64-apple-darwin` | `azbus-<version>-x86_64-apple-darwin.tar.gz` |
+| macOS Apple Silicon | `aarch64-apple-darwin` | `azbus-<version>-aarch64-apple-darwin.tar.gz` |
+| Windows x64 | `x86_64-pc-windows-msvc` | `azbus-<version>-x86_64-pc-windows-msvc.zip` |
+| Windows ARM64 | `aarch64-pc-windows-msvc` | `azbus-<version>-aarch64-pc-windows-msvc.zip` |
+
+Linux binaries target `gnu` because `seismograph` (required by `arty`) calls
+`libc::backtrace` ([ADR-0004](adr.d/0004-oxidizer-and-arty-runtime.md)).
+
+## Verifying a GitHub release
+
+Every tagged release includes `SHA256SUMS`, an SPDX 2.3 Cargo SBOM
+(`azbus-<version>-cargo.spdx.json`), `azbus.rb`, and signed GitHub build
+provenance attestations:
+
+```sh
+sha256sum --check SHA256SUMS --ignore-missing
+gh attestation verify azbus-<version>-x86_64-unknown-linux-gnu.tar.gz --repo monk-eee/azbus
+```
+
+## Container image
+
+Build locally with the pinned multi-stage [Dockerfile](../Dockerfile)
+(`mcr.microsoft.com/azurelinux/distroless/base:3.0`, non-root user `65532`):
+
+```sh
+docker build -t azbus:local .
+docker run --rm -p 127.0.0.1:10040:10040 -p 127.0.0.1:10042:10042 azbus:local \
+  serve --bind 0.0.0.0 --in-memory --queue orders
+```
+
+## Cutting a release
+
+1. Add a curated `## [X.Y.Z] - YYYY-MM-DD` section to [CHANGELOG.md](../CHANGELOG.md).
+2. Preview the release pipeline via **Actions -> Release -> Run workflow** (`workflow_dispatch`) to build all 6 archives, verify the SPDX SBOM and `SHA256SUMS`, and generate `azbus.rb` without publishing.
+3. Push tag `vX.Y.Z` to trigger [release.yml](../.github/workflows/release.yml) and publish the signed GitHub Release.
+4. Run [publish-crates.yml](../.github/workflows/publish-crates.yml) (`dry_run: true` first, then `dry_run: false`) to publish `azbus-amqp` (Stage 1) and `azbus` (Stage 2) to crates.io.

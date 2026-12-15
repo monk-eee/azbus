@@ -1,0 +1,199 @@
+name: Publish crates
+
+on:
+  workflow_dispatch:
+    inputs:
+      auth_mode:
+        description: 'Authentication mode (oidc after 0.1.0 exists; bootstrap_token for initial 0.1.0)'
+        type: choice
+        default: oidc
+        options:
+          - oidc
+          - bootstrap_token
+      dry_run:
+        description: 'Verify archives and run dry-run without uploading to crates.io'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-crates-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  audits:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: python scripts/audit-docs.py
+      - run: python scripts/audit-file-size.py
+      - run: python scripts/audit-packages.py
+      - run: python -m unittest discover -s scripts -p "test_*.py"
+      - run: python -m unittest discover -s packaging -p "test_*.py"
+
+  verify:
+    needs: [audits]
+    uses: ./.github/workflows/rust.yml
+
+  publish:
+    needs: [verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - name: Authenticate with crates.io via GitHub OIDC
+        id: oidc_auth
+        if: ${{ !inputs.dry_run && inputs.auth_mode == 'oidc' }}
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9
+      - name: Publish or dry-run workspace packages in dependency order
+        shell: bash
+        env:
+          AUTH_MODE: ${{ inputs.auth_mode }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          OIDC_TOKEN: ${{ steps.oidc_auth.outputs.token }}
+          BOOTSTRAP_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          version=$(python3 packaging/release.py version)
+          echo "Workspace version: $version (dry_run=$DRY_RUN, auth_mode=$AUTH_MODE)"
+
+          if [[ "$DRY_RUN" != "true" ]]; then
+            if [[ "$AUTH_MODE" == "oidc" ]]; then
+              if [[ -z "$OIDC_TOKEN" ]]; then
+                echo "::error::OIDC token exchange returned an empty token"
+                exit 1
+              fi
+              export CARGO_REGISTRY_TOKEN="$OIDC_TOKEN"
+            else
+              if [[ -z "$BOOTSTRAP_TOKEN" ]]; then
+                echo "::error::secrets.CARGO_REGISTRY_TOKEN is empty; configure a scoped token in the release environment for the initial 0.1.0 bootstrap"
+                exit 1
+              fi
+              export CARGO_REGISTRY_TOKEN="$BOOTSTRAP_TOKEN"
+            fi
+          fi
+
+          stage1=(azbus-amqp)
+          stage2=(azbus)
+
+          is_indexed() {
+            local crate="$1"
+            local ver="$2"
+            local p1="${crate:0:2}"
+            local p2="${crate:2:2}"
+            local url="https://index.crates.io/${p1}/${p2}/${crate}"
+            curl -sfSL -A "azbus-release (https://github.com/monk-eee/azbus)" "$url" \
+              | grep -Fq "\"vers\":\"${ver}\""
+          }
+
+          wait_until_indexed() {
+            local crate="$1"
+            local ver="$2"
+            for _ in $(seq 1 30); do
+              if is_indexed "$crate" "$ver"; then
+                echo "Indexed on crates.io: ${crate}@${ver}"
+                return 0
+              fi
+              sleep 5
+            done
+            echo "::error::Timed out waiting for ${crate}@${ver} to appear in crates.io sparse index"
+            exit 1
+          }
+
+          verify_archive_list() {
+            local crate="$1"
+            local listing
+            listing=$(cargo package -p "$crate" --locked --no-verify --list)
+            for required in README.md LICENSE-MIT LICENSE-APACHE; do
+              if ! grep -Fxq "$required" <<<"$listing"; then
+                echo "::error::${crate} archive is missing ${required}"
+                exit 1
+              fi
+            done
+          }
+
+          publish_crate() {
+            local crate="$1"
+            local ver="$2"
+            local max_attempts=6
+            local attempt=1
+            local log_file
+            log_file=$(mktemp)
+
+            while (( attempt <= max_attempts )); do
+              if is_indexed "$crate" "$ver"; then
+                echo "Skipping ${crate}@${ver}: already present on crates.io"
+                rm -f "$log_file"
+                return 0
+              fi
+              echo "Publishing ${crate}@${ver} (attempt ${attempt}/${max_attempts})"
+              if cargo publish -p "$crate" --registry crates-io --locked >"$log_file" 2>&1; then
+                cat "$log_file"
+                rm -f "$log_file"
+                return 0
+              fi
+              cat "$log_file"
+              if ! grep -Eqi 'status 429|Too Many Requests|rate limit' "$log_file"; then
+                echo "::error::Non-rate-limit publish failure for ${crate}@${ver}"
+                rm -f "$log_file"
+                return 1
+              fi
+              if (( attempt == max_attempts )); then
+                echo "::error::Exhausted ${max_attempts} rate-limit retry attempts for ${crate}@${ver}"
+                rm -f "$log_file"
+                return 1
+              fi
+              sleep $((30 * attempt))
+              attempt=$((attempt + 1))
+            done
+            rm -f "$log_file"
+          }
+
+          run_stage() {
+            local stage_name="$1"
+            shift
+            local crates=("$@")
+            echo "=== ${stage_name} ==="
+            for crate in "${crates[@]}"; do
+              verify_archive_list "$crate"
+              if is_indexed "$crate" "$version"; then
+                echo "Skipping ${crate}@${version}: already present on crates.io"
+                continue
+              fi
+              if [[ "$DRY_RUN" == "true" ]]; then
+                if [[ "$stage_name" == "Stage 1" ]]; then
+                  cargo publish -p "$crate" --registry crates-io --dry-run --locked
+                else
+                  echo "Archive verified for ${crate}@${version} (skipping dry-run until Stage 1 is indexed)"
+                fi
+              else
+                publish_crate "$crate" "$version"
+              fi
+            done
+
+            if [[ "$DRY_RUN" != "true" ]]; then
+              for crate in "${crates[@]}"; do
+                wait_until_indexed "$crate" "$version"
+              done
+            fi
+          }
+
+          run_stage "Stage 1" "${stage1[@]}"
+          run_stage "Stage 2" "${stage2[@]}"
