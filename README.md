@@ -13,7 +13,7 @@ Run official Azure Service Bus SDKs (.NET, Python, JavaScript, Java, and Go) loc
 ## Status
 
 **Active `v0.1.0` build-out (`v0.1.0-dev`).**
-The two-crate Rust workspace (`azbus-amqp` and `azbus`) runs on published `azuniverse-*` `=0.2.1` crates and the Microsoft Oxidizer/`arty` runtime. Queue operations implemented and verified against the unmodified `.NET` `Azure.Messaging.ServiceBus@7.20.1` SDK over `127.0.0.1:10040` (`UseDevelopmentEmulator=true`): SASL (`MSSBCBS`, `PLAIN`, `ANONYMOUS`), `$cbs` `put-token`, single & `0x80013700` batch send, `PeekLock`/`ReceiveAndDelete` receive, `Complete`/`Abandon`/`DeadLetter`, `$deadletterqueue`, `<queue>/$management` (`peek-message`, `renew-lock`, `update-disposition`, `defer` + `receive-by-sequence-number`, `schedule-message`, `cancel-scheduled-message`), SQLite WAL persistence with `TestClock` lock/TTL/schedule transitions, idempotent `--seed azbus.toml`, and `status`/`doctor`/`reset --yes`/`env` CLI commands.
+The two-crate Rust workspace (`azbus-amqp` and `azbus`) runs on published `azuniverse-*` `=0.2.1` crates and the Microsoft Oxidizer/`arty` runtime. All five official Azure Service Bus SDKs (`.NET`, `Python`, `JavaScript`, `Java`, and `Go`) pass the `v0.1.0` queue contract in CI (`sdk-matrix.yml`) over `127.0.0.1:10040` (`UseDevelopmentEmulator=true`): SASL (`MSSBCBS`, `PLAIN`, `ANONYMOUS`), `$cbs` `put-token`, single & `0x80013700` batch send, `PeekLock`/`ReceiveAndDelete` receive, `Complete`/`Abandon`/`DeadLetter`, `$deadletterqueue`, `<queue>/$management` (`peek-message`, `renew-lock`, `update-disposition`, `defer` + `receive-by-sequence-number`, `schedule-message`, `cancel-scheduled-message`), SQLite WAL persistence with `TestClock` lock/TTL/schedule transitions, idempotent `--seed azbus.toml`, sanitized AMQP wire cassettes (`--record-dir`, offline replay in `cargo test`), and `status`/`doctor`/`reset --yes`/`env` CLI commands.
 
 ## Quick start
 
@@ -76,6 +76,8 @@ uv run scripts/test_audits.py
 | --- | --- |
 | [Product specification](docs/specs/azbus.md) | Target scope (`v0.1.0`–`v0.5.0+`), AMQP/AtomPub/SQL-92 design, schema, and port contract |
 | [Architecture decision records](docs/adr.d/README.md) | Design choices, alternatives, and verification criteria |
+| [SDK matrix probes](tests/sdk/README.md) | Official `.NET`, `Python`, `JavaScript`, `Java`, and `Go` verification suites |
+| [AMQP wire cassettes](tests/cassettes/README.md) | Sanitized AMQP 1.0 transcripts replayed offline in `cargo test` (ADR-0009) |
 | [Onboarding](ONBOARDING.md) | Mental model, workspace layering, and getting started |
 | [Contributing](CONTRIBUTING.md) | Validation commands, DCO sign-off, and PR discipline |
 | [Agent instructions](AGENTS.md) | Rust, safety, and Oxidizer/`arty` engineering rules |

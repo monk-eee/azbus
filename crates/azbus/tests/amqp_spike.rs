@@ -63,6 +63,8 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             amqp_port: 0,
             http_port: 0,
             initial_queues: vec![EntityName::parse("orders").expect("orders")],
+            record_dir: None,
+            record_sdk: None,
         };
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let server = start_server(&options, clock).await.expect("start server");

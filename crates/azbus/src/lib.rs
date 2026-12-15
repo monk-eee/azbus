@@ -2,6 +2,7 @@
 
 pub mod amqp_conn;
 pub mod amqp_convert;
+pub mod cassette;
 pub mod cli;
 pub mod filter;
 pub mod management;
@@ -10,6 +11,7 @@ pub mod store;
 pub mod wire;
 
 use crate::amqp_conn::{BrokerState, serve_connection};
+use crate::cassette::CassetteRecorder;
 use crate::store::BrokerStore;
 use crate::wire::{EntityName, QueueConfig};
 use azuniverse_clock::{Clock, SystemClock};
@@ -19,6 +21,7 @@ use azuniverse_runtime::{
 use azuniverse_store::{DiskLayout, Location};
 use ohno::{AppError, IntoAppError as _};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -37,6 +40,8 @@ pub struct ServerOptions {
     pub amqp_port: u16,
     pub http_port: u16,
     pub initial_queues: Vec<EntityName>,
+    pub record_dir: Option<PathBuf>,
+    pub record_sdk: Option<String>,
 }
 
 /// Running Azbus listeners (used by both `azbus serve` and integration tests).
@@ -55,6 +60,9 @@ impl RunningServer {
         self.shutdown.trigger();
         let _ = self.amqp_task.await;
         let _ = self.admin_task.await;
+        if let Some(rec) = &self.broker.recorder {
+            let _ = rec.flush();
+        }
     }
 }
 
@@ -91,7 +99,28 @@ pub async fn start_server(
             .into_app_err("failed to create initial queue")?;
     }
 
-    let broker = BrokerState::new(store, "azbus-local");
+    let mut broker = BrokerState::new(store.clone(), "azbus-local");
+    if let Some(dir) = &options.record_dir {
+        let queue_names: Vec<String> = store
+            .list_queues()
+            .await
+            .into_app_err("failed to list queues for cassette metadata")?
+            .into_iter()
+            .map(|q| q.as_str().to_owned())
+            .collect();
+        let sdk = options
+            .record_sdk
+            .clone()
+            .unwrap_or_else(|| "unknown-sdk".to_owned());
+        let recorder = Arc::new(CassetteRecorder::new(
+            dir.clone(),
+            sdk,
+            "Sanitized AMQP 1.0 wire recording captured by azbus --record-dir",
+            clock.now_millis(),
+            queue_names,
+        ));
+        broker = broker.with_recorder(recorder);
+    }
     let shutdown = Shutdown::new();
 
     // Bind AMQP 1.0 listener.

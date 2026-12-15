@@ -59,6 +59,12 @@ struct ServeCmd {
     /// Pre-create one or more queues at startup (repeatable).
     #[arg(long = "queue", value_name = "NAME")]
     queues: Vec<String>,
+    /// Record sanitized AMQP 1.0 wire cassettes into this directory (loopback dev/testing).
+    #[arg(long, value_name = "DIR")]
+    record_dir: Option<PathBuf>,
+    /// Optional SDK label stored in recorded cassette metadata (e.g. `dotnet-7.20.1`).
+    #[arg(long, value_name = "LABEL")]
+    record_sdk: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -116,6 +122,8 @@ fn run() -> Result<(), AppError> {
                 amqp_port: args.amqp_port,
                 http_port: args.http_port,
                 initial_queues,
+                record_dir: args.record_dir,
+                record_sdk: args.record_sdk,
             };
             block_on_with(&boot, move |_| async move { run_serve(options).await })?
         }
