@@ -1,0 +1,16 @@
+# Security Policy
+
+## Threat boundary
+
+Azbus is a **local development and testing emulator**. Message payloads, entity
+metadata, and test SAS keys are stored unencrypted in SQLite (or memory). Never
+run Azbus with production credentials, real customer data, or exposed to untrusted
+networks.
+
+By default, Azbus binds strictly to `127.0.0.1` and enforces hard bounds on AMQP
+frame sizes, nesting depth, and parser allocations under `#![forbid(unsafe_code)]`.
+
+## Reporting a vulnerability
+
+Please report security issues privately through GitHub Security Advisories on
+`monk-eee/azbus` rather than opening a public issue.

@@ -1,0 +1,30 @@
+[package]
+name = "azbus"
+description = "Local Azure Service Bus emulator CLI, broker store, filters, and AMQP 1.0 server built on Azuniverse and arty"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "azbus"
+path = "src/main.rs"
+
+[dependencies]
+azbus-amqp = { workspace = true }
+azuniverse-clock = { workspace = true }
+azuniverse-runtime = { workspace = true }
+azuniverse-store = { workspace = true }
+clap = { workspace = true }
+ohno = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

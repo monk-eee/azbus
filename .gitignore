@@ -1,0 +1,14 @@
+/target/
+/data/
+/dist/
+/release-bin/
+/coverage.lcov
+/.venv/
+__pycache__/
+*.py[cod]
+/.env
+/.env.*
+!/.env.example
+/azbus.local.toml
+**/__fuzz__/
+/mutants.out/

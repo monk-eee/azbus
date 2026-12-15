@@ -1,0 +1,86 @@
+# Azbus
+
+<p align="center">
+  <img src="assets/azbus_logo.jpg" alt="Azbus logo" width="360">
+</p>
+
+**A single-binary Rust Azure Service Bus emulator built on [Azuniverse](https://github.com/monk-eee/azuniverse).**
+
+Run official Azure Service Bus SDKs (.NET, Python, JavaScript, Java, and Go) locally over AMQP 1.0 without Docker or SQL Server containers. Azbus aims for full Azure Service Bus coverage — queues, topics, subscriptions, SQL-92 filters and actions, `$management` operations, sessions, duplicate detection, local transactions, AtomPub Administration REST, AMQP-over-WebSockets, TLS, and dual SAS/Entra ID authentication — backed by SQLite WAL and an injectable test clock.
+
+> Personal open-source project. Not affiliated with, endorsed by, or supported by Microsoft. "Azure" and "Azure Service Bus" are used only to describe wire compatibility. **Never put production secrets, real SAS keys, or sensitive payloads into Azbus.**
+
+## Status
+
+**Initial bootstrap (`v0.1.0-dev` AMQP 1.0 SDK handshake spike).**
+The two-crate Rust workspace (`azbus-amqp` and `azbus`) is scaffolded on published `azuniverse-*` `=0.2.1` crates and the Microsoft Oxidizer/`arty` runtime. The current milestone proves the AMQP 1.0 protocol header, SASL (`MSSBCBS`, `PLAIN`, `ANONYMOUS`), `$cbs` `put-token`, and queue send/receive roundtrip over `127.0.0.1:10040` with `UseDevelopmentEmulator=true`.
+
+## Quick start
+
+Run an in-memory Service Bus broker on the Azuniverse `10040` port block:
+
+```sh
+cargo run --locked -p azbus --bin azbus -- serve --in-memory --queue orders
+```
+
+Connect with an official Azure Service Bus SDK using the standard development-emulator connection string:
+
+```text
+Endpoint=sb://127.0.0.1:10040;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;
+```
+
+Check health on the admin port:
+
+```sh
+curl http://127.0.0.1:10042/healthz
+```
+
+## Default ports
+
+Every port can be overridden via CLI flags (`--amqp-port`, `--http-port`, `--admin-port`).
+
+| Port | Role |
+| --- | --- |
+| `10040` | AMQP 1.0 TCP listener (plaintext for `UseDevelopmentEmulator=true`, AMQPS when TLS is enabled) |
+| `10041` | HTTP/HTTPS listener (AtomPub Administration REST, HTTP Data Plane, AMQP-over-WebSockets) |
+| `10042` | Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/metrics`) |
+
+## Workspace crates
+
+| Crate | Responsibility |
+| --- | --- |
+| [`azbus-amqp`](crates/azbus-amqp) | Zero-dependency (`std`-only), sans-I/O, zero-`unsafe` AMQP 1.0 codec, SASL (`MSSBCBS`/`PLAIN`/`ANONYMOUS`), `$cbs`, `$management`, `0x80013700` batches |
+| [`azbus`](crates/azbus) | Service Bus library and `azbus` CLI binary (`wire`, `filter`, `store`, `amqp_conn`, `cli` modules) on `azuniverse-*` (`arty` + Oxidizer + SQLite WAL) |
+
+## Run checks locally
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
+cargo deny --all-features --locked check
+```
+
+Repository audits (Python 3.11+, stdlib only):
+
+```sh
+uv run scripts/audit-docs.py
+uv run scripts/audit-file-size.py
+uv run scripts/audit-packages.py
+uv run scripts/test_audits.py
+```
+
+## Project docs
+
+| Start here | What you'll find |
+| --- | --- |
+| [Product specification](docs/specs/azbus.md) | Target scope (`v0.1.0`–`v0.5.0+`), AMQP/AtomPub/SQL-92 design, schema, and port contract |
+| [Architecture decision records](docs/adr.d/README.md) | Design choices, alternatives, and verification criteria |
+| [Onboarding](ONBOARDING.md) | Mental model, workspace layering, and getting started |
+| [Contributing](CONTRIBUTING.md) | Validation commands, DCO sign-off, and PR discipline |
+| [Agent instructions](AGENTS.md) | Rust, safety, and Oxidizer/`arty` engineering rules |
+| [Changelog](CHANGELOG.md) | Release history and unreleased milestones |
+| [Security policy](SECURITY.md) | Test-tool threat boundary and private vulnerability reporting |
+| [Code of conduct](CODE_OF_CONDUCT.md) | Community standards and private reporting |
+
+Licensed under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
