@@ -1,6 +1,7 @@
 //! Async AMQP 1.0 connection driver running on `arty` workers via `azuniverse-runtime`.
 
 use crate::amqp_convert::{amqp_to_new_message, broker_to_amqp_message};
+use crate::cassette::{CassetteRecorder, ConnectionRecorder, FrameDir};
 use crate::management::handle_management_request;
 use crate::store::BrokerStore;
 use crate::wire::{EntityName, EntityTarget, LockToken, ReceiveMode, ServiceBusError, SubQueue};
@@ -25,6 +26,7 @@ pub struct BrokerState {
     pub store: BrokerStore,
     pub container_id: String,
     pub notify: Arc<Notify>,
+    pub recorder: Option<Arc<CassetteRecorder>>,
 }
 
 impl BrokerState {
@@ -33,11 +35,97 @@ impl BrokerState {
             store,
             container_id: container_id.into(),
             notify: Arc::new(Notify::new()),
+            recorder: None,
         }
+    }
+
+    pub fn with_recorder(mut self, recorder: Arc<CassetteRecorder>) -> Self {
+        self.recorder = Some(recorder);
+        self
     }
 
     pub fn notify_waiters(&self) {
         self.notify.notify_waiters();
+    }
+}
+
+struct ConnIo<S> {
+    stream: S,
+    rec: Option<ConnectionRecorder>,
+}
+
+impl<S: AsyncRead + Unpin> ConnIo<S> {
+    async fn read_protocol_header(&mut self) -> Result<ProtocolHeader, AmqpError> {
+        let mut buf = [0u8; 8];
+        self.stream
+            .read_exact(&mut buf)
+            .await
+            .map_err(|_| AmqpError::Truncated)?;
+        let header = ProtocolHeader::parse(buf)?;
+        if let Some(rec) = &self.rec {
+            rec.record_header(FrameDir::C2s, header);
+        }
+        Ok(header)
+    }
+
+    async fn read_frame(&mut self, max_frame_size: u32) -> Result<Frame, AmqpError> {
+        self.read_frame_or_eof(max_frame_size)
+            .await?
+            .ok_or(AmqpError::Truncated)
+    }
+
+    async fn read_frame_or_eof(&mut self, max_frame_size: u32) -> Result<Option<Frame>, AmqpError> {
+        let mut header = [0u8; 8];
+        let first = self
+            .stream
+            .read(&mut header[..1])
+            .await
+            .map_err(|_| AmqpError::Truncated)?;
+        if first == 0 {
+            return Ok(None);
+        }
+        self.stream
+            .read_exact(&mut header[1..])
+            .await
+            .map_err(|_| AmqpError::Truncated)?;
+        let total_size = Frame::validate_header_size(header, max_frame_size)?;
+        let mut payload = vec![0u8; total_size - 8];
+        if !payload.is_empty() {
+            self.stream
+                .read_exact(&mut payload)
+                .await
+                .map_err(|_| AmqpError::Truncated)?;
+        }
+        let frame = Frame::decode_parts(header, &payload, max_frame_size)?;
+        if let Some(rec) = &self.rec {
+            rec.record_frame(FrameDir::C2s, &frame);
+        }
+        Ok(Some(frame))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> ConnIo<S> {
+    async fn write_protocol_header(&mut self, header: ProtocolHeader) -> Result<(), AmqpError> {
+        if let Some(rec) = &self.rec {
+            rec.record_header(FrameDir::S2c, header);
+        }
+        self.write_raw(&header.as_bytes()).await
+    }
+
+    async fn write_frame(&mut self, frame: &Frame) -> Result<(), AmqpError> {
+        if let Some(rec) = &self.rec {
+            rec.record_frame(FrameDir::S2c, frame);
+        }
+        let wire = frame.encode()?;
+        self.write_raw(&wire).await
+    }
+
+    async fn write_raw(&mut self, bytes: &[u8]) -> Result<(), AmqpError> {
+        self.stream
+            .write_all(bytes)
+            .await
+            .map_err(|_| AmqpError::Truncated)?;
+        self.stream.flush().await.map_err(|_| AmqpError::Truncated)
     }
 }
 
@@ -117,21 +205,40 @@ impl SessionState {
 }
 
 /// Serves one AMQP 1.0 connection until closed by the peer or an error occurs.
-pub async fn serve_connection<S>(mut stream: S, broker: BrokerState) -> Result<(), AmqpError>
+pub async fn serve_connection<S>(stream: S, broker: BrokerState) -> Result<(), AmqpError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let rec = broker
+        .recorder
+        .as_ref()
+        .map(|recorder| recorder.open_connection());
+    let mut io = ConnIo { stream, rec };
+    let result = serve_connection_inner(&mut io, &broker).await;
+    if let Some(recorder) = &broker.recorder {
+        let _ = recorder.flush();
+    }
+    result
+}
+
+async fn serve_connection_inner<S>(
+    io: &mut ConnIo<S>,
+    broker: &BrokerState,
+) -> Result<(), AmqpError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut negotiated_max_frame = DEFAULT_MAX_FRAME_SIZE;
 
     // 1. Optional SASL security layer negotiation, followed by AMQP 1.0 header.
-    let first_header = read_protocol_header(&mut stream).await?;
+    let first_header = io.read_protocol_header().await?;
     match first_header {
         ProtocolHeader::Sasl => {
-            write_all(&mut stream, &ProtocolHeader::Sasl.as_bytes()).await?;
+            io.write_protocol_header(ProtocolHeader::Sasl).await?;
             let mechs = Frame::sasl(SaslFrame::default_mechanisms().encode());
-            write_frame(&mut stream, &mechs).await?;
+            io.write_frame(&mechs).await?;
 
-            let init_frame = read_frame(&mut stream, negotiated_max_frame).await?;
+            let init_frame = io.read_frame(negotiated_max_frame).await?;
             if init_frame.frame_type != FrameType::Sasl {
                 return Err(AmqpError::InvalidFrameHeader("expected SASL Init frame"));
             }
@@ -145,19 +252,19 @@ where
                 _ => SaslCode::Auth,
             };
             let outcome = Frame::sasl(SaslFrame::Outcome { code }.encode());
-            write_frame(&mut stream, &outcome).await?;
+            io.write_frame(&outcome).await?;
             if code != SaslCode::Ok {
                 return Ok(());
             }
 
-            let amqp_header = read_protocol_header(&mut stream).await?;
+            let amqp_header = io.read_protocol_header().await?;
             if amqp_header != ProtocolHeader::Amqp {
                 return Err(AmqpError::InvalidProtocolHeader(amqp_header.as_bytes()));
             }
-            write_all(&mut stream, &ProtocolHeader::Amqp.as_bytes()).await?;
+            io.write_protocol_header(ProtocolHeader::Amqp).await?;
         }
         ProtocolHeader::Amqp => {
-            write_all(&mut stream, &ProtocolHeader::Amqp.as_bytes()).await?;
+            io.write_protocol_header(ProtocolHeader::Amqp).await?;
         }
     }
 
@@ -170,13 +277,7 @@ where
         tokio::pin!(notified);
 
         // Drain any ready deliveries before waiting on the socket.
-        pump_deliveries(
-            &mut stream,
-            &broker,
-            &mut sessions,
-            &mut next_delivery_tag_seq,
-        )
-        .await?;
+        pump_deliveries(io, broker, &mut sessions, &mut next_delivery_tag_seq).await?;
 
         let has_waiting_receiver = sessions.values().any(|s| {
             s.links_by_remote
@@ -185,11 +286,11 @@ where
         });
 
         let frame_opt = tokio::select! {
-            res = read_frame_or_eof(&mut stream, negotiated_max_frame) => res?,
+            res = io.read_frame_or_eof(negotiated_max_frame) => res?,
             () = &mut notified => {
                 pump_deliveries(
-                    &mut stream,
-                    &broker,
+                    io,
+                    broker,
                     &mut sessions,
                     &mut next_delivery_tag_seq,
                 )
@@ -223,7 +324,7 @@ where
                     channel_max: 255,
                     idle_timeout_ms: Some(120_000),
                 });
-                write_frame(&mut stream, &Frame::amqp(0, reply.encode())).await?;
+                io.write_frame(&Frame::amqp(0, reply.encode())).await?;
             }
             Performative::Begin(client_begin) => {
                 let channel = frame.channel;
@@ -238,26 +339,27 @@ where
                     outgoing_window: SESSION_WINDOW,
                     handle_max: 255,
                 });
-                write_frame(&mut stream, &Frame::amqp(channel, reply.encode())).await?;
+                io.write_frame(&Frame::amqp(channel, reply.encode()))
+                    .await?;
             }
             Performative::Attach(attach) => {
                 if let Some(session) = sessions.get_mut(&frame.channel) {
-                    handle_attach(&mut stream, &broker, session, attach).await?;
+                    handle_attach(io, broker, session, attach).await?;
                 }
             }
             Performative::Flow(flow) => {
                 if let Some(session) = sessions.get_mut(&frame.channel) {
-                    handle_flow(&mut stream, session, flow).await?;
+                    handle_flow(io, session, flow).await?;
                 }
             }
             Performative::Transfer(tx) => {
                 if let Some(session) = sessions.get_mut(&frame.channel) {
-                    handle_transfer(&mut stream, &broker, session, tx).await?;
+                    handle_transfer(io, broker, session, tx).await?;
                 }
             }
             Performative::Disposition(disp) => {
                 if let Some(session) = sessions.get_mut(&frame.channel) {
-                    handle_disposition(&mut stream, &broker, session, disp).await?;
+                    handle_disposition(io, broker, session, disp).await?;
                 }
             }
             Performative::Detach(detach) => {
@@ -269,21 +371,19 @@ where
                         closed: detach.closed,
                         error: None,
                     });
-                    write_frame(
-                        &mut stream,
-                        &Frame::amqp(session.local_channel, reply.encode()),
-                    )
-                    .await?;
+                    io.write_frame(&Frame::amqp(session.local_channel, reply.encode()))
+                        .await?;
                 }
             }
             Performative::End { .. } => {
                 sessions.remove(&frame.channel);
                 let reply = Performative::End { error: None };
-                write_frame(&mut stream, &Frame::amqp(frame.channel, reply.encode())).await?;
+                io.write_frame(&Frame::amqp(frame.channel, reply.encode()))
+                    .await?;
             }
             Performative::Close { .. } => {
                 let reply = Performative::Close { error: None };
-                let _ = write_frame(&mut stream, &Frame::amqp(0, reply.encode())).await;
+                let _ = io.write_frame(&Frame::amqp(0, reply.encode())).await;
                 return Ok(());
             }
         }
@@ -291,7 +391,7 @@ where
 }
 
 async fn handle_attach<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+    stream: &mut ConnIo<S>,
     broker: &BrokerState,
     session: &mut SessionState,
     client_attach: Attach,
@@ -464,7 +564,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
 }
 
 async fn handle_flow<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+    stream: &mut ConnIo<S>,
     session: &mut SessionState,
     flow: Flow,
 ) -> Result<(), AmqpError> {
@@ -516,7 +616,7 @@ async fn handle_flow<S: AsyncWrite + Unpin>(
 }
 
 async fn handle_transfer<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+    stream: &mut ConnIo<S>,
     broker: &BrokerState,
     session: &mut SessionState,
     tx: Transfer,
@@ -646,7 +746,7 @@ async fn handle_transfer<S: AsyncWrite + Unpin>(
 }
 
 async fn handle_disposition<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+    stream: &mut ConnIo<S>,
     broker: &BrokerState,
     session: &mut SessionState,
     disp: Disposition,
@@ -766,7 +866,7 @@ async fn handle_disposition<S: AsyncWrite + Unpin>(
 }
 
 async fn pump_deliveries<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+    stream: &mut ConnIo<S>,
     broker: &BrokerState,
     sessions: &mut BTreeMap<u16, SessionState>,
     next_tag: &mut u64,
@@ -906,67 +1006,11 @@ fn find_cbs_outbound_mut<'a>(
     session.links_by_remote.get_mut(&fallback)
 }
 
-async fn read_protocol_header<S: AsyncRead + Unpin>(
-    stream: &mut S,
-) -> Result<ProtocolHeader, AmqpError> {
-    let mut buf = [0u8; 8];
-    stream
-        .read_exact(&mut buf)
-        .await
-        .map_err(|_| AmqpError::Truncated)?;
-    ProtocolHeader::parse(buf)
-}
-
-async fn read_frame<S: AsyncRead + Unpin>(
-    stream: &mut S,
-    max_frame_size: u32,
-) -> Result<Frame, AmqpError> {
-    read_frame_or_eof(stream, max_frame_size)
-        .await?
-        .ok_or(AmqpError::Truncated)
-}
-
-async fn read_frame_or_eof<S: AsyncRead + Unpin>(
-    stream: &mut S,
-    max_frame_size: u32,
-) -> Result<Option<Frame>, AmqpError> {
-    let mut header = [0u8; 8];
-    let first = stream
-        .read(&mut header[..1])
-        .await
-        .map_err(|_| AmqpError::Truncated)?;
-    if first == 0 {
-        return Ok(None);
-    }
-    stream
-        .read_exact(&mut header[1..])
-        .await
-        .map_err(|_| AmqpError::Truncated)?;
-    let total_size = Frame::validate_header_size(header, max_frame_size)?;
-    let mut payload = vec![0u8; total_size - 8];
-    if !payload.is_empty() {
-        stream
-            .read_exact(&mut payload)
-            .await
-            .map_err(|_| AmqpError::Truncated)?;
-    }
-    Frame::decode_parts(header, &payload, max_frame_size).map(Some)
-}
-
 async fn write_frame<S: AsyncWrite + Unpin>(
-    stream: &mut S,
+    io: &mut ConnIo<S>,
     frame: &Frame,
 ) -> Result<(), AmqpError> {
-    let wire = frame.encode()?;
-    write_all(stream, &wire).await
-}
-
-async fn write_all<S: AsyncWrite + Unpin>(stream: &mut S, bytes: &[u8]) -> Result<(), AmqpError> {
-    stream
-        .write_all(bytes)
-        .await
-        .map_err(|_| AmqpError::Truncated)?;
-    stream.flush().await.map_err(|_| AmqpError::Truncated)
+    io.write_frame(frame).await
 }
 
 fn find_management_outbound_mut<'a>(

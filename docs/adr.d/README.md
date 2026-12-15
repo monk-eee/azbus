@@ -18,3 +18,4 @@ Number records consecutively from 0001, with no gaps or duplicate numbers. Keep 
 | [ADR-0006: Reserve the 10040 port block and support `UseDevelopmentEmulator=true`](0006-port-block-and-sdk-modes.md) | Accepted |
 | [ADR-0007: SQLite WAL broker persistence, deterministic timers, sessions, and transactions](0007-sqlite-broker-persistence.md) | Proposed |
 | [ADR-0008: AtomPub Administration REST, SQL-92 filter engine, and operation-level conformance](0008-atompub-filters-and-conformance.md) | Proposed |
+| [ADR-0009: Sanitized AMQP 1.0 wire cassettes and offline SDK replay](0009-amqp-wire-cassettes.md) | Accepted |

@@ -43,7 +43,7 @@ def wait_ready(admin_port: int, proc: subprocess.Popen[str], timeout_s: float = 
     raise RuntimeError(f"azbus did not become ready at {url} within {timeout_s}s")
 
 
-def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None) -> int:
+def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Path | None = None) -> int:
     amqp_port = free_port()
     admin_port = free_port()
     env = os.environ.copy()
@@ -58,6 +58,7 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None) -> int:
         )
         seed_path = Path(seed.name)
 
+    record_dir = Path(tempfile.mkdtemp(prefix="azbus-rec-")) if record_out else None
     cmd = [
         str(azbus_bin),
         "serve",
@@ -69,6 +70,8 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None) -> int:
         "--admin-port",
         str(admin_port),
     ]
+    if record_dir is not None:
+        cmd.extend(["--record-dir", str(record_dir), "--record-sdk", sdk])
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -104,6 +107,13 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None) -> int:
             print(out, file=sys.stderr)
             print("--- azbus stderr ---", file=sys.stderr)
             print(err, file=sys.stderr)
+        if result.returncode == 0 and record_out is not None and record_dir is not None:
+            # Give server connection teardown a brief moment to flush final Close frame.
+            time.sleep(0.2)
+            recorded = record_dir / "cassette.json"
+            if recorded.is_file():
+                record_out.parent.mkdir(parents=True, exist_ok=True)
+                record_out.write_bytes(recorded.read_bytes())
         return result.returncode
     finally:
         if proc.poll() is None:
@@ -114,6 +124,10 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None) -> int:
                 proc.kill()
                 proc.wait(timeout=5)
         seed_path.unlink(missing_ok=True)
+        if record_dir is not None:
+            for child in record_dir.glob("*"):
+                child.unlink(missing_ok=True)
+            record_dir.rmdir()
 
 
 def main() -> int:
@@ -121,8 +135,9 @@ def main() -> int:
     parser.add_argument("--azbus", type=Path, required=True, help="Path to compiled azbus binary")
     parser.add_argument("--sdk", required=True, choices=["dotnet", "python", "js", "go", "java"])
     parser.add_argument("--python", dest="python_exe", default=None, help="Python interpreter for --sdk python")
+    parser.add_argument("--record-out", type=Path, default=None, help="Write sanitized AMQP cassette JSON here")
     args = parser.parse_args()
-    return run_probe(args.sdk, args.azbus.resolve(), args.python_exe)
+    return run_probe(args.sdk, args.azbus.resolve(), args.python_exe, args.record_out)
 
 
 if __name__ == "__main__":
