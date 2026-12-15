@@ -12,3 +12,6 @@ __pycache__/
 /azbus.local.toml
 **/__fuzz__/
 /mutants.out/
+node_modules/
+tests/sdk/js/package-lock.json
+tests/sdk/java/target/

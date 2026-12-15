@@ -420,6 +420,7 @@ fn ok_response(
 ) -> AmqpMessage {
     AmqpMessage {
         header: None,
+        delivery_annotations: Vec::new(),
         message_annotations: Vec::new(),
         properties: Some(MessageProperties {
             correlation_id,

@@ -735,7 +735,20 @@ async fn handle_disposition<S: AsyncWrite + Unpin>(
 
     if !disp.settled {
         let reply_state = match settlement_error {
-            None => DeliveryState::Accepted,
+            None => match disp.state {
+                Some(DeliveryState::Rejected { .. }) => DeliveryState::Rejected { error: None },
+                Some(DeliveryState::Released) => DeliveryState::Released,
+                Some(DeliveryState::Modified {
+                    delivery_failed,
+                    undeliverable_here,
+                    ..
+                }) => DeliveryState::Modified {
+                    delivery_failed,
+                    undeliverable_here,
+                    message_annotations: Vec::new(),
+                },
+                Some(DeliveryState::Accepted) | None => DeliveryState::Accepted,
+            },
             Some(err) => DeliveryState::Rejected {
                 error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
             },
