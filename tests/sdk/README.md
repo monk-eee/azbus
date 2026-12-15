@@ -21,6 +21,6 @@ dotnet run --file tests/sdk/dotnet_spike.cs
 The probe exercises:
 
 1. SASL `MSSBCBS` handshake and `$cbs` `put-token` negotiation.
-2. Single message send with system + custom `ApplicationProperties`.
-3. Service Bus batch send (`0x80013700`).
+2. Single message send with system + custom `ApplicationProperties` and Service Bus batch send (`0x80013700`).
+3. `$management` `PeekMessagesAsync`, `RenewMessageLockAsync`, `DeferMessageAsync` + `ReceiveDeferredMessageAsync`, `ScheduleMessageAsync` + `CancelScheduledMessageAsync`.
 4. `PeekLock` receive, `CompleteMessageAsync`, `DeadLetterMessageAsync` (with reason + description), and `$deadletterqueue` receive.

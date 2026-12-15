@@ -4,6 +4,8 @@ pub mod amqp_conn;
 pub mod amqp_convert;
 pub mod cli;
 pub mod filter;
+pub mod management;
+pub mod seed;
 pub mod store;
 pub mod wire;
 
@@ -76,6 +78,11 @@ pub async fn start_server(
     let store = BrokerStore::open(location, Arc::clone(&clock), exec::spawner())
         .await
         .into_app_err("failed to open Azbus SQLite broker store")?;
+
+    if let Some(seed_path) = &options.runtime.seed {
+        let count = crate::seed::apply_seed_file(&store, seed_path).await?;
+        info!(queues = count, path = %seed_path.display(), "Applied Azbus seed file");
+    }
 
     for queue in &options.initial_queues {
         store

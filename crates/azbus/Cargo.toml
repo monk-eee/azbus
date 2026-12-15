@@ -18,6 +18,7 @@ path = "src/main.rs"
 azbus-amqp = { workspace = true }
 azuniverse-clock = { workspace = true }
 azuniverse-runtime = { workspace = true }
+azuniverse-seed = { workspace = true }
 azuniverse-store = { workspace = true }
 clap = { workspace = true }
 ohno = { workspace = true }

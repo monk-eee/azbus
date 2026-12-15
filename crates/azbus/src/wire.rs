@@ -310,6 +310,7 @@ pub struct BrokerMessage {
     pub delivery_count: u32,
     pub enqueued_at_ms: i64,
     pub expires_at_ms: i64,
+    pub scheduled_enqueue_ms: Option<i64>,
     pub message_id: Option<String>,
     pub correlation_id: Option<String>,
     pub session_id: Option<String>,
@@ -330,6 +331,7 @@ pub struct BrokerMessage {
 pub enum ServiceBusError {
     InvalidEntityName(String),
     EntityNotFound(String),
+    MessageNotFound(SequenceNumber),
     MessageLockLost(String),
     Unauthorized(String),
     InvalidArgument(String),
@@ -342,6 +344,7 @@ impl ServiceBusError {
         match self {
             Self::InvalidEntityName(_) | Self::InvalidArgument(_) => "amqp:invalid-field",
             Self::EntityNotFound(_) => "amqp:not-found",
+            Self::MessageNotFound(_) => "com.microsoft:message-not-found",
             Self::MessageLockLost(_) => "com.microsoft:message-lock-lost",
             Self::Unauthorized(_) => "amqp:unauthorized-access",
             Self::Storage(_) => "amqp:internal-error",
@@ -354,6 +357,9 @@ impl fmt::Display for ServiceBusError {
         match self {
             Self::InvalidEntityName(name) => write!(f, "invalid Service Bus entity name `{name}`"),
             Self::EntityNotFound(name) => write!(f, "messaging entity `{name}` could not be found"),
+            Self::MessageNotFound(seq) => {
+                write!(f, "message with sequence number {} was not found", seq.0)
+            }
             Self::MessageLockLost(token) => write!(f, "lock lost for token `{token}`"),
             Self::Unauthorized(reason) => write!(f, "unauthorized: {reason}"),
             Self::InvalidArgument(reason) => write!(f, "invalid argument: {reason}"),

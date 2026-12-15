@@ -318,6 +318,26 @@ fn encode_array(items: &[Value], out: &mut Vec<u8>) {
         encode_compound(0xe0, 0xf0, items.len(), &body, out);
         return;
     }
+    if items.iter().all(|v| matches!(v, Value::Long(_))) {
+        let mut body = vec![0x81];
+        for item in items {
+            if let Value::Long(n) = item {
+                body.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+        encode_compound(0xe0, 0xf0, items.len(), &body, out);
+        return;
+    }
+    if items.iter().all(|v| matches!(v, Value::Uint(_))) {
+        let mut body = vec![0x70];
+        for item in items {
+            if let Value::Uint(n) = item {
+                body.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+        encode_compound(0xe0, 0xf0, items.len(), &body, out);
+        return;
+    }
     // Fallback for mixed items: encode as list.
     encode_value(&Value::List(items.to_vec()), out);
 }

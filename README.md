@@ -12,8 +12,8 @@ Run official Azure Service Bus SDKs (.NET, Python, JavaScript, Java, and Go) loc
 
 ## Status
 
-**Initial bootstrap (`v0.1.0-dev` AMQP 1.0 SDK handshake spike).**
-The two-crate Rust workspace (`azbus-amqp` and `azbus`) is scaffolded on published `azuniverse-*` `=0.2.1` crates and the Microsoft Oxidizer/`arty` runtime. The current milestone proves the AMQP 1.0 protocol header, SASL (`MSSBCBS`, `PLAIN`, `ANONYMOUS`), `$cbs` `put-token`, and queue send/receive roundtrip over `127.0.0.1:10040` with `UseDevelopmentEmulator=true`.
+**Active `v0.1.0` build-out (`v0.1.0-dev`).**
+The two-crate Rust workspace (`azbus-amqp` and `azbus`) runs on published `azuniverse-*` `=0.2.1` crates and the Microsoft Oxidizer/`arty` runtime. Queue operations implemented and verified against the unmodified `.NET` `Azure.Messaging.ServiceBus@7.20.1` SDK over `127.0.0.1:10040` (`UseDevelopmentEmulator=true`): SASL (`MSSBCBS`, `PLAIN`, `ANONYMOUS`), `$cbs` `put-token`, single & `0x80013700` batch send, `PeekLock`/`ReceiveAndDelete` receive, `Complete`/`Abandon`/`DeadLetter`, `$deadletterqueue`, `<queue>/$management` (`peek-message`, `renew-lock`, `update-disposition`, `defer` + `receive-by-sequence-number`, `schedule-message`, `cancel-scheduled-message`), SQLite WAL persistence with `TestClock` lock/TTL/schedule transitions, idempotent `--seed azbus.toml`, and `status`/`doctor`/`reset --yes`/`env` CLI commands.
 
 ## Quick start
 
