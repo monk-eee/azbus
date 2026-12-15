@@ -85,8 +85,38 @@ try {
   assert.equal(dlq.deadLetterReason, "PoisonOrder");
   await dlqReceiver.close();
 
+  // 5. Topic fan-out + SQL-92 filter & rule action (`events` -> `all` and `urgent`).
+  const topicSender = client.createSender("events");
+  await topicSender.sendMessages({
+    body: "js-topic-urgent",
+    messageId: "js-evt-1",
+    applicationProperties: { region: "apac", priority: 5 },
+  });
+  await topicSender.sendMessages({
+    body: "js-topic-low",
+    messageId: "js-evt-2",
+    applicationProperties: { region: "emea", priority: 1 },
+  });
+  await topicSender.close();
+
+  const urgentSub = client.createReceiver("events", "urgent");
+  const [uMsg] = await urgentSub.receiveMessages(1, { maxWaitTimeInMs: 5000 });
+  assert.ok(uMsg, "expected urgent sub msg");
+  assert.equal(String(uMsg.body), "js-topic-urgent");
+  assert.equal(uMsg.applicationProperties?.processed_by, "urgent-sub");
+  await urgentSub.completeMessage(uMsg);
+  await urgentSub.close();
+
+  const allSub = client.createReceiver("events", "all", { receiveMode: "receiveAndDelete" });
+  const aMsgs = await allSub.receiveMessages(2, { maxWaitTimeInMs: 5000 });
+  assert.deepEqual(
+    aMsgs.map((m) => String(m.body)),
+    ["js-topic-urgent", "js-topic-low"],
+  );
+  await allSub.close();
+
   console.log(
-    "JS_SDK_SPIKE_OK: single + batch + peek + renew + complete + dead-letter + defer/receive-deferred + schedule/cancel + DLQ passed",
+    "JS_SDK_SPIKE_OK: queue + $management + topics/subscriptions/SQL-92 filter+action passed",
   );
 } finally {
   await client.close();

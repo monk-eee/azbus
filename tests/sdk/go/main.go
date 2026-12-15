@@ -140,5 +140,43 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Println("GO_SDK_SPIKE_OK: single + batch + peek + renew + complete + dead-letter + defer/receive-deferred + schedule/cancel + DLQ passed")
+	// 5. Topic fan-out + SQL-92 filter & rule action (`events` -> `all` and `urgent`).
+	topicSender, err := client.NewSender("events", nil)
+	must(err, "NewSender topic")
+	defer topicSender.Close(ctx)
+	must(topicSender.SendMessage(ctx, &azservicebus.Message{
+		Body:                  []byte("go-topic-urgent"),
+		MessageID:             strPtr("go-evt-1"),
+		ApplicationProperties: map[string]any{"region": "apac", "priority": int64(5)},
+	}, nil), "SendMessage topic urgent")
+	must(topicSender.SendMessage(ctx, &azservicebus.Message{
+		Body:                  []byte("go-topic-low"),
+		MessageID:             strPtr("go-evt-2"),
+		ApplicationProperties: map[string]any{"region": "emea", "priority": int64(1)},
+	}, nil), "SendMessage topic low")
+
+	urgentSub, err := client.NewReceiverForSubscription("events", "urgent", nil)
+	must(err, "NewReceiverForSubscription urgent")
+	defer urgentSub.Close(ctx)
+	uMsgs, err := urgentSub.ReceiveMessages(ctx, 1, nil)
+	must(err, "ReceiveMessages urgent")
+	if string(uMsgs[0].Body) != "go-topic-urgent" || uMsgs[0].ApplicationProperties["processed_by"] != "urgent-sub" {
+		fmt.Fprintf(os.Stderr, "unexpected urgent sub msg: %+v\n", uMsgs[0])
+		os.Exit(1)
+	}
+	must(urgentSub.CompleteMessage(ctx, uMsgs[0], nil), "CompleteMessage urgent")
+
+	allSub, err := client.NewReceiverForSubscription("events", "all", &azservicebus.ReceiverOptions{
+		ReceiveMode: azservicebus.ReceiveModeReceiveAndDelete,
+	})
+	must(err, "NewReceiverForSubscription all")
+	defer allSub.Close(ctx)
+	aMsgs, err := allSub.ReceiveMessages(ctx, 2, nil)
+	must(err, "ReceiveMessages all")
+	if len(aMsgs) != 2 || string(aMsgs[0].Body) != "go-topic-urgent" || string(aMsgs[1].Body) != "go-topic-low" {
+		fmt.Fprintf(os.Stderr, "unexpected all sub msgs\n")
+		os.Exit(1)
+	}
+
+	fmt.Println("GO_SDK_SPIKE_OK: queue + $management + topics/subscriptions/SQL-92 filter+action passed")
 }

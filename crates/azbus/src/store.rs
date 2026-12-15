@@ -62,9 +62,50 @@ CREATE INDEX idx_messages_scheduled
     ON messages (entity_path, state, scheduled_enqueue_ms);
 ";
 
+const MIGRATION_V3: &str = r"
+CREATE TABLE topics (
+    name           TEXT PRIMARY KEY,
+    default_ttl_ms INTEGER NOT NULL,
+    created_at_ms  INTEGER NOT NULL
+);
+
+CREATE TABLE subscriptions (
+    entity_path                     TEXT PRIMARY KEY,
+    topic                           TEXT NOT NULL,
+    name                            TEXT NOT NULL,
+    lock_duration_ms                INTEGER NOT NULL,
+    max_delivery_count              INTEGER NOT NULL,
+    default_ttl_ms                  INTEGER NOT NULL,
+    dead_letter_on_expiration       INTEGER NOT NULL DEFAULT 0,
+    dead_letter_on_filter_exception INTEGER NOT NULL DEFAULT 1,
+    next_sequence_number            INTEGER NOT NULL DEFAULT 1,
+    created_at_ms                   INTEGER NOT NULL,
+    UNIQUE(topic, name)
+);
+
+CREATE TABLE rules (
+    topic         TEXT NOT NULL,
+    subscription  TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    filter_json   TEXT NOT NULL,
+    action_sql    TEXT,
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (topic, subscription, name)
+);
+";
+
+const MIGRATION_V4: &str = r"
+ALTER TABLE queues ADD COLUMN forward_to TEXT;
+ALTER TABLE queues ADD COLUMN forward_dead_lettered_messages_to TEXT;
+ALTER TABLE subscriptions ADD COLUMN forward_to TEXT;
+ALTER TABLE subscriptions ADD COLUMN forward_dead_lettered_messages_to TEXT;
+";
+
 const MIGRATIONS: &[Migration] = &[
     Migration::sql(1, MIGRATION_V1),
     Migration::sql(2, MIGRATION_V2),
+    Migration::sql(3, MIGRATION_V3),
+    Migration::sql(4, MIGRATION_V4),
 ];
 
 /// Azbus SQLite schema descriptor for `azuniverse-store`.
@@ -77,8 +118,8 @@ pub const BROKER_SCHEMA: Schema = Schema {
 /// Durable/in-memory Azure Service Bus broker store backed by `azuniverse-store`.
 #[derive(Clone)]
 pub struct BrokerStore {
-    store: Store,
-    clock: Arc<dyn Clock>,
+    pub(crate) store: Store,
+    pub(crate) clock: Arc<dyn Clock>,
     token_counter: Arc<AtomicU64>,
 }
 
@@ -115,8 +156,9 @@ impl BrokerStore {
                 tx.execute(
                     "INSERT OR IGNORE INTO queues (
                         name, lock_duration_ms, max_delivery_count, default_ttl_ms,
-                        dead_letter_on_expiration, next_sequence_number, created_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                        dead_letter_on_expiration, next_sequence_number, created_at_ms,
+                        forward_to, forward_dead_lettered_messages_to
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)",
                     params![
                         config.name.as_str(),
                         i64::try_from(config.lock_duration_ms).unwrap_or(60_000),
@@ -124,6 +166,11 @@ impl BrokerStore {
                         i64::try_from(config.default_ttl_ms).unwrap_or(i64::MAX),
                         i64::from(config.dead_letter_on_expiration),
                         now_ms,
+                        config.forward_to.as_ref().map(EntityName::as_str),
+                        config
+                            .forward_dead_lettered_messages_to
+                            .as_ref()
+                            .map(EntityName::as_str),
                     ],
                 )
                 .map_err(sql_err)?;
@@ -196,17 +243,35 @@ impl BrokerStore {
         let now_ms = self.clock.now_millis();
         self.store
             .write(move |tx| -> Result<Vec<SequenceNumber>, ServiceBusError> {
-                let row: Option<(i64, i64)> = tx
+                let row: Option<(i64, i64, Option<String>)> = tx
                     .query_row(
-                        "SELECT default_ttl_ms, next_sequence_number FROM queues WHERE name = ?1",
+                        "SELECT default_ttl_ms, next_sequence_number, forward_to FROM queues WHERE name = ?1",
                         params![queue.as_str()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()
                     .map_err(sql_err)?;
-                let Some((default_ttl_ms, mut next_seq)) = row else {
+                let Some((default_ttl_ms, mut next_seq, forward_to)) = row else {
                     return Err(ServiceBusError::EntityNotFound(queue.to_string()));
                 };
+
+                if let Some(dest) = forward_to {
+                    let mut assigned = Vec::with_capacity(messages.len());
+                    for msg in &messages {
+                        if let Some(seq) = crate::store_forward::deliver_to_destination_tx(
+                            tx,
+                            &dest,
+                            queue.as_str(),
+                            msg,
+                            now_ms,
+                            crate::store_forward::MAX_AUTO_FORWARD_HOPS,
+                            None,
+                        )? {
+                            assigned.push(seq);
+                        }
+                    }
+                    return Ok(assigned);
+                }
 
                 let mut assigned = Vec::with_capacity(messages.len());
                 for msg in messages {
@@ -301,26 +366,15 @@ impl BrokerStore {
         let limit = i64::try_from(max_count).unwrap_or(100);
         self.store
             .write(move |tx| -> Result<Vec<BrokerMessage>, ServiceBusError> {
-                let row: Option<(i64, i64, i64)> = tx
-                    .query_row(
-                        "SELECT lock_duration_ms, max_delivery_count, dead_letter_on_expiration
-                         FROM queues WHERE name = ?1",
-                        params![queue.as_str()],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(sql_err)?;
-                let Some((lock_duration_ms, max_delivery_count, dlq_on_expiry)) = row else {
-                    return Err(ServiceBusError::EntityNotFound(queue.to_string()));
-                };
-
+                let settings = load_entity_settings(tx, queue.as_str())?;
                 sweep_queue(
                     tx,
                     queue.as_str(),
                     now_ms,
-                    max_delivery_count,
-                    dlq_on_expiry != 0,
+                    settings.max_delivery_count,
+                    settings.dlq_on_expiry,
                 )?;
+                let lock_duration_ms = settings.lock_duration_ms;
 
                 let mut stmt = tx
                     .prepare(
@@ -450,15 +504,8 @@ impl BrokerStore {
         let now_ms = self.clock.now_millis();
         self.store
             .write(move |tx| -> Result<(), ServiceBusError> {
-                let max_delivery_count: i64 = tx
-                    .query_row(
-                        "SELECT max_delivery_count FROM queues WHERE name = ?1",
-                        params![queue.as_str()],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_err)?
-                    .ok_or_else(|| ServiceBusError::EntityNotFound(queue.to_string()))?;
+                let max_delivery_count =
+                    load_entity_settings(tx, queue.as_str())?.max_delivery_count;
 
                 let found: Option<(i64, i64)> = tx
                     .query_row(
@@ -489,6 +536,7 @@ impl BrokerStore {
                         seq,
                         "MaxDeliveryCountExceeded",
                         "Message could not be consumed after maximum delivery attempts.",
+                        now_ms,
                     )?;
                 } else {
                     tx.execute(
@@ -544,7 +592,7 @@ impl BrokerStore {
                 };
 
                 if sub_queue == SubQueue::Main {
-                    move_to_dlq(tx, queue.as_str(), seq, &reason, &description)?;
+                    move_to_dlq(tx, queue.as_str(), seq, &reason, &description, now_ms)?;
                 } else {
                     tx.execute(
                         "DELETE FROM messages
@@ -578,24 +626,13 @@ impl BrokerStore {
         let limit = i64::try_from(max_count).unwrap_or(100);
         self.store
             .write(move |tx| -> Result<Vec<BrokerMessage>, ServiceBusError> {
-                let row: Option<(i64, i64)> = tx
-                    .query_row(
-                        "SELECT max_delivery_count, dead_letter_on_expiration
-                         FROM queues WHERE name = ?1",
-                        params![queue.as_str()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(sql_err)?;
-                let Some((max_delivery_count, dlq_on_expiry)) = row else {
-                    return Err(ServiceBusError::EntityNotFound(queue.to_string()));
-                };
+                let settings = load_entity_settings(tx, queue.as_str())?;
                 sweep_queue(
                     tx,
                     queue.as_str(),
                     now_ms,
-                    max_delivery_count,
-                    dlq_on_expiry != 0,
+                    settings.max_delivery_count,
+                    settings.dlq_on_expiry,
                 )?;
 
                 let mut stmt = tx
@@ -648,15 +685,7 @@ impl BrokerStore {
         let now_ms = self.clock.now_millis();
         self.store
             .write(move |tx| -> Result<i64, ServiceBusError> {
-                let lock_duration_ms: i64 = tx
-                    .query_row(
-                        "SELECT lock_duration_ms FROM queues WHERE name = ?1",
-                        params![queue.as_str()],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_err)?
-                    .ok_or_else(|| ServiceBusError::EntityNotFound(queue.to_string()))?;
+                let lock_duration_ms = load_entity_settings(tx, queue.as_str())?.lock_duration_ms;
                 let new_until = now_ms.saturating_add(lock_duration_ms);
                 let updated = tx
                     .execute(
@@ -744,15 +773,7 @@ impl BrokerStore {
         let counter = Arc::clone(&self.token_counter);
         self.store
             .write(move |tx| -> Result<Vec<BrokerMessage>, ServiceBusError> {
-                let lock_duration_ms: i64 = tx
-                    .query_row(
-                        "SELECT lock_duration_ms FROM queues WHERE name = ?1",
-                        params![queue.as_str()],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_err)?
-                    .ok_or_else(|| ServiceBusError::EntityNotFound(queue.to_string()))?;
+                let lock_duration_ms = load_entity_settings(tx, queue.as_str())?.lock_duration_ms;
 
                 let mut delivered = Vec::with_capacity(sequence_numbers.len());
                 for seq in sequence_numbers {
@@ -836,24 +857,13 @@ impl BrokerStore {
         let now_ms = self.clock.now_millis();
         self.store
             .write(move |tx| -> Result<(), ServiceBusError> {
-                let row: Option<(i64, i64)> = tx
-                    .query_row(
-                        "SELECT max_delivery_count, dead_letter_on_expiration
-                         FROM queues WHERE name = ?1",
-                        params![queue.as_str()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()
-                    .map_err(sql_err)?;
-                let Some((max_delivery_count, dlq_on_expiry)) = row else {
-                    return Err(ServiceBusError::EntityNotFound(queue.to_string()));
-                };
+                let settings = load_entity_settings(tx, queue.as_str())?;
                 sweep_queue(
                     tx,
                     queue.as_str(),
                     now_ms,
-                    max_delivery_count,
-                    dlq_on_expiry != 0,
+                    settings.max_delivery_count,
+                    settings.dlq_on_expiry,
                 )?;
 
                 for seq in sequence_numbers {
@@ -998,6 +1008,7 @@ fn sweep_queue(
             seq,
             "MaxDeliveryCountExceeded",
             "Message lock expired after reaching MaxDeliveryCount.",
+            now_ms,
         )?;
     }
 
@@ -1032,6 +1043,7 @@ fn sweep_queue(
                 seq,
                 "TTLExpiredException",
                 "The message expired before it could be consumed.",
+                now_ms,
             )?;
         }
     } else {
@@ -1052,16 +1064,9 @@ fn move_to_dlq(
     seq: i64,
     reason: &str,
     description: &str,
+    now_ms: i64,
 ) -> Result<(), ServiceBusError> {
-    tx.execute(
-        "UPDATE messages
-         SET sub_queue = 'dlq', state = 'active', lock_token = NULL, locked_until_ms = NULL,
-             dead_letter_reason = ?1, dead_letter_description = ?2
-         WHERE entity_path = ?3 AND sub_queue = 'main' AND sequence_number = ?4",
-        params![reason, description, queue, seq],
-    )
-    .map_err(sql_err)?;
-    Ok(())
+    crate::store_forward::move_or_forward_dlq_tx(tx, queue, seq, reason, description, now_ms)
 }
 
 fn next_lock_token(counter: &AtomicU64, now_ms: i64, seq: i64) -> LockToken {
@@ -1077,10 +1082,55 @@ fn next_lock_token(counter: &AtomicU64, now_ms: i64, seq: i64) -> LockToken {
     LockToken(bytes)
 }
 
-fn store_err(error: StoreError) -> ServiceBusError {
+pub(crate) fn store_err(error: StoreError) -> ServiceBusError {
     ServiceBusError::Storage(error.to_string())
 }
 
-fn sql_err(error: azuniverse_store::rusqlite::Error) -> ServiceBusError {
+pub(crate) fn sql_err(error: azuniverse_store::rusqlite::Error) -> ServiceBusError {
     ServiceBusError::Storage(error.to_string())
+}
+
+struct EntitySettings {
+    lock_duration_ms: i64,
+    max_delivery_count: i64,
+    dlq_on_expiry: bool,
+}
+
+fn load_entity_settings(
+    tx: &azuniverse_store::rusqlite::Transaction<'_>,
+    entity_path: &str,
+) -> Result<EntitySettings, ServiceBusError> {
+    let from_queue: Option<(i64, i64, i64)> = tx
+        .query_row(
+            "SELECT lock_duration_ms, max_delivery_count, dead_letter_on_expiration
+             FROM queues WHERE name = ?1",
+            params![entity_path],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    if let Some((lock_duration_ms, max_delivery_count, dlq)) = from_queue {
+        return Ok(EntitySettings {
+            lock_duration_ms,
+            max_delivery_count,
+            dlq_on_expiry: dlq != 0,
+        });
+    }
+    let from_sub: Option<(i64, i64, i64)> = tx
+        .query_row(
+            "SELECT lock_duration_ms, max_delivery_count, dead_letter_on_expiration
+             FROM subscriptions WHERE entity_path = ?1",
+            params![entity_path],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((lock_duration_ms, max_delivery_count, dlq)) = from_sub else {
+        return Err(ServiceBusError::EntityNotFound(entity_path.to_owned()));
+    };
+    Ok(EntitySettings {
+        lock_duration_ms,
+        max_delivery_count,
+        dlq_on_expiry: dlq != 0,
+    })
 }

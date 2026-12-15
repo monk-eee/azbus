@@ -54,7 +54,13 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Pat
             '[namespace]\nname = "sdk-matrix"\n\n'
             '[[queues]]\nname = "orders"\nlock_duration = "PT1M"\n'
             'max_delivery_count = 10\ndefault_message_ttl = "P14D"\n'
-            "dead_lettering_on_message_expiration = true\n"
+            "dead_lettering_on_message_expiration = true\n\n"
+            '[[topics]]\nname = "events"\ndefault_message_ttl = "P14D"\n\n'
+            '  [[topics.subscriptions]]\n  name = "all"\n\n'
+            '  [[topics.subscriptions]]\n  name = "urgent"\n\n'
+            '    [[topics.subscriptions.rules]]\n    name = "urgent-apac"\n'
+            '    sql_filter = "priority >= 3 AND user.region = \'apac\'"\n'
+            '    sql_action = "SET processed_by = \'urgent-sub\'"\n'
         )
         seed_path = Path(seed.name)
 
