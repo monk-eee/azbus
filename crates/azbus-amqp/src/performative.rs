@@ -106,6 +106,8 @@ pub struct Terminus {
     pub expiry_policy: Option<String>,
     pub timeout: Option<u32>,
     pub dynamic: bool,
+    /// Optional AMQP `source.filter` map (field 7 on `0x28`, e.g. `com.microsoft:session-filter`).
+    pub filter: Vec<(Value, Value)>,
 }
 
 impl Terminus {
@@ -117,20 +119,23 @@ impl Terminus {
     }
 
     pub fn to_value(&self, descriptor: u64) -> Value {
-        Value::described_list(
-            descriptor,
-            vec![
-                self.address
-                    .as_ref()
-                    .map_or(Value::Null, |a| Value::String(a.clone())),
-                self.durable.map_or(Value::Null, Value::Uint),
-                self.expiry_policy
-                    .as_ref()
-                    .map_or(Value::Null, |p| Value::Symbol(p.clone())),
-                self.timeout.map_or(Value::Null, Value::Uint),
-                Value::Bool(self.dynamic),
-            ],
-        )
+        let mut fields = vec![
+            self.address
+                .as_ref()
+                .map_or(Value::Null, |a| Value::String(a.clone())),
+            self.durable.map_or(Value::Null, Value::Uint),
+            self.expiry_policy
+                .as_ref()
+                .map_or(Value::Null, |p| Value::Symbol(p.clone())),
+            self.timeout.map_or(Value::Null, Value::Uint),
+            Value::Bool(self.dynamic),
+        ];
+        if descriptor == DESC_SOURCE && !self.filter.is_empty() {
+            fields.push(Value::Null); // 5: dynamic-node-properties
+            fields.push(Value::Null); // 6: distribution-mode
+            fields.push(Value::Map(self.filter.clone())); // 7: filter
+        }
+        Value::described_list(descriptor, fields)
     }
 
     pub fn from_value(val: &Value, expected_descriptor: u64) -> Option<Self> {
@@ -141,12 +146,22 @@ impl Terminus {
             return None;
         }
         let fields = inner.as_list()?;
+        let filter = if expected_descriptor == DESC_SOURCE {
+            fields
+                .get(7)
+                .and_then(Value::as_map)
+                .map(<[(Value, Value)]>::to_vec)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Some(Self {
             address: fields.first().and_then(Value::as_str).map(str::to_owned),
             durable: fields.get(1).and_then(Value::as_u32),
             expiry_policy: fields.get(2).and_then(Value::as_str).map(str::to_owned),
             timeout: fields.get(3).and_then(Value::as_u32),
             dynamic: fields.get(4).and_then(Value::as_bool).unwrap_or(false),
+            filter,
         })
     }
 }
@@ -260,6 +275,7 @@ pub struct Attach {
     pub target: Option<Terminus>,
     pub initial_delivery_count: Option<u32>,
     pub max_message_size: Option<u64>,
+    pub properties: Vec<(Value, Value)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -337,30 +353,33 @@ impl Performative {
                 encode_value(&value, &mut out);
             }
             Self::Attach(attach) => {
-                let value = Value::described_list(
-                    DESC_ATTACH,
-                    vec![
-                        Value::String(attach.name.clone()),
-                        Value::Uint(attach.handle),
-                        Value::Bool(attach.role.as_bool()),
-                        attach.snd_settle_mode.map_or(Value::Null, Value::Ubyte),
-                        attach.rcv_settle_mode.map_or(Value::Null, Value::Ubyte),
-                        attach
-                            .source
-                            .as_ref()
-                            .map_or(Value::Null, |s| s.to_value(DESC_SOURCE)),
-                        attach
-                            .target
-                            .as_ref()
-                            .map_or(Value::Null, |t| t.to_value(DESC_TARGET)),
-                        Value::Null, // unsettled
-                        Value::Null, // incomplete-unsettled
-                        attach
-                            .initial_delivery_count
-                            .map_or(Value::Null, Value::Uint),
-                        attach.max_message_size.map_or(Value::Null, Value::Ulong),
-                    ],
-                );
+                let mut fields = vec![
+                    Value::String(attach.name.clone()),
+                    Value::Uint(attach.handle),
+                    Value::Bool(attach.role.as_bool()),
+                    attach.snd_settle_mode.map_or(Value::Null, Value::Ubyte),
+                    attach.rcv_settle_mode.map_or(Value::Null, Value::Ubyte),
+                    attach
+                        .source
+                        .as_ref()
+                        .map_or(Value::Null, |s| s.to_value(DESC_SOURCE)),
+                    attach
+                        .target
+                        .as_ref()
+                        .map_or(Value::Null, |t| t.to_value(DESC_TARGET)),
+                    Value::Null, // unsettled
+                    Value::Null, // incomplete-unsettled
+                    attach
+                        .initial_delivery_count
+                        .map_or(Value::Null, Value::Uint),
+                    attach.max_message_size.map_or(Value::Null, Value::Ulong),
+                ];
+                if !attach.properties.is_empty() {
+                    fields.push(Value::Null); // offered-capabilities
+                    fields.push(Value::Null); // desired-capabilities
+                    fields.push(Value::Map(attach.properties.clone())); // properties
+                }
+                let value = Value::described_list(DESC_ATTACH, fields);
                 encode_value(&value, &mut out);
             }
             Self::Flow(flow) => {
@@ -502,6 +521,11 @@ impl Performative {
                         .and_then(|v| Terminus::from_value(v, DESC_TARGET)),
                     initial_delivery_count: fields.get(9).and_then(Value::as_u32),
                     max_message_size: fields.get(10).and_then(Value::as_u64),
+                    properties: fields
+                        .get(13)
+                        .and_then(Value::as_map)
+                        .map(<[(Value, Value)]>::to_vec)
+                        .unwrap_or_default(),
                 }))
             }
             Descriptor::Code(DESC_FLOW) => Ok(Self::Flow(Flow {

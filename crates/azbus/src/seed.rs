@@ -2,9 +2,9 @@
 
 use crate::store::BrokerStore;
 use crate::wire::{
-    CorrelationFilterSpec, DEFAULT_LOCK_DURATION_MS, DEFAULT_MAX_DELIVERY_COUNT,
-    DEFAULT_MESSAGE_TTL_MS, EntityName, PropertyValue, QueueConfig, RuleConfig, RuleFilterSpec,
-    SubscriptionConfig, TopicConfig,
+    CorrelationFilterSpec, DEFAULT_DEDUP_WINDOW_MS, DEFAULT_LOCK_DURATION_MS,
+    DEFAULT_MAX_DELIVERY_COUNT, DEFAULT_MESSAGE_TTL_MS, EntityName, PropertyValue, QueueConfig,
+    RuleConfig, RuleFilterSpec, SubscriptionConfig, TopicConfig,
 };
 use azuniverse_clock::parse_duration;
 use azuniverse_seed::{DEFAULT_MAX_SEED_FILE_BYTES, load_seed_file, parse_seed_str};
@@ -42,6 +42,11 @@ pub struct QueueSeed {
     pub default_message_ttl: Option<String>,
     #[serde(default)]
     pub dead_lettering_on_message_expiration: bool,
+    #[serde(default)]
+    pub requires_session: bool,
+    #[serde(default)]
+    pub requires_duplicate_detection: bool,
+    pub duplicate_detection_history_time_window: Option<String>,
     pub forward_to: Option<String>,
     pub forward_dead_lettered_messages_to: Option<String>,
 }
@@ -52,6 +57,9 @@ pub struct QueueSeed {
 pub struct TopicSeed {
     pub name: String,
     pub default_message_ttl: Option<String>,
+    #[serde(default)]
+    pub requires_duplicate_detection: bool,
+    pub duplicate_detection_history_time_window: Option<String>,
     #[serde(default)]
     pub subscriptions: Vec<SubscriptionSeed>,
 }
@@ -68,6 +76,8 @@ pub struct SubscriptionSeed {
     pub dead_lettering_on_message_expiration: bool,
     #[serde(default = "default_true")]
     pub dead_lettering_on_filter_evaluation_exceptions: bool,
+    #[serde(default)]
+    pub requires_session: bool,
     pub forward_to: Option<String>,
     pub forward_dead_lettered_messages_to: Option<String>,
     #[serde(default)]
@@ -132,6 +142,10 @@ impl QueueSeed {
             .map(EntityName::parse)
             .transpose()
             .into_app_err("invalid forward_dead_lettered_messages_to entity name in seed file")?;
+        let dedup_window_ms = match &self.duplicate_detection_history_time_window {
+            Some(raw) => duration_ms(raw, "duplicate_detection_history_time_window")?,
+            None => DEFAULT_DEDUP_WINDOW_MS,
+        };
         Ok(QueueConfig {
             name,
             lock_duration_ms,
@@ -140,6 +154,9 @@ impl QueueSeed {
                 .unwrap_or(DEFAULT_MAX_DELIVERY_COUNT),
             default_ttl_ms,
             dead_letter_on_expiration: self.dead_lettering_on_message_expiration,
+            requires_session: self.requires_session,
+            requires_duplicate_detection: self.requires_duplicate_detection,
+            dedup_window_ms,
             forward_to,
             forward_dead_lettered_messages_to: forward_dlq,
         })
@@ -197,10 +214,16 @@ async fn apply_seed_document(store: &BrokerStore, doc: &SeedDocument) -> Result<
             Some(raw) => duration_ms(raw, "default_message_ttl")?,
             None => DEFAULT_MESSAGE_TTL_MS,
         };
+        let topic_dedup_ms = match &topic_seed.duplicate_detection_history_time_window {
+            Some(raw) => duration_ms(raw, "duplicate_detection_history_time_window")?,
+            None => DEFAULT_DEDUP_WINDOW_MS,
+        };
         store
             .ensure_topic(TopicConfig {
                 name: topic_name.clone(),
                 default_ttl_ms: topic_ttl,
+                requires_duplicate_detection: topic_seed.requires_duplicate_detection,
+                dedup_window_ms: topic_dedup_ms,
             })
             .await
             .into_app_err("failed to apply seeded topic")?;
@@ -245,6 +268,7 @@ async fn apply_seed_document(store: &BrokerStore, doc: &SeedDocument) -> Result<
                         dead_letter_on_expiration: sub_seed.dead_lettering_on_message_expiration,
                         dead_letter_on_filter_exception: sub_seed
                             .dead_lettering_on_filter_evaluation_exceptions,
+                        requires_session: sub_seed.requires_session,
                         forward_to: sub_forward_to,
                         forward_dead_lettered_messages_to: sub_forward_dlq,
                     },

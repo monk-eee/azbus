@@ -101,11 +101,41 @@ ALTER TABLE subscriptions ADD COLUMN forward_to TEXT;
 ALTER TABLE subscriptions ADD COLUMN forward_dead_lettered_messages_to TEXT;
 ";
 
+const MIGRATION_V5: &str = r"
+ALTER TABLE queues ADD COLUMN requires_session INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE queues ADD COLUMN requires_duplicate_detection INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE queues ADD COLUMN dedup_window_ms INTEGER NOT NULL DEFAULT 600000;
+ALTER TABLE topics ADD COLUMN requires_duplicate_detection INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE topics ADD COLUMN dedup_window_ms INTEGER NOT NULL DEFAULT 600000;
+ALTER TABLE subscriptions ADD COLUMN requires_session INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE dedup_window (
+    entity_path   TEXT NOT NULL,
+    message_id    TEXT NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (entity_path, message_id)
+);
+
+CREATE INDEX idx_dedup_expiry
+    ON dedup_window (entity_path, expires_at_ms);
+
+CREATE TABLE sessions (
+    entity_path     TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    locked_by       TEXT,
+    locked_until_ms INTEGER,
+    state_blob      BLOB,
+    updated_at_ms   INTEGER NOT NULL,
+    PRIMARY KEY (entity_path, session_id)
+);
+";
+
 const MIGRATIONS: &[Migration] = &[
     Migration::sql(1, MIGRATION_V1),
     Migration::sql(2, MIGRATION_V2),
     Migration::sql(3, MIGRATION_V3),
     Migration::sql(4, MIGRATION_V4),
+    Migration::sql(5, MIGRATION_V5),
 ];
 
 /// Azbus SQLite schema descriptor for `azuniverse-store`.
@@ -120,7 +150,7 @@ pub const BROKER_SCHEMA: Schema = Schema {
 pub struct BrokerStore {
     pub(crate) store: Store,
     pub(crate) clock: Arc<dyn Clock>,
-    token_counter: Arc<AtomicU64>,
+    pub(crate) token_counter: Arc<AtomicU64>,
 }
 
 impl BrokerStore {
@@ -157,8 +187,9 @@ impl BrokerStore {
                     "INSERT OR IGNORE INTO queues (
                         name, lock_duration_ms, max_delivery_count, default_ttl_ms,
                         dead_letter_on_expiration, next_sequence_number, created_at_ms,
-                        forward_to, forward_dead_lettered_messages_to
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)",
+                        forward_to, forward_dead_lettered_messages_to,
+                        requires_session, requires_duplicate_detection, dedup_window_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         config.name.as_str(),
                         i64::try_from(config.lock_duration_ms).unwrap_or(60_000),
@@ -171,6 +202,9 @@ impl BrokerStore {
                             .forward_dead_lettered_messages_to
                             .as_ref()
                             .map(EntityName::as_str),
+                        i64::from(config.requires_session),
+                        i64::from(config.requires_duplicate_detection),
+                        i64::try_from(config.dedup_window_ms).unwrap_or(600_000),
                     ],
                 )
                 .map_err(sql_err)?;
@@ -243,21 +277,66 @@ impl BrokerStore {
         let now_ms = self.clock.now_millis();
         self.store
             .write(move |tx| -> Result<Vec<SequenceNumber>, ServiceBusError> {
-                let row: Option<(i64, i64, Option<String>)> = tx
+                struct QueueMeta {
+                    default_ttl_ms: i64,
+                    next_seq: i64,
+                    forward_to: Option<String>,
+                    requires_session: bool,
+                    requires_dedup: bool,
+                    dedup_window_ms: i64,
+                }
+                let meta: Option<QueueMeta> = tx
                     .query_row(
-                        "SELECT default_ttl_ms, next_sequence_number, forward_to FROM queues WHERE name = ?1",
+                        "SELECT default_ttl_ms, next_sequence_number, forward_to,
+                                requires_session, requires_duplicate_detection, dedup_window_ms
+                         FROM queues WHERE name = ?1",
                         params![queue.as_str()],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| {
+                            Ok(QueueMeta {
+                                default_ttl_ms: r.get(0)?,
+                                next_seq: r.get(1)?,
+                                forward_to: r.get(2)?,
+                                requires_session: r.get::<_, i64>(3)? != 0,
+                                requires_dedup: r.get::<_, i64>(4)? != 0,
+                                dedup_window_ms: r.get(5)?,
+                            })
+                        },
                     )
                     .optional()
                     .map_err(sql_err)?;
-                let Some((default_ttl_ms, mut next_seq, forward_to)) = row else {
+                let Some(meta) = meta else {
                     return Err(ServiceBusError::EntityNotFound(queue.to_string()));
                 };
 
-                if let Some(dest) = forward_to {
-                    let mut assigned = Vec::with_capacity(messages.len());
-                    for msg in &messages {
+                if meta.requires_session
+                    && messages
+                        .iter()
+                        .any(|m| m.session_id.as_deref().is_none_or(str::is_empty))
+                {
+                    return Err(ServiceBusError::InvalidArgument(format!(
+                        "queue `{queue}` requires SessionId on every message"
+                    )));
+                }
+
+                let mut filtered = Vec::with_capacity(messages.len());
+                for msg in messages {
+                    if meta.requires_dedup
+                        && crate::store_sessions::is_duplicate_tx(
+                            tx,
+                            queue.as_str(),
+                            msg.message_id.as_deref(),
+                            now_ms,
+                            meta.dedup_window_ms,
+                        )?
+                    {
+                        continue;
+                    }
+                    filtered.push(msg);
+                }
+
+                if let Some(dest) = meta.forward_to {
+                    let mut assigned = Vec::with_capacity(filtered.len());
+                    for msg in &filtered {
                         if let Some(seq) = crate::store_forward::deliver_to_destination_tx(
                             tx,
                             &dest,
@@ -273,8 +352,10 @@ impl BrokerStore {
                     return Ok(assigned);
                 }
 
-                let mut assigned = Vec::with_capacity(messages.len());
-                for msg in messages {
+                let default_ttl_ms = meta.default_ttl_ms;
+                let mut next_seq = meta.next_seq;
+                let mut assigned = Vec::with_capacity(filtered.len());
+                for msg in filtered {
                     let seq = next_seq;
                     next_seq = next_seq.saturating_add(1);
                     let ttl_ms = msg
@@ -886,9 +967,9 @@ impl BrokerStore {
     }
 }
 
-struct RawMessageRow {
-    sequence_number: i64,
-    delivery_count: i64,
+pub(crate) struct RawMessageRow {
+    pub(crate) sequence_number: i64,
+    pub(crate) delivery_count: i64,
     enqueued_at_ms: i64,
     expires_at_ms: i64,
     scheduled_enqueue_ms: Option<i64>,
@@ -908,7 +989,7 @@ struct RawMessageRow {
 }
 
 impl RawMessageRow {
-    fn from_row(
+    pub(crate) fn from_row(
         r: &azuniverse_store::rusqlite::Row<'_>,
     ) -> azuniverse_store::rusqlite::Result<Self> {
         Ok(Self {
@@ -933,7 +1014,7 @@ impl RawMessageRow {
         })
     }
 
-    fn into_broker_message(
+    pub(crate) fn into_broker_message(
         self,
         sub_queue: SubQueue,
         lock_token: Option<LockToken>,
@@ -968,7 +1049,7 @@ impl RawMessageRow {
     }
 }
 
-fn sweep_queue(
+pub(crate) fn sweep_queue(
     tx: &azuniverse_store::rusqlite::Transaction<'_>,
     queue: &str,
     now_ms: i64,
@@ -1069,7 +1150,7 @@ fn move_to_dlq(
     crate::store_forward::move_or_forward_dlq_tx(tx, queue, seq, reason, description, now_ms)
 }
 
-fn next_lock_token(counter: &AtomicU64, now_ms: i64, seq: i64) -> LockToken {
+pub(crate) fn next_lock_token(counter: &AtomicU64, now_ms: i64, seq: i64) -> LockToken {
     let n = counter.fetch_add(1, Ordering::Relaxed);
     let mut bytes = [0u8; 16];
     bytes[..8]
@@ -1090,13 +1171,13 @@ pub(crate) fn sql_err(error: azuniverse_store::rusqlite::Error) -> ServiceBusErr
     ServiceBusError::Storage(error.to_string())
 }
 
-struct EntitySettings {
-    lock_duration_ms: i64,
-    max_delivery_count: i64,
-    dlq_on_expiry: bool,
+pub(crate) struct EntitySettings {
+    pub(crate) lock_duration_ms: i64,
+    pub(crate) max_delivery_count: i64,
+    pub(crate) dlq_on_expiry: bool,
 }
 
-fn load_entity_settings(
+pub(crate) fn load_entity_settings(
     tx: &azuniverse_store::rusqlite::Transaction<'_>,
     entity_path: &str,
 ) -> Result<EntitySettings, ServiceBusError> {

@@ -11,13 +11,16 @@ use crate::wire::{
 use azbus_amqp::{
     AmqpError, AmqpMessage, Attach, Begin, CbsRequest, DeliveryState, Detach, Disposition,
     ErrorCondition, Flow, Frame, FrameType, MAX_FRAME_SIZE, Open, Performative, ProtocolHeader,
-    Role, SaslCode, SaslFrame, Transfer,
+    Role, SaslCode, SaslFrame, Transfer, Value,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::Notify;
+
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_MAX_FRAME_SIZE: u32 = 262_144;
 const INITIAL_RECEIVER_CREDIT: u32 = 1000;
@@ -157,6 +160,7 @@ enum LinkKind {
         queue: EntityName,
         sub_queue: SubQueue,
         mode: ReceiveMode,
+        session_id: Option<String>,
     },
 }
 
@@ -215,12 +219,20 @@ pub async fn serve_connection<S>(stream: S, broker: BrokerState) -> Result<(), A
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let conn_owner = format!("conn-{}", NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed));
     let rec = broker
         .recorder
         .as_ref()
         .map(|recorder| recorder.open_connection());
     let mut io = ConnIo { stream, rec };
-    let result = serve_connection_inner(&mut io, &broker).await;
+    let mut held_sessions: Vec<(EntityName, String)> = Vec::new();
+    let result = serve_connection_inner(&mut io, &broker, &conn_owner, &mut held_sessions).await;
+    for (entity, sid) in held_sessions {
+        let _ = broker
+            .store
+            .release_session_lock(entity, sid, conn_owner.clone())
+            .await;
+    }
     if let Some(recorder) = &broker.recorder {
         let _ = recorder.flush();
     }
@@ -230,6 +242,8 @@ where
 async fn serve_connection_inner<S>(
     io: &mut ConnIo<S>,
     broker: &BrokerState,
+    conn_owner: &str,
+    held_sessions: &mut Vec<(EntityName, String)>,
 ) -> Result<(), AmqpError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -350,7 +364,7 @@ where
             }
             Performative::Attach(attach) => {
                 if let Some(session) = sessions.get_mut(&frame.channel) {
-                    handle_attach(io, broker, session, attach).await?;
+                    handle_attach(io, broker, session, attach, conn_owner, held_sessions).await?;
                 }
             }
             Performative::Flow(flow) => {
@@ -372,6 +386,18 @@ where
                 if let Some(session) = sessions.get_mut(&frame.channel)
                     && let Some(link) = session.links_by_remote.remove(&detach.handle)
                 {
+                    if let LinkKind::QueueOutbound {
+                        queue,
+                        session_id: Some(sid),
+                        ..
+                    } = &link.kind
+                    {
+                        let _ = broker
+                            .store
+                            .release_session_lock(queue.clone(), sid.clone(), conn_owner.to_owned())
+                            .await;
+                        held_sessions.retain(|(q, s)| !(q == queue && s == sid));
+                    }
                     let reply = Performative::Detach(Detach {
                         handle: link.local_handle,
                         closed: detach.closed,
@@ -400,7 +426,9 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
     stream: &mut ConnIo<S>,
     broker: &BrokerState,
     session: &mut SessionState,
-    client_attach: Attach,
+    mut client_attach: Attach,
+    conn_owner: &str,
+    held_sessions: &mut Vec<(EntityName, String)>,
 ) -> Result<(), AmqpError> {
     let local_handle = session.next_local_handle;
     session.next_local_handle = session.next_local_handle.saturating_add(1);
@@ -440,11 +468,16 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                         } else {
                             ReceiveMode::PeekLock
                         };
-                        Ok(LinkKind::QueueOutbound {
-                            queue: name,
+                        attach_outbound_entity(
+                            broker,
+                            name,
                             sub_queue,
                             mode,
-                        })
+                            &mut client_attach,
+                            conn_owner,
+                            held_sessions,
+                        )
+                        .await
                     }
                 },
                 Ok(false) => {
@@ -479,11 +512,16 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                 } else {
                     ReceiveMode::PeekLock
                 };
-                Ok(LinkKind::QueueOutbound {
-                    queue: subscription_storage_path(&topic, &subscription),
+                attach_outbound_entity(
+                    broker,
+                    subscription_storage_path(&topic, &subscription),
                     sub_queue,
                     mode,
-                })
+                    &mut client_attach,
+                    conn_owner,
+                    held_sessions,
+                )
+                .await
             }
             Ok(true) => Err(ServiceBusError::InvalidArgument(
                 "cannot attach sender link directly to a subscription".to_owned(),
@@ -540,6 +578,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                     None
                 },
                 max_message_size: Some(262_144),
+                properties: client_attach.properties.clone(),
             });
             write_frame(stream, &Frame::amqp(session.local_channel, reply.encode())).await?;
 
@@ -601,6 +640,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                     None
                 },
                 max_message_size: None,
+                properties: Vec::new(),
             });
             write_frame(stream, &Frame::amqp(session.local_channel, reply.encode())).await?;
 
@@ -988,6 +1028,7 @@ async fn pump_deliveries<S: AsyncWrite + Unpin>(
                         queue,
                         sub_queue,
                         mode,
+                        session_id,
                     } = &link.kind
                     {
                         Some((
@@ -995,6 +1036,7 @@ async fn pump_deliveries<S: AsyncWrite + Unpin>(
                             queue.clone(),
                             *sub_queue,
                             *mode,
+                            session_id.clone(),
                             (link.credit as usize).min(32),
                         ))
                     } else {
@@ -1002,48 +1044,60 @@ async fn pump_deliveries<S: AsyncWrite + Unpin>(
                     }
                 });
 
-            if let Some((local_handle, queue, sub_queue, mode, limit)) = queue_pull
-                && let Ok(messages) = broker
-                    .store
-                    .receive(queue.clone(), sub_queue, mode, limit)
-                    .await
-            {
-                for msg in messages {
-                    let delivery_id = session.next_outgoing_id;
-                    session.next_outgoing_id = session.next_outgoing_id.wrapping_add(1);
-                    if let Some(link) = session.links_by_remote.get_mut(&remote_handle) {
-                        link.credit = link.credit.saturating_sub(1);
-                        link.delivery_count = link.delivery_count.wrapping_add(1);
+            if let Some((local_handle, queue, sub_queue, mode, session_id, limit)) = queue_pull {
+                let recv_res = match session_id {
+                    Some(sid) => {
+                        broker
+                            .store
+                            .receive_for_session(queue.clone(), sub_queue, sid, mode, limit)
+                            .await
                     }
-                    let (delivery_tag, settled) = match (mode, msg.lock_token) {
-                        (ReceiveMode::PeekLock, Some(token)) => {
-                            session.unsettled.insert(
-                                delivery_id,
-                                UnsettledDelivery {
-                                    queue: queue.clone(),
-                                    sub_queue,
-                                    lock_token: token,
-                                },
-                            );
-                            (token.as_bytes().to_vec(), false)
+                    None => {
+                        broker
+                            .store
+                            .receive(queue.clone(), sub_queue, mode, limit)
+                            .await
+                    }
+                };
+                if let Ok(messages) = recv_res {
+                    for msg in messages {
+                        let delivery_id = session.next_outgoing_id;
+                        session.next_outgoing_id = session.next_outgoing_id.wrapping_add(1);
+                        if let Some(link) = session.links_by_remote.get_mut(&remote_handle) {
+                            link.credit = link.credit.saturating_sub(1);
+                            link.delivery_count = link.delivery_count.wrapping_add(1);
                         }
-                        _ => {
-                            let tag = next_tag.to_be_bytes().to_vec();
-                            *next_tag = next_tag.wrapping_add(1);
-                            (tag, true)
-                        }
-                    };
-                    let payload = broker_to_amqp_message(&msg).encode();
-                    let tx = Performative::Transfer(Transfer {
-                        handle: local_handle,
-                        delivery_id: Some(delivery_id),
-                        delivery_tag: Some(delivery_tag),
-                        message_format: 0,
-                        settled,
-                        more: false,
-                        payload,
-                    });
-                    write_frame(stream, &Frame::amqp(session.local_channel, tx.encode())).await?;
+                        let (delivery_tag, settled) = match (mode, msg.lock_token) {
+                            (ReceiveMode::PeekLock, Some(token)) => {
+                                session.unsettled.insert(
+                                    delivery_id,
+                                    UnsettledDelivery {
+                                        queue: queue.clone(),
+                                        sub_queue,
+                                        lock_token: token,
+                                    },
+                                );
+                                (token.as_bytes().to_vec(), false)
+                            }
+                            _ => {
+                                let tag = next_tag.to_be_bytes().to_vec();
+                                *next_tag = next_tag.wrapping_add(1);
+                                (tag, true)
+                            }
+                        };
+                        let payload = broker_to_amqp_message(&msg).encode();
+                        let tx = Performative::Transfer(Transfer {
+                            handle: local_handle,
+                            delivery_id: Some(delivery_id),
+                            delivery_tag: Some(delivery_tag),
+                            message_format: 0,
+                            settled,
+                            more: false,
+                            payload,
+                        });
+                        write_frame(stream, &Frame::amqp(session.local_channel, tx.encode()))
+                            .await?;
+                    }
                 }
             }
         }
@@ -1100,4 +1154,88 @@ fn find_management_outbound_mut<'a>(
         .find(|l| matches!(l.kind, LinkKind::ManagementOutbound { .. }))
         .map(|l| l.remote_handle)?;
     session.links_by_remote.get_mut(&fallback)
+}
+
+async fn attach_outbound_entity(
+    broker: &BrokerState,
+    entity: EntityName,
+    sub_queue: SubQueue,
+    mode: ReceiveMode,
+    client_attach: &mut Attach,
+    conn_owner: &str,
+    held_sessions: &mut Vec<(EntityName, String)>,
+) -> Result<LinkKind, ServiceBusError> {
+    let requires_session = if sub_queue == SubQueue::Main {
+        broker
+            .store
+            .entity_requires_session(entity.clone())
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if !requires_session {
+        return Ok(LinkKind::QueueOutbound {
+            queue: entity,
+            sub_queue,
+            mode,
+            session_id: None,
+        });
+    }
+
+    let filter_entry = client_attach.source.as_ref().and_then(|src| {
+        src.filter
+            .iter()
+            .find(|(k, _)| k.as_str() == Some("com.microsoft:session-filter"))
+            .map(|(_, v)| v.clone())
+    });
+    let Some(filter_val) = filter_entry else {
+        return Err(ServiceBusError::SessionCannotBeLocked(format!(
+            "entity `{entity}` requires a session receiver"
+        )));
+    };
+    let requested = match filter_val {
+        Value::Null => None,
+        Value::String(s) | Value::Symbol(s) => Some(s),
+        _ => {
+            return Err(ServiceBusError::InvalidArgument(
+                "com.microsoft:session-filter must be string or null".to_owned(),
+            ));
+        }
+    };
+    let (locked_sid, until_ms) = broker
+        .store
+        .acquire_session_lock(entity.clone(), requested, conn_owner.to_owned())
+        .await?;
+    held_sessions.push((entity.clone(), locked_sid.clone()));
+
+    // Echo resolved session_id in Attach.source.filter and locked-until ticks in Attach.properties.
+    let dotnet_ticks = until_ms
+        .saturating_add(62_135_596_800_000)
+        .saturating_mul(10_000);
+    client_attach.properties = vec![(
+        Value::Symbol("com.microsoft:locked-until-utc".to_owned()),
+        Value::Long(dotnet_ticks),
+    )];
+    if let Some(src) = &mut client_attach.source {
+        if let Some((_, val)) = src
+            .filter
+            .iter_mut()
+            .find(|(k, _)| k.as_str() == Some("com.microsoft:session-filter"))
+        {
+            *val = Value::String(locked_sid.clone());
+        } else {
+            src.filter.push((
+                Value::Symbol("com.microsoft:session-filter".to_owned()),
+                Value::String(locked_sid.clone()),
+            ));
+        }
+    }
+
+    Ok(LinkKind::QueueOutbound {
+        queue: entity,
+        sub_queue,
+        mode,
+        session_id: Some(locked_sid),
+    })
 }

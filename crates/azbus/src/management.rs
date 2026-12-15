@@ -78,6 +78,18 @@ pub async fn handle_management_request(
         "com.microsoft:remove-rule" => {
             handle_remove_rule(broker, queue, correlation_id, entries).await
         }
+        "com.microsoft:get-session-state" => {
+            handle_get_session_state(broker, queue, correlation_id, entries).await
+        }
+        "com.microsoft:set-session-state" => {
+            handle_set_session_state(broker, queue, correlation_id, entries).await
+        }
+        "com.microsoft:renew-session-lock" => {
+            handle_renew_session_lock(broker, queue, correlation_id, entries).await
+        }
+        "com.microsoft:get-message-sessions" => {
+            handle_get_message_sessions(broker, queue, correlation_id, entries).await
+        }
         other => error_response(
             correlation_id,
             501,
@@ -745,13 +757,132 @@ fn error_response(
 
 fn domain_error_response(correlation_id: Option<Value>, err: &ServiceBusError) -> AmqpMessage {
     let code = match err {
-        ServiceBusError::MessageLockLost(_) => 410,
+        ServiceBusError::MessageLockLost(_) | ServiceBusError::SessionLockLost(_) => 410,
+        ServiceBusError::SessionCannotBeLocked(_) => 409,
         ServiceBusError::EntityNotFound(_) | ServiceBusError::MessageNotFound(_) => 404,
         ServiceBusError::InvalidArgument(_) | ServiceBusError::InvalidEntityName(_) => 400,
         ServiceBusError::Unauthorized(_) => 401,
         ServiceBusError::Storage(_) => 500,
     };
     error_response(correlation_id, code, &err.to_string(), err.amqp_condition())
+}
+
+async fn handle_get_session_state(
+    broker: &BrokerState,
+    entity: &EntityName,
+    correlation_id: Option<Value>,
+    entries: &[(Value, Value)],
+) -> AmqpMessage {
+    let Some(sid) = map_str(entries, "session-id") else {
+        return error_response(
+            correlation_id,
+            400,
+            "get-session-state missing `session-id`",
+            "amqp:invalid-field",
+        );
+    };
+    match broker
+        .store
+        .get_session_state(entity.clone(), sid.to_owned())
+        .await
+    {
+        Ok(state) => {
+            let val = state.map_or(Value::Null, Value::Binary);
+            let body = MessageBody::Value(Value::Map(vec![(
+                Value::String("session-state".to_owned()),
+                val,
+            )]));
+            ok_response(correlation_id, 200, "OK", body)
+        }
+        Err(err) => domain_error_response(correlation_id, &err),
+    }
+}
+
+async fn handle_set_session_state(
+    broker: &BrokerState,
+    entity: &EntityName,
+    correlation_id: Option<Value>,
+    entries: &[(Value, Value)],
+) -> AmqpMessage {
+    let Some(sid) = map_str(entries, "session-id") else {
+        return error_response(
+            correlation_id,
+            400,
+            "set-session-state missing `session-id`",
+            "amqp:invalid-field",
+        );
+    };
+    let state = map_value(entries, "session-state")
+        .and_then(Value::as_bytes)
+        .map(<[u8]>::to_vec);
+    match broker
+        .store
+        .set_session_state(entity.clone(), sid.to_owned(), state)
+        .await
+    {
+        Ok(()) => ok_response(correlation_id, 200, "OK", MessageBody::Empty),
+        Err(err) => domain_error_response(correlation_id, &err),
+    }
+}
+
+async fn handle_renew_session_lock(
+    broker: &BrokerState,
+    entity: &EntityName,
+    correlation_id: Option<Value>,
+    entries: &[(Value, Value)],
+) -> AmqpMessage {
+    let Some(sid) = map_str(entries, "session-id") else {
+        return error_response(
+            correlation_id,
+            400,
+            "renew-session-lock missing `session-id`",
+            "amqp:invalid-field",
+        );
+    };
+    match broker
+        .store
+        .renew_session_lock(entity.clone(), sid.to_owned())
+        .await
+    {
+        Ok(until_ms) => {
+            let body = MessageBody::Value(Value::Map(vec![(
+                Value::String("expiration".to_owned()),
+                Value::Timestamp(until_ms),
+            )]));
+            ok_response(correlation_id, 200, "OK", body)
+        }
+        Err(err) => domain_error_response(correlation_id, &err),
+    }
+}
+
+async fn handle_get_message_sessions(
+    broker: &BrokerState,
+    entity: &EntityName,
+    correlation_id: Option<Value>,
+    entries: &[(Value, Value)],
+) -> AmqpMessage {
+    let skip = map_value(entries, "skip")
+        .and_then(Value::as_i64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0);
+    let top = map_value(entries, "top")
+        .and_then(Value::as_i64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(100);
+    match broker.store.list_sessions(entity.clone(), skip, top).await {
+        Ok(ids) if ids.is_empty() => {
+            ok_response(correlation_id, 204, "NoContent", MessageBody::Empty)
+        }
+        Ok(ids) => {
+            let values: Vec<Value> = ids.into_iter().map(Value::String).collect();
+            let body = MessageBody::Value(Value::Map(vec![(
+                Value::String("sessions-ids".to_owned()),
+                Value::Array(values),
+            )]));
+            ok_response(correlation_id, 200, "OK", body)
+        }
+        Err(err) => domain_error_response(correlation_id, &err),
+    }
 }
 
 /// Converts between RFC 4122 big-endian UUID bytes and .NET `Guid` mixed-endian bytes.

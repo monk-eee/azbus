@@ -153,6 +153,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             target: Some(Terminus::with_address("$cbs")),
             initial_delivery_count: Some(0),
             max_message_size: None,
+            properties: Vec::new(),
         });
         write_frame(&mut client, &Frame::amqp(0, cbs_send_attach.encode())).await;
         assert!(matches!(
@@ -174,6 +175,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             target: Some(Terminus::with_address("cbs-reply-0")),
             initial_delivery_count: None,
             max_message_size: None,
+            properties: Vec::new(),
         });
         write_frame(&mut client, &Frame::amqp(0, cbs_recv_attach.encode())).await;
         assert!(matches!(
@@ -255,6 +257,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             target: Some(Terminus::with_address("orders")),
             initial_delivery_count: Some(0),
             max_message_size: None,
+            properties: Vec::new(),
         });
         write_frame(&mut client, &Frame::amqp(0, q_send_attach.encode())).await;
         let _ = read_frame(&mut client).await; // Attach
@@ -347,6 +350,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             target: Some(Terminus::with_address("client-recv")),
             initial_delivery_count: None,
             max_message_size: None,
+            properties: Vec::new(),
         });
         write_frame(&mut client, &Frame::amqp(0, q_recv_attach.encode())).await;
         let _ = read_frame(&mut client).await; // Attach
@@ -442,6 +446,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             target: Some(Terminus::with_address("client-missing")),
             initial_delivery_count: None,
             max_message_size: None,
+            properties: Vec::new(),
         });
         write_frame(&mut client, &Frame::amqp(0, missing_attach.encode())).await;
         let _ = read_frame(&mut client).await; // Attach(source: None)
@@ -466,6 +471,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             target: Some(Terminus::with_address("client-dlq")),
             initial_delivery_count: None,
             max_message_size: None,
+            properties: Vec::new(),
         });
         write_frame(&mut client, &Frame::amqp(0, dlq_attach.encode())).await;
         let _ = read_frame(&mut client).await; // Attach

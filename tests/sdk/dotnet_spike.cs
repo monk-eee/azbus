@@ -115,4 +115,50 @@ var a2 = await allSub.ReceiveMessageAsync(TimeSpan.FromSeconds(5))
 if (a1.Body.ToString() != "topic-urgent" || a2.Body.ToString() != "topic-low")
     throw new InvalidOperationException("Unexpected all subscription messages");
 
-Console.WriteLine("DOTNET_SDK_SPIKE_OK: queue + $management + topics/subscriptions/SQL-92 filter+action passed");
+// 8. Duplicate detection (`dedup-orders`): duplicate MessageId silently dropped.
+await using var dedupSender = client.CreateSender("dedup-orders");
+await dedupSender.SendMessageAsync(new ServiceBusMessage("dedup-first") { MessageId = "unique-42" });
+await dedupSender.SendMessageAsync(new ServiceBusMessage("dedup-second-ignored") { MessageId = "unique-42" });
+await using var dedupReceiver = client.CreateReceiver("dedup-orders", new ServiceBusReceiverOptions
+{
+    ReceiveMode = ServiceBusReceiveMode.ReceiveAndDelete,
+});
+var d1 = await dedupReceiver.ReceiveMessageAsync(TimeSpan.FromSeconds(5))
+    ?? throw new InvalidOperationException("Expected dedup msg 1");
+if (d1.Body.ToString() != "dedup-first")
+    throw new InvalidOperationException($"Unexpected dedup body: {d1.Body}");
+var d2 = await dedupReceiver.ReceiveMessageAsync(TimeSpan.FromMilliseconds(400));
+if (d2 != null)
+    throw new InvalidOperationException($"Expected duplicate to be dropped, got: {d2.Body}");
+
+// 9. Message Sessions (`session-orders`): specific session, session state, renew lock, accept-next-session.
+await using var sessSender = client.CreateSender("session-orders");
+await sessSender.SendMessageAsync(new ServiceBusMessage("alpha-1") { SessionId = "alpha" });
+await sessSender.SendMessageAsync(new ServiceBusMessage("beta-1") { SessionId = "beta" });
+
+await using (var alphaRecv = await client.AcceptSessionAsync("session-orders", "alpha"))
+{
+    var sm1 = await alphaRecv.ReceiveMessageAsync(TimeSpan.FromSeconds(5))
+        ?? throw new InvalidOperationException("Expected alpha session msg");
+    if (sm1.Body.ToString() != "alpha-1" || sm1.SessionId != "alpha")
+        throw new InvalidOperationException($"Unexpected alpha session msg: {sm1.SessionId}/{sm1.Body}");
+    await alphaRecv.SetSessionStateAsync(BinaryData.FromString("state-alpha"));
+    var state = await alphaRecv.GetSessionStateAsync();
+    if (state.ToString() != "state-alpha")
+        throw new InvalidOperationException($"Unexpected session state: {state}");
+    await alphaRecv.RenewSessionLockAsync();
+    await alphaRecv.CompleteMessageAsync(sm1);
+}
+
+await using (var nextRecv = await client.AcceptNextSessionAsync("session-orders"))
+{
+    if (nextRecv.SessionId != "beta")
+        throw new InvalidOperationException($"Expected next session `beta`, got `{nextRecv.SessionId}`");
+    var sm2 = await nextRecv.ReceiveMessageAsync(TimeSpan.FromSeconds(5))
+        ?? throw new InvalidOperationException("Expected beta session msg");
+    if (sm2.Body.ToString() != "beta-1")
+        throw new InvalidOperationException($"Unexpected beta msg: {sm2.Body}");
+    await nextRecv.CompleteMessageAsync(sm2);
+}
+
+Console.WriteLine("DOTNET_SDK_SPIKE_OK: queues + $management + topics/SQL-92 + dedup + sessions passed");
