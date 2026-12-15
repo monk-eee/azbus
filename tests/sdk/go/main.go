@@ -98,7 +98,11 @@ func main() {
 	}
 	must(receiver.DeferMessage(ctx, m3, nil), "DeferMessage")
 
-	defMsgs, err := receiver.ReceiveDeferredMessages(ctx, []int64{m3.SequenceNumber}, nil)
+	if m3.SequenceNumber == nil {
+		fmt.Fprintf(os.Stderr, "expected m3 sequence number\n")
+		os.Exit(1)
+	}
+	defMsgs, err := receiver.ReceiveDeferredMessages(ctx, []int64{*m3.SequenceNumber}, nil)
 	must(err, "ReceiveDeferredMessages")
 	if len(defMsgs) != 1 || string(defMsgs[0].Body) != "go-batch-2" {
 		fmt.Fprintf(os.Stderr, "unexpected deferred msg\n")
@@ -115,7 +119,7 @@ func main() {
 	must(err, "ScheduleMessages due")
 	schedMsgs, err := receiver.ReceiveMessages(ctx, 1, nil)
 	must(err, "ReceiveMessages scheduled")
-	if string(schedMsgs[0].Body) != "go-scheduled-due" || schedMsgs[0].SequenceNumber != dueSeqs[0] {
+	if string(schedMsgs[0].Body) != "go-scheduled-due" || schedMsgs[0].SequenceNumber == nil || *schedMsgs[0].SequenceNumber != dueSeqs[0] {
 		fmt.Fprintf(os.Stderr, "unexpected scheduled msg\n")
 		os.Exit(1)
 	}
