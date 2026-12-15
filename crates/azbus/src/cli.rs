@@ -1,11 +1,13 @@
 //! `azbus` command-line interface built directly on `azuniverse-runtime`.
 
+use crate::store::BROKER_SCHEMA;
 use crate::wire::EntityName;
 use crate::{DEFAULT_ADMIN_PORT, DEFAULT_AMQP_PORT, DEFAULT_HTTP_PORT, ServerOptions, run_serve};
 use azuniverse_runtime::boot::{BootOptions, block_on_with, disable_seismograph_recording};
 use azuniverse_runtime::{
     RuntimeArgs, RuntimeDefaults, admin_get, init_logging, validate_bind_safety,
 };
+use azuniverse_store::{DiskLayout, inspect, require_directory};
 use clap::{Args, Parser, Subcommand};
 use ohno::{AppError, IntoAppError as _};
 use std::path::PathBuf;
@@ -31,8 +33,19 @@ enum Command {
     Serve(ServeCmd),
     /// Check the status of a running Azbus instance via its admin port.
     Status,
+    /// Inspect the local data directory and SQLite schema version.
+    Doctor,
+    /// Remove the Azbus SQLite database files under `--location` (requires `--yes`).
+    Reset(ResetCmd),
     /// Print ready-to-use local Service Bus environment variables.
     Env(EnvCmd),
+}
+
+#[derive(Args, Debug)]
+struct ResetCmd {
+    /// Confirm destructive deletion of local Azbus state.
+    #[arg(long)]
+    yes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -111,6 +124,53 @@ fn run() -> Result<(), AppError> {
             let resp =
                 admin_get(&url, "/status").into_app_err("could not query Azbus admin server")?;
             println!("{}", resp.body);
+            Ok(())
+        }
+        Command::Doctor => {
+            let Some(dir) = runtime_cfg.location else {
+                println!("mode: in-memory (no on-disk database to inspect)");
+                return Ok(());
+            };
+            let layout = DiskLayout {
+                directory: dir.clone(),
+                database: "azbus.db".to_owned(),
+                lock: "azbus.lock".to_owned(),
+            };
+            let found = inspect(&layout, &BROKER_SCHEMA)
+                .into_app_err("failed to inspect Azbus data directory")?;
+            match found {
+                Some(version) => println!(
+                    "ok: {} (schema v{}, supported v{})",
+                    layout.database_path().display(),
+                    version,
+                    BROKER_SCHEMA.supported()
+                ),
+                None => println!("ok: {} (not yet initialized)", dir.display()),
+            }
+            Ok(())
+        }
+        Command::Reset(args) => {
+            if !args.yes {
+                return Err(ohno::app_err!("refusing destructive reset without --yes"));
+            }
+            let Some(dir) = runtime_cfg.location else {
+                return Err(ohno::app_err!(
+                    "--in-memory has no persistent state to reset"
+                ));
+            };
+            if !dir.exists() {
+                println!("nothing to reset: {} does not exist", dir.display());
+                return Ok(());
+            }
+            require_directory(&dir).into_app_err("unsafe data directory")?;
+            for name in ["azbus.db", "azbus.db-wal", "azbus.db-shm", "azbus.lock"] {
+                let path = dir.join(name);
+                if path.exists() {
+                    std::fs::remove_file(&path)
+                        .into_app_err(format!("failed to remove {}", path.display()))?;
+                }
+            }
+            println!("reset complete: {}", dir.display());
             Ok(())
         }
         Command::Env(args) => {

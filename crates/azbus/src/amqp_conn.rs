@@ -1,15 +1,17 @@
 //! Async AMQP 1.0 connection driver running on `arty` workers via `azuniverse-runtime`.
 
 use crate::amqp_convert::{amqp_to_new_message, broker_to_amqp_message};
+use crate::management::handle_management_request;
 use crate::store::BrokerStore;
 use crate::wire::{EntityName, EntityTarget, LockToken, ReceiveMode, ServiceBusError, SubQueue};
 use azbus_amqp::{
     AmqpError, AmqpMessage, Attach, Begin, CbsRequest, DeliveryState, Detach, Disposition,
-    ErrorCondition, Flow, Frame, FrameType, MAX_FRAME_SIZE, MessageBody, MessageProperties, Open,
-    Performative, ProtocolHeader, Role, SaslCode, SaslFrame, Transfer, Value,
+    ErrorCondition, Flow, Frame, FrameType, MAX_FRAME_SIZE, Open, Performative, ProtocolHeader,
+    Role, SaslCode, SaslFrame, Transfer,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::Notify;
 
@@ -176,6 +178,12 @@ where
         )
         .await?;
 
+        let has_waiting_receiver = sessions.values().any(|s| {
+            s.links_by_remote
+                .values()
+                .any(|l| l.credit > 0 && matches!(l.kind, LinkKind::QueueOutbound { .. }))
+        });
+
         let frame_opt = tokio::select! {
             res = read_frame_or_eof(&mut stream, negotiated_max_frame) => res?,
             () = &mut notified => {
@@ -186,6 +194,10 @@ where
                     &mut next_delivery_tag_seq,
                 )
                 .await?;
+                continue;
+            }
+            () = tokio::time::sleep(Duration::from_millis(250)), if has_waiting_receiver => {
+                // Re-check due scheduled messages and expired locks for waiting receivers.
                 continue;
             }
         };
@@ -651,6 +663,15 @@ async fn handle_disposition<S: AsyncWrite + Unpin>(
                         .complete(entry.queue, entry.sub_queue, entry.lock_token)
                         .await
                 }
+                Some(DeliveryState::Modified {
+                    undeliverable_here: true,
+                    ..
+                }) => {
+                    broker
+                        .store
+                        .defer(entry.queue, entry.sub_queue, entry.lock_token)
+                        .await
+                }
                 Some(DeliveryState::Released | DeliveryState::Modified { .. }) => {
                     let res = broker
                         .store
@@ -955,195 +976,4 @@ fn find_management_outbound_mut<'a>(
         .find(|l| matches!(l.kind, LinkKind::ManagementOutbound { .. }))
         .map(|l| l.remote_handle)?;
     session.links_by_remote.get_mut(&fallback)
-}
-
-async fn handle_management_request(
-    broker: &BrokerState,
-    queue: &EntityName,
-    sub_queue: SubQueue,
-    req: &AmqpMessage,
-) -> AmqpMessage {
-    let correlation_id = req.properties.as_ref().and_then(|p| p.message_id.clone());
-    let operation = req
-        .application_properties
-        .iter()
-        .find(|(k, _)| k == "operation")
-        .and_then(|(_, v)| v.as_str())
-        .unwrap_or_default();
-
-    if operation != "com.microsoft:update-disposition" {
-        return management_response(
-            correlation_id,
-            501,
-            &format!("unsupported management operation `{operation}`"),
-            Some("amqp:not-implemented"),
-        );
-    }
-
-    let entries = match &req.body {
-        MessageBody::Value(Value::Map(m)) => m.as_slice(),
-        _ => {
-            return management_response(
-                correlation_id,
-                400,
-                "update-disposition body must be an AMQP map",
-                Some("amqp:invalid-field"),
-            );
-        }
-    };
-
-    let status = entries
-        .iter()
-        .find(|(k, _)| k.as_str() == Some("disposition-status"))
-        .and_then(|(_, v)| v.as_str())
-        .unwrap_or_default();
-    let dlq_reason = entries
-        .iter()
-        .find(|(k, _)| k.as_str() == Some("deadletter-reason"))
-        .and_then(|(_, v)| v.as_str())
-        .unwrap_or("DeadLettered")
-        .to_owned();
-    let dlq_desc = entries
-        .iter()
-        .find(|(k, _)| k.as_str() == Some("deadletter-description"))
-        .and_then(|(_, v)| v.as_str())
-        .unwrap_or("")
-        .to_owned();
-
-    let tokens: Vec<LockToken> = entries
-        .iter()
-        .find(|(k, _)| k.as_str() == Some("lock-tokens"))
-        .and_then(|(_, v)| v.as_list())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    Value::Uuid(bytes) => Some(LockToken(*bytes)),
-                    Value::Binary(b) if b.len() == 16 => {
-                        let mut arr = [0u8; 16];
-                        arr.copy_from_slice(b);
-                        Some(LockToken(arr))
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    for token in tokens {
-        let swapped = swap_dotnet_guid(token);
-        let result = match status {
-            "completed" => match broker.store.complete(queue.clone(), sub_queue, token).await {
-                Err(ServiceBusError::MessageLockLost(_)) => {
-                    broker
-                        .store
-                        .complete(queue.clone(), sub_queue, swapped)
-                        .await
-                }
-                other => other,
-            },
-            "abandoned" => match broker.store.abandon(queue.clone(), sub_queue, token).await {
-                Err(ServiceBusError::MessageLockLost(_)) => {
-                    broker
-                        .store
-                        .abandon(queue.clone(), sub_queue, swapped)
-                        .await
-                }
-                other => other,
-            },
-            "suspended" => {
-                match broker
-                    .store
-                    .dead_letter(
-                        queue.clone(),
-                        sub_queue,
-                        token,
-                        dlq_reason.clone(),
-                        dlq_desc.clone(),
-                    )
-                    .await
-                {
-                    Err(ServiceBusError::MessageLockLost(_)) => {
-                        broker
-                            .store
-                            .dead_letter(
-                                queue.clone(),
-                                sub_queue,
-                                swapped,
-                                dlq_reason.clone(),
-                                dlq_desc.clone(),
-                            )
-                            .await
-                    }
-                    other => other,
-                }
-            }
-            other => {
-                return management_response(
-                    correlation_id,
-                    400,
-                    &format!("unsupported disposition-status `{other}`"),
-                    Some("amqp:invalid-field"),
-                );
-            }
-        };
-        if let Err(err) = result {
-            let code = match err {
-                ServiceBusError::MessageLockLost(_) => 410,
-                ServiceBusError::EntityNotFound(_) => 404,
-                _ => 500,
-            };
-            return management_response(
-                correlation_id,
-                code,
-                &err.to_string(),
-                Some(err.amqp_condition()),
-            );
-        }
-    }
-
-    broker.notify_waiters();
-    management_response(correlation_id, 200, "OK", None)
-}
-
-fn management_response(
-    correlation_id: Option<Value>,
-    status_code: i32,
-    description: &str,
-    error_condition: Option<&str>,
-) -> AmqpMessage {
-    let mut app_props = vec![
-        ("statusCode".to_owned(), Value::Int(status_code)),
-        (
-            "statusDescription".to_owned(),
-            Value::String(description.to_owned()),
-        ),
-        ("status-code".to_owned(), Value::Int(status_code)),
-        (
-            "status-description".to_owned(),
-            Value::String(description.to_owned()),
-        ),
-    ];
-    if let Some(cond) = error_condition {
-        app_props.push(("errorCondition".to_owned(), Value::Symbol(cond.to_owned())));
-    }
-    AmqpMessage {
-        header: None,
-        message_annotations: Vec::new(),
-        properties: Some(MessageProperties {
-            correlation_id,
-            ..MessageProperties::default()
-        }),
-        application_properties: app_props,
-        body: MessageBody::Empty,
-    }
-}
-
-/// Converts between RFC 4122 big-endian UUID bytes and .NET `Guid` mixed-endian bytes.
-const fn swap_dotnet_guid(token: LockToken) -> LockToken {
-    let b = token.0;
-    LockToken([
-        b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13],
-        b[14], b[15],
-    ])
 }

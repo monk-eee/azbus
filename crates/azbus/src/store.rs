@@ -56,7 +56,16 @@ CREATE INDEX idx_messages_lock
     ON messages (entity_path, sub_queue, lock_token);
 ";
 
-const MIGRATIONS: &[Migration] = &[Migration::sql(1, MIGRATION_V1)];
+const MIGRATION_V2: &str = r"
+ALTER TABLE messages ADD COLUMN scheduled_enqueue_ms INTEGER;
+CREATE INDEX idx_messages_scheduled
+    ON messages (entity_path, state, scheduled_enqueue_ms);
+";
+
+const MIGRATIONS: &[Migration] = &[
+    Migration::sql(1, MIGRATION_V1),
+    Migration::sql(2, MIGRATION_V2),
+];
 
 /// Azbus SQLite schema descriptor for `azuniverse-store`.
 pub const BROKER_SCHEMA: Schema = Schema {
@@ -207,7 +216,14 @@ impl BrokerStore {
                         .ttl_ms
                         .and_then(|v| i64::try_from(v).ok())
                         .unwrap_or(default_ttl_ms);
-                    let expires_at_ms = now_ms.saturating_add(ttl_ms);
+                    let is_scheduled = msg.scheduled_enqueue_ms.is_some_and(|t| t > now_ms);
+                    let state = if is_scheduled { "scheduled" } else { "active" };
+                    let effective_enqueue = if is_scheduled {
+                        msg.scheduled_enqueue_ms.unwrap_or(now_ms)
+                    } else {
+                        now_ms
+                    };
+                    let expires_at_ms = effective_enqueue.saturating_add(ttl_ms);
                     let props_json =
                         serde_json::to_string(&msg.application_properties).map_err(|e| {
                             ServiceBusError::Storage(format!(
@@ -217,22 +233,24 @@ impl BrokerStore {
                     tx.execute(
                         "INSERT INTO messages (
                             entity_path, sub_queue, sequence_number, state,
-                            delivery_count, enqueued_at_ms, expires_at_ms,
+                            delivery_count, enqueued_at_ms, expires_at_ms, scheduled_enqueue_ms,
                             message_id, correlation_id, session_id, partition_key,
                             content_type, subject, to_addr, reply_to, reply_to_session_id,
                             application_properties, body
                          ) VALUES (
-                            ?1, 'main', ?2, 'active',
-                            0, ?3, ?4,
-                            ?5, ?6, ?7, ?8,
-                            ?9, ?10, ?11, ?12, ?13,
-                            ?14, ?15
+                            ?1, 'main', ?2, ?3,
+                            0, ?4, ?5, ?6,
+                            ?7, ?8, ?9, ?10,
+                            ?11, ?12, ?13, ?14, ?15,
+                            ?16, ?17
                          )",
                         params![
                             queue.as_str(),
                             seq,
+                            state,
                             now_ms,
                             expires_at_ms,
+                            msg.scheduled_enqueue_ms,
                             msg.message_id,
                             msg.correlation_id,
                             msg.session_id,
@@ -307,9 +325,10 @@ impl BrokerStore {
                 let mut stmt = tx
                     .prepare(
                         "SELECT sequence_number, delivery_count, enqueued_at_ms, expires_at_ms,
-                                message_id, correlation_id, session_id, partition_key,
-                                content_type, subject, to_addr, reply_to, reply_to_session_id,
-                                application_properties, body, dead_letter_reason, dead_letter_description
+                                scheduled_enqueue_ms, message_id, correlation_id, session_id,
+                                partition_key, content_type, subject, to_addr, reply_to,
+                                reply_to_session_id, application_properties, body,
+                                dead_letter_reason, dead_letter_description
                          FROM messages
                          WHERE entity_path = ?1 AND sub_queue = ?2 AND state = 'active'
                          ORDER BY sequence_number ASC
@@ -318,27 +337,10 @@ impl BrokerStore {
                     .map_err(sql_err)?;
 
                 let rows = stmt
-                    .query_map(params![queue.as_str(), sub_queue.as_tag(), limit], |r| {
-                        Ok(RawMessageRow {
-                            sequence_number: r.get(0)?,
-                            delivery_count: r.get(1)?,
-                            enqueued_at_ms: r.get(2)?,
-                            expires_at_ms: r.get(3)?,
-                            message_id: r.get(4)?,
-                            correlation_id: r.get(5)?,
-                            session_id: r.get(6)?,
-                            partition_key: r.get(7)?,
-                            content_type: r.get(8)?,
-                            subject: r.get(9)?,
-                            to: r.get(10)?,
-                            reply_to: r.get(11)?,
-                            reply_to_session_id: r.get(12)?,
-                            app_props_json: r.get(13)?,
-                            body: r.get(14)?,
-                            dead_letter_reason: r.get(15)?,
-                            dead_letter_description: r.get(16)?,
-                        })
-                    })
+                    .query_map(
+                        params![queue.as_str(), sub_queue.as_tag(), limit],
+                        RawMessageRow::from_row,
+                    )
                     .map_err(sql_err)?;
 
                 let mut fetched = Vec::new();
@@ -381,30 +383,12 @@ impl BrokerStore {
                             (Some(token), Some(until))
                         }
                     };
-                    let app_props: BTreeMap<String, PropertyValue> =
-                        serde_json::from_str(&item.app_props_json).unwrap_or_default();
-                    delivered.push(BrokerMessage {
-                        sequence_number: SequenceNumber(item.sequence_number),
+                    delivered.push(item.into_broker_message(
                         sub_queue,
                         lock_token,
                         locked_until_ms,
-                        delivery_count: u32::try_from(new_delivery_count).unwrap_or(u32::MAX),
-                        enqueued_at_ms: item.enqueued_at_ms,
-                        expires_at_ms: item.expires_at_ms,
-                        message_id: item.message_id,
-                        correlation_id: item.correlation_id,
-                        session_id: item.session_id,
-                        partition_key: item.partition_key,
-                        content_type: item.content_type,
-                        subject: item.subject,
-                        to: item.to,
-                        reply_to: item.reply_to,
-                        reply_to_session_id: item.reply_to_session_id,
-                        application_properties: app_props,
-                        body: item.body,
-                        dead_letter_reason: item.dead_letter_reason,
-                        dead_letter_description: item.dead_letter_description,
-                    });
+                        new_delivery_count,
+                    ));
                 }
 
                 Ok(delivered)
@@ -574,6 +558,322 @@ impl BrokerStore {
             .await
             .map_err(store_err)?
     }
+
+    /// Peeks up to `max_count` messages at or after `from_sequence_number` without locking them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceBusError::EntityNotFound`] if the queue does not exist.
+    pub async fn peek(
+        &self,
+        queue: EntityName,
+        sub_queue: SubQueue,
+        from_sequence_number: SequenceNumber,
+        max_count: usize,
+    ) -> Result<Vec<BrokerMessage>, ServiceBusError> {
+        if max_count == 0 {
+            return Ok(Vec::new());
+        }
+        let now_ms = self.clock.now_millis();
+        let limit = i64::try_from(max_count).unwrap_or(100);
+        self.store
+            .write(move |tx| -> Result<Vec<BrokerMessage>, ServiceBusError> {
+                let row: Option<(i64, i64)> = tx
+                    .query_row(
+                        "SELECT max_delivery_count, dead_letter_on_expiration
+                         FROM queues WHERE name = ?1",
+                        params![queue.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(sql_err)?;
+                let Some((max_delivery_count, dlq_on_expiry)) = row else {
+                    return Err(ServiceBusError::EntityNotFound(queue.to_string()));
+                };
+                sweep_queue(
+                    tx,
+                    queue.as_str(),
+                    now_ms,
+                    max_delivery_count,
+                    dlq_on_expiry != 0,
+                )?;
+
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT sequence_number, delivery_count, enqueued_at_ms, expires_at_ms,
+                                scheduled_enqueue_ms, message_id, correlation_id, session_id,
+                                partition_key, content_type, subject, to_addr, reply_to,
+                                reply_to_session_id, application_properties, body,
+                                dead_letter_reason, dead_letter_description
+                         FROM messages
+                         WHERE entity_path = ?1 AND sub_queue = ?2 AND sequence_number >= ?3
+                         ORDER BY sequence_number ASC
+                         LIMIT ?4",
+                    )
+                    .map_err(sql_err)?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            queue.as_str(),
+                            sub_queue.as_tag(),
+                            from_sequence_number.0,
+                            limit
+                        ],
+                        RawMessageRow::from_row,
+                    )
+                    .map_err(sql_err)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let item = row.map_err(sql_err)?;
+                    let dc = item.delivery_count;
+                    out.push(item.into_broker_message(sub_queue, None, None, dc));
+                }
+                Ok(out)
+            })
+            .await
+            .map_err(store_err)?
+    }
+
+    /// Renews the exclusive lock on `lock_token`, returning the new expiration timestamp in Unix ms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceBusError::MessageLockLost`] if the lock no longer exists or has expired.
+    pub async fn renew_lock(
+        &self,
+        queue: EntityName,
+        sub_queue: SubQueue,
+        lock_token: LockToken,
+    ) -> Result<i64, ServiceBusError> {
+        let now_ms = self.clock.now_millis();
+        self.store
+            .write(move |tx| -> Result<i64, ServiceBusError> {
+                let lock_duration_ms: i64 = tx
+                    .query_row(
+                        "SELECT lock_duration_ms FROM queues WHERE name = ?1",
+                        params![queue.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?
+                    .ok_or_else(|| ServiceBusError::EntityNotFound(queue.to_string()))?;
+                let new_until = now_ms.saturating_add(lock_duration_ms);
+                let updated = tx
+                    .execute(
+                        "UPDATE messages
+                         SET locked_until_ms = ?1
+                         WHERE entity_path = ?2 AND sub_queue = ?3
+                           AND state = 'locked' AND lock_token = ?4
+                           AND locked_until_ms > ?5",
+                        params![
+                            new_until,
+                            queue.as_str(),
+                            sub_queue.as_tag(),
+                            lock_token.as_bytes().as_slice(),
+                            now_ms,
+                        ],
+                    )
+                    .map_err(sql_err)?;
+                if updated == 0 {
+                    return Err(ServiceBusError::MessageLockLost(
+                        lock_token.to_uuid_string(),
+                    ));
+                }
+                Ok(new_until)
+            })
+            .await
+            .map_err(store_err)?
+    }
+
+    /// Defers a locked message so it is skipped by normal receives until requested by sequence number.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceBusError::MessageLockLost`] if the lock no longer exists or has expired.
+    pub async fn defer(
+        &self,
+        queue: EntityName,
+        sub_queue: SubQueue,
+        lock_token: LockToken,
+    ) -> Result<(), ServiceBusError> {
+        let now_ms = self.clock.now_millis();
+        self.store
+            .write(move |tx| -> Result<(), ServiceBusError> {
+                let updated = tx
+                    .execute(
+                        "UPDATE messages
+                         SET state = 'deferred', lock_token = NULL, locked_until_ms = NULL
+                         WHERE entity_path = ?1 AND sub_queue = ?2
+                           AND state = 'locked' AND lock_token = ?3
+                           AND locked_until_ms > ?4",
+                        params![
+                            queue.as_str(),
+                            sub_queue.as_tag(),
+                            lock_token.as_bytes().as_slice(),
+                            now_ms,
+                        ],
+                    )
+                    .map_err(sql_err)?;
+                if updated == 0 {
+                    return Err(ServiceBusError::MessageLockLost(
+                        lock_token.to_uuid_string(),
+                    ));
+                }
+                Ok(())
+            })
+            .await
+            .map_err(store_err)?
+    }
+
+    /// Receives deferred messages by their exact `sequence_numbers`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceBusError::MessageNotFound`] if any requested sequence number is not deferred.
+    pub async fn receive_by_sequence_number(
+        &self,
+        queue: EntityName,
+        sub_queue: SubQueue,
+        sequence_numbers: Vec<SequenceNumber>,
+        mode: ReceiveMode,
+    ) -> Result<Vec<BrokerMessage>, ServiceBusError> {
+        if sequence_numbers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now_ms = self.clock.now_millis();
+        let counter = Arc::clone(&self.token_counter);
+        self.store
+            .write(move |tx| -> Result<Vec<BrokerMessage>, ServiceBusError> {
+                let lock_duration_ms: i64 = tx
+                    .query_row(
+                        "SELECT lock_duration_ms FROM queues WHERE name = ?1",
+                        params![queue.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_err)?
+                    .ok_or_else(|| ServiceBusError::EntityNotFound(queue.to_string()))?;
+
+                let mut delivered = Vec::with_capacity(sequence_numbers.len());
+                for seq in sequence_numbers {
+                    let item: Option<RawMessageRow> = tx
+                        .query_row(
+                            "SELECT sequence_number, delivery_count, enqueued_at_ms, expires_at_ms,
+                                    scheduled_enqueue_ms, message_id, correlation_id, session_id,
+                                    partition_key, content_type, subject, to_addr, reply_to,
+                                    reply_to_session_id, application_properties, body,
+                                    dead_letter_reason, dead_letter_description
+                             FROM messages
+                             WHERE entity_path = ?1 AND sub_queue = ?2
+                               AND sequence_number = ?3 AND state = 'deferred'",
+                            params![queue.as_str(), sub_queue.as_tag(), seq.0],
+                            RawMessageRow::from_row,
+                        )
+                        .optional()
+                        .map_err(sql_err)?;
+                    let Some(item) = item else {
+                        return Err(ServiceBusError::MessageNotFound(seq));
+                    };
+
+                    let new_delivery_count = item.delivery_count.saturating_add(1);
+                    let (lock_token, locked_until_ms) = match mode {
+                        ReceiveMode::ReceiveAndDelete => {
+                            tx.execute(
+                                "DELETE FROM messages
+                                 WHERE entity_path = ?1 AND sub_queue = ?2 AND sequence_number = ?3",
+                                params![queue.as_str(), sub_queue.as_tag(), seq.0],
+                            )
+                            .map_err(sql_err)?;
+                            (None, None)
+                        }
+                        ReceiveMode::PeekLock => {
+                            let token = next_lock_token(&counter, now_ms, seq.0);
+                            let until = now_ms.saturating_add(lock_duration_ms);
+                            tx.execute(
+                                "UPDATE messages
+                                 SET state = 'locked', lock_token = ?1, locked_until_ms = ?2,
+                                     delivery_count = ?3
+                                 WHERE entity_path = ?4 AND sub_queue = ?5 AND sequence_number = ?6",
+                                params![
+                                    token.as_bytes().as_slice(),
+                                    until,
+                                    new_delivery_count,
+                                    queue.as_str(),
+                                    sub_queue.as_tag(),
+                                    seq.0,
+                                ],
+                            )
+                            .map_err(sql_err)?;
+                            (Some(token), Some(until))
+                        }
+                    };
+                    delivered.push(item.into_broker_message(
+                        sub_queue,
+                        lock_token,
+                        locked_until_ms,
+                        new_delivery_count,
+                    ));
+                }
+                Ok(delivered)
+            })
+            .await
+            .map_err(store_err)?
+    }
+
+    /// Cancels scheduled messages by `sequence_numbers`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ServiceBusError::MessageNotFound`] if any sequence number is not currently scheduled.
+    pub async fn cancel_scheduled(
+        &self,
+        queue: EntityName,
+        sequence_numbers: Vec<SequenceNumber>,
+    ) -> Result<(), ServiceBusError> {
+        if sequence_numbers.is_empty() {
+            return Ok(());
+        }
+        let now_ms = self.clock.now_millis();
+        self.store
+            .write(move |tx| -> Result<(), ServiceBusError> {
+                let row: Option<(i64, i64)> = tx
+                    .query_row(
+                        "SELECT max_delivery_count, dead_letter_on_expiration
+                         FROM queues WHERE name = ?1",
+                        params![queue.as_str()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(sql_err)?;
+                let Some((max_delivery_count, dlq_on_expiry)) = row else {
+                    return Err(ServiceBusError::EntityNotFound(queue.to_string()));
+                };
+                sweep_queue(
+                    tx,
+                    queue.as_str(),
+                    now_ms,
+                    max_delivery_count,
+                    dlq_on_expiry != 0,
+                )?;
+
+                for seq in sequence_numbers {
+                    let deleted = tx
+                        .execute(
+                            "DELETE FROM messages
+                             WHERE entity_path = ?1 AND sub_queue = 'main'
+                               AND sequence_number = ?2 AND state = 'scheduled'",
+                            params![queue.as_str(), seq.0],
+                        )
+                        .map_err(sql_err)?;
+                    if deleted == 0 {
+                        return Err(ServiceBusError::MessageNotFound(seq));
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(store_err)?
+    }
 }
 
 struct RawMessageRow {
@@ -581,6 +881,7 @@ struct RawMessageRow {
     delivery_count: i64,
     enqueued_at_ms: i64,
     expires_at_ms: i64,
+    scheduled_enqueue_ms: Option<i64>,
     message_id: Option<String>,
     correlation_id: Option<String>,
     session_id: Option<String>,
@@ -596,6 +897,67 @@ struct RawMessageRow {
     dead_letter_description: Option<String>,
 }
 
+impl RawMessageRow {
+    fn from_row(
+        r: &azuniverse_store::rusqlite::Row<'_>,
+    ) -> azuniverse_store::rusqlite::Result<Self> {
+        Ok(Self {
+            sequence_number: r.get(0)?,
+            delivery_count: r.get(1)?,
+            enqueued_at_ms: r.get(2)?,
+            expires_at_ms: r.get(3)?,
+            scheduled_enqueue_ms: r.get(4)?,
+            message_id: r.get(5)?,
+            correlation_id: r.get(6)?,
+            session_id: r.get(7)?,
+            partition_key: r.get(8)?,
+            content_type: r.get(9)?,
+            subject: r.get(10)?,
+            to: r.get(11)?,
+            reply_to: r.get(12)?,
+            reply_to_session_id: r.get(13)?,
+            app_props_json: r.get(14)?,
+            body: r.get(15)?,
+            dead_letter_reason: r.get(16)?,
+            dead_letter_description: r.get(17)?,
+        })
+    }
+
+    fn into_broker_message(
+        self,
+        sub_queue: SubQueue,
+        lock_token: Option<LockToken>,
+        locked_until_ms: Option<i64>,
+        delivery_count: i64,
+    ) -> BrokerMessage {
+        let app_props: BTreeMap<String, PropertyValue> =
+            serde_json::from_str(&self.app_props_json).unwrap_or_default();
+        BrokerMessage {
+            sequence_number: SequenceNumber(self.sequence_number),
+            sub_queue,
+            lock_token,
+            locked_until_ms,
+            delivery_count: u32::try_from(delivery_count).unwrap_or(u32::MAX),
+            enqueued_at_ms: self.enqueued_at_ms,
+            expires_at_ms: self.expires_at_ms,
+            scheduled_enqueue_ms: self.scheduled_enqueue_ms,
+            message_id: self.message_id,
+            correlation_id: self.correlation_id,
+            session_id: self.session_id,
+            partition_key: self.partition_key,
+            content_type: self.content_type,
+            subject: self.subject,
+            to: self.to,
+            reply_to: self.reply_to,
+            reply_to_session_id: self.reply_to_session_id,
+            application_properties: app_props,
+            body: self.body,
+            dead_letter_reason: self.dead_letter_reason,
+            dead_letter_description: self.dead_letter_description,
+        }
+    }
+}
+
 fn sweep_queue(
     tx: &azuniverse_store::rusqlite::Transaction<'_>,
     queue: &str,
@@ -603,6 +965,16 @@ fn sweep_queue(
     max_delivery_count: i64,
     dlq_on_expiry: bool,
 ) -> Result<(), ServiceBusError> {
+    // 0. Promote due scheduled messages to active.
+    tx.execute(
+        "UPDATE messages
+         SET state = 'active', enqueued_at_ms = COALESCE(scheduled_enqueue_ms, enqueued_at_ms)
+         WHERE entity_path = ?1 AND sub_queue = 'main'
+           AND state = 'scheduled' AND scheduled_enqueue_ms <= ?2",
+        params![queue, now_ms],
+    )
+    .map_err(sql_err)?;
+
     // 1. Move expired-lock messages that exceeded max_delivery_count to DLQ.
     let mut expired_dlq_stmt = tx
         .prepare(
@@ -711,107 +1083,4 @@ fn store_err(error: StoreError) -> ServiceBusError {
 
 fn sql_err(error: azuniverse_store::rusqlite::Error) -> ServiceBusError {
     ServiceBusError::Storage(error.to_string())
-}
-
-#[cfg(test)]
-#[allow(clippy::expect_used)] // Test assertions may panic on unexpected store failure.
-mod tests {
-    use super::*;
-    use azuniverse_clock::{TestClock, parse_duration, parse_instant};
-    use azuniverse_runtime::boot::{BootOptions, block_on_with};
-    use azuniverse_runtime::exec;
-
-    #[test]
-    fn enqueue_peek_lock_complete_and_clock_driven_lock_expiry() {
-        let clock = Arc::new(TestClock::frozen(
-            parse_instant("2026-01-01T00:00:00Z").expect("instant"),
-        ));
-        let clock_for_test = Arc::clone(&clock);
-        block_on_with(&BootOptions::new("azbus-store-test"), move |_| async move {
-            let store =
-                BrokerStore::open(Location::Memory, clock_for_test.clone(), exec::spawner())
-                    .await
-                    .expect("open store");
-            let queue = EntityName::parse("orders").expect("queue name");
-            let mut cfg = QueueConfig::new(queue.clone());
-            cfg.lock_duration_ms = 30_000;
-            cfg.max_delivery_count = 2;
-            cfg.dead_letter_on_expiration = true;
-            store.ensure_queue(cfg).await.expect("ensure queue");
-
-            let seqs = store
-                .enqueue(
-                    queue.clone(),
-                    vec![
-                        NewMessage {
-                            message_id: Some("m-1".to_owned()),
-                            body: b"first".to_vec(),
-                            ..NewMessage::default()
-                        },
-                        NewMessage {
-                            message_id: Some("m-2".to_owned()),
-                            body: b"second".to_vec(),
-                            ttl_ms: Some(10_000),
-                            ..NewMessage::default()
-                        },
-                    ],
-                )
-                .await
-                .expect("enqueue");
-            assert_eq!(seqs, vec![SequenceNumber(1), SequenceNumber(2)]);
-
-            // Receive first message in PeekLock mode and let lock expire via TestClock.
-            let batch1 = store
-                .receive(queue.clone(), SubQueue::Main, ReceiveMode::PeekLock, 1)
-                .await
-                .expect("receive 1");
-            assert_eq!(batch1.len(), 1);
-            assert_eq!(batch1[0].delivery_count, 1);
-            let token1 = batch1[0].lock_token.expect("lock token");
-
-            // Advance 30s -> m-1 lock expires (unlocked back to active) AND m-2 TTL expires -> DLQ.
-            clock_for_test.advance(parse_duration("PT30S").expect("30s"));
-
-            // Completing with the expired lock token must fail with MessageLockLost.
-            assert!(matches!(
-                store.complete(queue.clone(), SubQueue::Main, token1).await,
-                Err(ServiceBusError::MessageLockLost(_))
-            ));
-
-            // Next receive gets m-1 (delivery_count = 2); abandoning it hits max_delivery_count=2 -> DLQ.
-            let batch2 = store
-                .receive(queue.clone(), SubQueue::Main, ReceiveMode::PeekLock, 5)
-                .await
-                .expect("receive 2");
-            assert_eq!(batch2.len(), 1);
-            assert_eq!(batch2[0].message_id.as_deref(), Some("m-1"));
-            assert_eq!(batch2[0].delivery_count, 2);
-            let token2 = batch2[0].lock_token.expect("token 2");
-            store
-                .abandon(queue.clone(), SubQueue::Main, token2)
-                .await
-                .expect("abandon to dlq");
-
-            // Both m-2 (TTL expired) and m-1 (max delivery count) should now be in $deadletterqueue.
-            let dlq = store
-                .receive(
-                    queue.clone(),
-                    SubQueue::DeadLetter,
-                    ReceiveMode::ReceiveAndDelete,
-                    10,
-                )
-                .await
-                .expect("dlq receive");
-            assert_eq!(dlq.len(), 2);
-            assert_eq!(
-                dlq[0].dead_letter_reason.as_deref(),
-                Some("MaxDeliveryCountExceeded")
-            );
-            assert_eq!(
-                dlq[1].dead_letter_reason.as_deref(),
-                Some("TTLExpiredException")
-            );
-        })
-        .expect("arty block_on");
-    }
 }

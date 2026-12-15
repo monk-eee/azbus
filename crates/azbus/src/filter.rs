@@ -120,6 +120,7 @@ mod tests {
             delivery_count: 0,
             enqueued_at_ms: 0,
             expires_at_ms: 1000,
+            scheduled_enqueue_ms: None,
             message_id: Some("m-1".to_owned()),
             correlation_id: Some("corr-1".to_owned()),
             session_id: None,

@@ -223,4 +223,9 @@ fn rejects_deeply_nested_and_truncated_values() {
     );
     encode_value(&val, &mut buf);
     assert_eq!(decode_value(&buf).expect("roundtrip").0, val);
+
+    let mut arr_buf = Vec::new();
+    let seqs = Value::Array(vec![Value::Long(1), Value::Long(2), Value::Long(99)]);
+    encode_value(&seqs, &mut arr_buf);
+    assert_eq!(decode_value(&arr_buf).expect("long array").0, seqs);
 }

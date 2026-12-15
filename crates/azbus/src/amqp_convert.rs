@@ -85,6 +85,12 @@ pub fn broker_to_amqp_message(msg: &BrokerMessage) -> AmqpMessage {
             Value::String(pk.clone()),
         ));
     }
+    if let Some(scheduled) = msg.scheduled_enqueue_ms {
+        annotations.push((
+            Value::Symbol("x-opt-scheduled-enqueue-time".to_owned()),
+            Value::Timestamp(scheduled),
+        ));
+    }
 
     let mut app_props: Vec<(String, Value)> = msg
         .application_properties
