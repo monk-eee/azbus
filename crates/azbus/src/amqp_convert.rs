@@ -112,6 +112,14 @@ pub fn broker_to_amqp_message(msg: &BrokerMessage) -> AmqpMessage {
         .checked_sub(msg.enqueued_at_ms)
         .and_then(|ms| u32::try_from(ms).ok());
 
+    let mut delivery_annotations = Vec::new();
+    if let Some(token) = msg.lock_token {
+        delivery_annotations.push((
+            Value::Symbol("x-opt-lock-token".to_owned()),
+            Value::Uuid(*token.as_bytes()),
+        ));
+    }
+
     AmqpMessage {
         header: Some(MessageHeader {
             durable: Some(true),
@@ -120,6 +128,7 @@ pub fn broker_to_amqp_message(msg: &BrokerMessage) -> AmqpMessage {
             first_acquirer: None,
             delivery_count: msg.delivery_count.saturating_sub(1),
         }),
+        delivery_annotations,
         message_annotations: annotations,
         properties: Some(MessageProperties {
             message_id: msg.message_id.clone().map(Value::String),

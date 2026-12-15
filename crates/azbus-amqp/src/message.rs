@@ -54,6 +54,7 @@ pub enum MessageBody {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AmqpMessage {
     pub header: Option<MessageHeader>,
+    pub delivery_annotations: Vec<(Value, Value)>,
     pub message_annotations: Vec<(Value, Value)>,
     pub properties: Option<MessageProperties>,
     pub application_properties: Vec<(String, Value)>,
@@ -64,6 +65,7 @@ impl Default for AmqpMessage {
     fn default() -> Self {
         Self {
             header: None,
+            delivery_annotations: Vec::new(),
             message_annotations: Vec::new(),
             properties: None,
             application_properties: Vec::new(),
@@ -156,7 +158,12 @@ impl AmqpMessage {
                         }
                     }
                 }
-                Descriptor::Code(DESC_DELIVERY_ANNOTATIONS | DESC_FOOTER) => {}
+                Descriptor::Code(DESC_DELIVERY_ANNOTATIONS) => {
+                    if let Some(entries) = inner.as_map() {
+                        msg.delivery_annotations = entries.to_vec();
+                    }
+                }
+                Descriptor::Code(DESC_FOOTER) => {}
                 _ => {}
             }
         }
@@ -179,6 +186,13 @@ impl AmqpMessage {
                     header.first_acquirer.map_or(Value::Null, Value::Bool),
                     Value::Uint(header.delivery_count),
                 ],
+            );
+            encode_value(&value, &mut out);
+        }
+        if !self.delivery_annotations.is_empty() {
+            let value = Value::Described(
+                Box::new(Descriptor::Code(DESC_DELIVERY_ANNOTATIONS)),
+                Box::new(Value::Map(self.delivery_annotations.clone())),
             );
             encode_value(&value, &mut out);
         }
@@ -345,6 +359,7 @@ impl CbsRequest {
     pub fn response(&self, status_code: i32, description: impl Into<String>) -> AmqpMessage {
         AmqpMessage {
             header: None,
+            delivery_annotations: Vec::new(),
             message_annotations: Vec::new(),
             properties: Some(MessageProperties {
                 correlation_id: self.message_id.clone(),
