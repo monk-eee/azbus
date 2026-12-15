@@ -121,7 +121,8 @@ impl EntityTarget {
     ///
     /// Returns [`ServiceBusError::InvalidEntityName`] if the address cannot be parsed.
     pub fn parse_amqp_address(address: &str) -> Result<Self, ServiceBusError> {
-        let clean = address.trim().trim_start_matches('/');
+        let stripped = strip_amqp_uri_authority(address.trim());
+        let clean = stripped.trim_start_matches('/');
         if clean.eq_ignore_ascii_case("$cbs") {
             return Ok(Self::Cbs);
         }
@@ -171,6 +172,22 @@ impl EntityTarget {
             sub_queue,
         })
     }
+}
+
+fn strip_amqp_uri_authority(address: &str) -> &str {
+    for prefix in ["amqps://", "amqp://", "sb://"] {
+        if address.len() > prefix.len()
+            && address.is_char_boundary(prefix.len())
+            && address[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            let rest = &address[prefix.len()..];
+            if let Some((_, path)) = rest.split_once('/') {
+                return path;
+            }
+            return "";
+        }
+    }
+    address
 }
 
 fn strip_suffix_ignore_case<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
@@ -399,6 +416,14 @@ mod tests {
             EntityTarget::Management {
                 entity: Some(EntityName::parse("orders").expect("orders")),
                 sub_queue: SubQueue::Main,
+            }
+        );
+        assert_eq!(
+            EntityTarget::parse_amqp_address("amqps://127.0.0.1:10040/orders/$deadletterqueue")
+                .expect("uri dlq"),
+            EntityTarget::Queue {
+                name: EntityName::parse("orders").expect("orders"),
+                sub_queue: SubQueue::DeadLetter,
             }
         );
         assert_eq!(

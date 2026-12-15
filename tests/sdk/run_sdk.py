@@ -1,0 +1,129 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""Portable stdlib-only runner for official Azure Service Bus SDK probes against Azbus."""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import URLError
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parents[2]
+SDK_DIR = ROOT / "tests" / "sdk"
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def wait_ready(admin_port: int, proc: subprocess.Popen[str], timeout_s: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    url = f"http://127.0.0.1:{admin_port}/healthz"
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"azbus exited early with code {proc.returncode}")
+        try:
+            with urlopen(url, timeout=1.0) as resp:
+                if resp.status == 200:
+                    return
+        except (OSError, URLError):
+            pass
+        time.sleep(0.1)
+    raise RuntimeError(f"azbus did not become ready at {url} within {timeout_s}s")
+
+
+def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None) -> int:
+    amqp_port = free_port()
+    admin_port = free_port()
+    env = os.environ.copy()
+    env["AZBUS_AMQP_PORT"] = str(amqp_port)
+
+    with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False, encoding="utf-8") as seed:
+        seed.write(
+            '[namespace]\nname = "sdk-matrix"\n\n'
+            '[[queues]]\nname = "orders"\nlock_duration = "PT1M"\n'
+            'max_delivery_count = 10\ndefault_message_ttl = "P14D"\n'
+            "dead_lettering_on_message_expiration = true\n"
+        )
+        seed_path = Path(seed.name)
+
+    cmd = [
+        str(azbus_bin),
+        "serve",
+        "--in-memory",
+        "--seed",
+        str(seed_path),
+        "--amqp-port",
+        str(amqp_port),
+        "--admin-port",
+        str(admin_port),
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        wait_ready(admin_port, proc)
+        if sdk == "dotnet":
+            probe_cmd = ["dotnet", "run", "--file", str(SDK_DIR / "dotnet_spike.cs")]
+            cwd = ROOT
+        elif sdk == "python":
+            py = python_exe or sys.executable
+            probe_cmd = [py, str(SDK_DIR / "python" / "probe.py")]
+            cwd = ROOT
+        elif sdk == "js":
+            probe_cmd = ["node", str(SDK_DIR / "js" / "probe.mjs")]
+            cwd = SDK_DIR / "js"
+        elif sdk == "go":
+            probe_cmd = ["go", "run", "."]
+            cwd = SDK_DIR / "go"
+        elif sdk == "java":
+            probe_cmd = ["mvn", "-B", "-q", "compile", "exec:java"]
+            cwd = SDK_DIR / "java"
+        else:
+            raise ValueError(f"unknown sdk: {sdk}")
+
+        result = subprocess.run(probe_cmd, cwd=str(cwd), env=env, check=False)
+        if result.returncode != 0:
+            proc.terminate()
+            out, err = proc.communicate(timeout=5)
+            print("--- azbus stdout ---", file=sys.stderr)
+            print(out, file=sys.stderr)
+            print("--- azbus stderr ---", file=sys.stderr)
+            print(err, file=sys.stderr)
+        return result.returncode
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        seed_path.unlink(missing_ok=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--azbus", type=Path, required=True, help="Path to compiled azbus binary")
+    parser.add_argument("--sdk", required=True, choices=["dotnet", "python", "js", "go", "java"])
+    parser.add_argument("--python", dest="python_exe", default=None, help="Python interpreter for --sdk python")
+    args = parser.parse_args()
+    return run_probe(args.sdk, args.azbus.resolve(), args.python_exe)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
