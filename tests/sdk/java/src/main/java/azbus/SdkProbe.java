@@ -111,7 +111,47 @@ public final class SdkProbe {
                 "unexpected DLQ msg");
         }
 
+        // 5. Topic fan-out + SQL-92 filter & rule action (`events` -> `all` and `urgent`).
+        try (ServiceBusSenderClient topicSender = new ServiceBusClientBuilder()
+                .connectionString(conn)
+                .sender()
+                .topicName("events")
+                .buildClient();
+             ServiceBusReceiverClient urgentSub = new ServiceBusClientBuilder()
+                .connectionString(conn)
+                .receiver()
+                .topicName("events")
+                .subscriptionName("urgent")
+                .receiveMode(ServiceBusReceiveMode.PEEK_LOCK)
+                .buildClient();
+             ServiceBusReceiverClient allSub = new ServiceBusClientBuilder()
+                .connectionString(conn)
+                .receiver()
+                .topicName("events")
+                .subscriptionName("all")
+                .receiveMode(ServiceBusReceiveMode.RECEIVE_AND_DELETE)
+                .buildClient()) {
+            ServiceBusMessage u = new ServiceBusMessage("java-topic-urgent").setMessageId("java-evt-1");
+            u.getApplicationProperties().put("region", "apac");
+            u.getApplicationProperties().put("priority", 5);
+            ServiceBusMessage l = new ServiceBusMessage("java-topic-low").setMessageId("java-evt-2");
+            l.getApplicationProperties().put("region", "emea");
+            l.getApplicationProperties().put("priority", 1);
+            topicSender.sendMessage(u);
+            topicSender.sendMessage(l);
+
+            ServiceBusReceivedMessage uMsg = urgentSub.receiveMessages(1, Duration.ofSeconds(5)).stream().findFirst()
+                .orElseThrow(() -> new IllegalStateException("expected urgent sub msg"));
+            require("java-topic-urgent".equals(uMsg.getBody().toString()), "unexpected urgent body");
+            require("urgent-sub".equals(uMsg.getApplicationProperties().get("processed_by")), "missing processed_by");
+            urgentSub.complete(uMsg);
+
+            List<ServiceBusReceivedMessage> aMsgs = allSub.receiveMessages(2, Duration.ofSeconds(5)).stream().toList();
+            require(aMsgs.size() == 2 && "java-topic-urgent".equals(aMsgs.get(0).getBody().toString())
+                && "java-topic-low".equals(aMsgs.get(1).getBody().toString()), "unexpected all sub msgs");
+        }
+
         System.out.println(
-            "JAVA_SDK_SPIKE_OK: single + batch + peek + renew + complete + dead-letter + defer/receive-deferred + schedule/cancel + DLQ passed");
+            "JAVA_SDK_SPIKE_OK: queue + $management + topics/subscriptions/SQL-92 filter+action passed");
     }
 }

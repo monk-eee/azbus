@@ -94,10 +94,18 @@ CREATE TABLE rules (
 );
 ";
 
+const MIGRATION_V4: &str = r"
+ALTER TABLE queues ADD COLUMN forward_to TEXT;
+ALTER TABLE queues ADD COLUMN forward_dead_lettered_messages_to TEXT;
+ALTER TABLE subscriptions ADD COLUMN forward_to TEXT;
+ALTER TABLE subscriptions ADD COLUMN forward_dead_lettered_messages_to TEXT;
+";
+
 const MIGRATIONS: &[Migration] = &[
     Migration::sql(1, MIGRATION_V1),
     Migration::sql(2, MIGRATION_V2),
     Migration::sql(3, MIGRATION_V3),
+    Migration::sql(4, MIGRATION_V4),
 ];
 
 /// Azbus SQLite schema descriptor for `azuniverse-store`.
@@ -148,8 +156,9 @@ impl BrokerStore {
                 tx.execute(
                     "INSERT OR IGNORE INTO queues (
                         name, lock_duration_ms, max_delivery_count, default_ttl_ms,
-                        dead_letter_on_expiration, next_sequence_number, created_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                        dead_letter_on_expiration, next_sequence_number, created_at_ms,
+                        forward_to, forward_dead_lettered_messages_to
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8)",
                     params![
                         config.name.as_str(),
                         i64::try_from(config.lock_duration_ms).unwrap_or(60_000),
@@ -157,6 +166,11 @@ impl BrokerStore {
                         i64::try_from(config.default_ttl_ms).unwrap_or(i64::MAX),
                         i64::from(config.dead_letter_on_expiration),
                         now_ms,
+                        config.forward_to.as_ref().map(EntityName::as_str),
+                        config
+                            .forward_dead_lettered_messages_to
+                            .as_ref()
+                            .map(EntityName::as_str),
                     ],
                 )
                 .map_err(sql_err)?;
@@ -229,17 +243,35 @@ impl BrokerStore {
         let now_ms = self.clock.now_millis();
         self.store
             .write(move |tx| -> Result<Vec<SequenceNumber>, ServiceBusError> {
-                let row: Option<(i64, i64)> = tx
+                let row: Option<(i64, i64, Option<String>)> = tx
                     .query_row(
-                        "SELECT default_ttl_ms, next_sequence_number FROM queues WHERE name = ?1",
+                        "SELECT default_ttl_ms, next_sequence_number, forward_to FROM queues WHERE name = ?1",
                         params![queue.as_str()],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()
                     .map_err(sql_err)?;
-                let Some((default_ttl_ms, mut next_seq)) = row else {
+                let Some((default_ttl_ms, mut next_seq, forward_to)) = row else {
                     return Err(ServiceBusError::EntityNotFound(queue.to_string()));
                 };
+
+                if let Some(dest) = forward_to {
+                    let mut assigned = Vec::with_capacity(messages.len());
+                    for msg in &messages {
+                        if let Some(seq) = crate::store_forward::deliver_to_destination_tx(
+                            tx,
+                            &dest,
+                            queue.as_str(),
+                            msg,
+                            now_ms,
+                            crate::store_forward::MAX_AUTO_FORWARD_HOPS,
+                            None,
+                        )? {
+                            assigned.push(seq);
+                        }
+                    }
+                    return Ok(assigned);
+                }
 
                 let mut assigned = Vec::with_capacity(messages.len());
                 for msg in messages {
@@ -504,6 +536,7 @@ impl BrokerStore {
                         seq,
                         "MaxDeliveryCountExceeded",
                         "Message could not be consumed after maximum delivery attempts.",
+                        now_ms,
                     )?;
                 } else {
                     tx.execute(
@@ -559,7 +592,7 @@ impl BrokerStore {
                 };
 
                 if sub_queue == SubQueue::Main {
-                    move_to_dlq(tx, queue.as_str(), seq, &reason, &description)?;
+                    move_to_dlq(tx, queue.as_str(), seq, &reason, &description, now_ms)?;
                 } else {
                     tx.execute(
                         "DELETE FROM messages
@@ -975,6 +1008,7 @@ fn sweep_queue(
             seq,
             "MaxDeliveryCountExceeded",
             "Message lock expired after reaching MaxDeliveryCount.",
+            now_ms,
         )?;
     }
 
@@ -1009,6 +1043,7 @@ fn sweep_queue(
                 seq,
                 "TTLExpiredException",
                 "The message expired before it could be consumed.",
+                now_ms,
             )?;
         }
     } else {
@@ -1029,16 +1064,9 @@ fn move_to_dlq(
     seq: i64,
     reason: &str,
     description: &str,
+    now_ms: i64,
 ) -> Result<(), ServiceBusError> {
-    tx.execute(
-        "UPDATE messages
-         SET sub_queue = 'dlq', state = 'active', lock_token = NULL, locked_until_ms = NULL,
-             dead_letter_reason = ?1, dead_letter_description = ?2
-         WHERE entity_path = ?3 AND sub_queue = 'main' AND sequence_number = ?4",
-        params![reason, description, queue, seq],
-    )
-    .map_err(sql_err)?;
-    Ok(())
+    crate::store_forward::move_or_forward_dlq_tx(tx, queue, seq, reason, description, now_ms)
 }
 
 fn next_lock_token(counter: &AtomicU64, now_ms: i64, seq: i64) -> LockToken {

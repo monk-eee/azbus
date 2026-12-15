@@ -86,8 +86,9 @@ impl BrokerStore {
                         "INSERT OR IGNORE INTO subscriptions (
                             entity_path, topic, name, lock_duration_ms, max_delivery_count,
                             default_ttl_ms, dead_letter_on_expiration,
-                            dead_letter_on_filter_exception, next_sequence_number, created_at_ms
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)",
+                            dead_letter_on_filter_exception, next_sequence_number, created_at_ms,
+                            forward_to, forward_dead_lettered_messages_to
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11)",
                         params![
                             entity_path.as_str(),
                             config.topic.as_str(),
@@ -98,6 +99,11 @@ impl BrokerStore {
                             i64::from(config.dead_letter_on_expiration),
                             i64::from(config.dead_letter_on_filter_exception),
                             now_ms,
+                            config.forward_to.as_ref().map(EntityName::as_str),
+                            config
+                                .forward_dead_lettered_messages_to
+                                .as_ref()
+                                .map(EntityName::as_str),
                         ],
                     )
                     .map_err(sql_err)?;
@@ -327,207 +333,171 @@ impl BrokerStore {
         let now_ms = self.clock.now_millis();
         self.store
             .write(move |tx| -> Result<Vec<SequenceNumber>, ServiceBusError> {
-                let topic_ttl: Option<i64> = tx
-                    .query_row(
-                        "SELECT default_ttl_ms FROM topics WHERE name = ?1",
-                        params![topic.as_str()],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(sql_err)?;
-                let Some(topic_default_ttl) = topic_ttl else {
-                    return Err(ServiceBusError::EntityNotFound(topic.to_string()));
-                };
-
-                // Load all subscriptions for this topic.
-                let mut sub_stmt = tx
-                    .prepare(
-                        "SELECT entity_path, name, default_ttl_ms, dead_letter_on_filter_exception,
-                                next_sequence_number
-                         FROM subscriptions
-                         WHERE topic = ?1
-                         ORDER BY name ASC",
-                    )
-                    .map_err(sql_err)?;
-                let subs: Vec<(String, String, i64, bool, i64)> = sub_stmt
-                    .query_map(params![topic.as_str()], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get::<_, i64>(3)? != 0,
-                            r.get(4)?,
-                        ))
-                    })
-                    .map_err(sql_err)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(sql_err)?;
-                drop(sub_stmt);
-
-                let mut assigned = Vec::new();
-                for (entity_path, sub_name, sub_ttl, dlq_on_filter_err, mut next_seq) in subs {
-                    let mut rule_stmt = tx
-                        .prepare(
-                            "SELECT name, filter_json, action_sql
-                             FROM rules
-                             WHERE topic = ?1 AND subscription = ?2
-                             ORDER BY name ASC",
-                        )
-                        .map_err(sql_err)?;
-                    let rules: Vec<RuleConfig> = rule_stmt
-                        .query_map(params![topic.as_str(), sub_name], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, Option<String>>(2)?,
-                            ))
-                        })
-                        .map_err(sql_err)?
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(sql_err)?
-                        .into_iter()
-                        .map(|(name, filter_json, action_sql)| {
-                            let filter: RuleFilterSpec = serde_json::from_str(&filter_json)
-                                .map_err(|e| ServiceBusError::Storage(e.to_string()))?;
-                            Ok(RuleConfig {
-                                name,
-                                filter,
-                                action_sql,
-                            })
-                        })
-                        .collect::<Result<Vec<_>, ServiceBusError>>()?;
-                    drop(rule_stmt);
-
-                    let effective_default_ttl = sub_ttl.min(topic_default_ttl);
-                    for msg in &messages {
-                        let mut delivered: Option<NewMessage> = None;
-                        let mut filter_error: Option<String> = None;
-                        for rule in &rules {
-                            match evaluate_rule(rule, msg) {
-                                Ok(Some(mutated)) => {
-                                    delivered = Some(mutated);
-                                    break;
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    filter_error = Some(err.to_string());
-                                    break;
-                                }
-                            }
-                        }
-
-                        if let Some(reason_desc) = filter_error {
-                            if dlq_on_filter_err {
-                                let seq = next_seq;
-                                next_seq = next_seq.saturating_add(1);
-                                insert_subscription_message(
-                                    tx,
-                                    &entity_path,
-                                    "dlq",
-                                    seq,
-                                    msg,
-                                    now_ms,
-                                    effective_default_ttl,
-                                    Some(("FilterEvaluationException", &reason_desc)),
-                                )?;
-                                assigned.push(SequenceNumber(seq));
-                            }
-                            continue;
-                        }
-
-                        if let Some(out_msg) = delivered {
-                            let seq = next_seq;
-                            next_seq = next_seq.saturating_add(1);
-                            insert_subscription_message(
-                                tx,
-                                &entity_path,
-                                "main",
-                                seq,
-                                &out_msg,
-                                now_ms,
-                                effective_default_ttl,
-                                None,
-                            )?;
-                            assigned.push(SequenceNumber(seq));
-                        }
-                    }
-
-                    tx.execute(
-                        "UPDATE subscriptions SET next_sequence_number = ?1 WHERE entity_path = ?2",
-                        params![next_seq, entity_path],
-                    )
-                    .map_err(sql_err)?;
-                }
-
-                Ok(assigned)
+                publish_to_topic_tx(
+                    tx,
+                    topic.as_str(),
+                    &messages,
+                    now_ms,
+                    crate::store_forward::MAX_AUTO_FORWARD_HOPS,
+                )
             })
             .await
             .map_err(store_err)?
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn insert_subscription_message(
+pub(crate) fn publish_to_topic_tx(
     tx: &azuniverse_store::rusqlite::Transaction<'_>,
-    entity_path: &str,
-    sub_queue: &str,
-    seq: i64,
-    msg: &NewMessage,
+    topic: &str,
+    messages: &[NewMessage],
     now_ms: i64,
-    default_ttl_ms: i64,
-    dlq_info: Option<(&str, &str)>,
-) -> Result<(), ServiceBusError> {
-    let ttl_ms = msg
-        .ttl_ms
-        .and_then(|v| i64::try_from(v).ok())
-        .unwrap_or(default_ttl_ms);
-    let is_scheduled = sub_queue == "main" && msg.scheduled_enqueue_ms.is_some_and(|t| t > now_ms);
-    let state = if is_scheduled { "scheduled" } else { "active" };
-    let effective_enqueue = if is_scheduled {
-        msg.scheduled_enqueue_ms.unwrap_or(now_ms)
-    } else {
-        now_ms
+    hops_remaining: u8,
+) -> Result<Vec<SequenceNumber>, ServiceBusError> {
+    let topic_ttl: Option<i64> = tx
+        .query_row(
+            "SELECT default_ttl_ms FROM topics WHERE name = ?1",
+            params![topic],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some(topic_default_ttl) = topic_ttl else {
+        return Err(ServiceBusError::EntityNotFound(topic.to_owned()));
     };
-    let expires_at_ms = effective_enqueue.saturating_add(ttl_ms);
-    let props_json = serde_json::to_string(&msg.application_properties)
-        .map_err(|e| ServiceBusError::Storage(format!("serialize props failed: {e}")))?;
-    tx.execute(
-        "INSERT INTO messages (
-            entity_path, sub_queue, sequence_number, state,
-            delivery_count, enqueued_at_ms, expires_at_ms, scheduled_enqueue_ms,
-            message_id, correlation_id, session_id, partition_key,
-            content_type, subject, to_addr, reply_to, reply_to_session_id,
-            application_properties, body, dead_letter_reason, dead_letter_description
-         ) VALUES (
-            ?1, ?2, ?3, ?4,
-            0, ?5, ?6, ?7,
-            ?8, ?9, ?10, ?11,
-            ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20
-         )",
-        params![
-            entity_path,
-            sub_queue,
-            seq,
-            state,
-            now_ms,
-            expires_at_ms,
-            msg.scheduled_enqueue_ms,
-            msg.message_id,
-            msg.correlation_id,
-            msg.session_id,
-            msg.partition_key,
-            msg.content_type,
-            msg.subject,
-            msg.to,
-            msg.reply_to,
-            msg.reply_to_session_id,
-            props_json,
-            msg.body,
-            dlq_info.map(|(r, _)| r),
-            dlq_info.map(|(_, d)| d),
-        ],
-    )
-    .map_err(sql_err)?;
-    Ok(())
+
+    let mut sub_stmt = tx
+        .prepare(
+            "SELECT entity_path, name, default_ttl_ms, dead_letter_on_filter_exception,
+                    next_sequence_number, forward_to
+             FROM subscriptions
+             WHERE topic = ?1
+             ORDER BY name ASC",
+        )
+        .map_err(sql_err)?;
+    let subs: Vec<(String, String, i64, bool, i64, Option<String>)> = sub_stmt
+        .query_map(params![topic], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .map_err(sql_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_err)?;
+    drop(sub_stmt);
+
+    let mut assigned = Vec::new();
+    for (entity_path, sub_name, sub_ttl, dlq_on_filter_err, mut next_seq, forward_to) in subs {
+        let mut rule_stmt = tx
+            .prepare(
+                "SELECT name, filter_json, action_sql
+                 FROM rules
+                 WHERE topic = ?1 AND subscription = ?2
+                 ORDER BY name ASC",
+            )
+            .map_err(sql_err)?;
+        let rules: Vec<RuleConfig> = rule_stmt
+            .query_map(params![topic, sub_name], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .map_err(sql_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql_err)?
+            .into_iter()
+            .map(|(name, filter_json, action_sql)| {
+                let filter: RuleFilterSpec = serde_json::from_str(&filter_json)
+                    .map_err(|e| ServiceBusError::Storage(e.to_string()))?;
+                Ok(RuleConfig {
+                    name,
+                    filter,
+                    action_sql,
+                })
+            })
+            .collect::<Result<Vec<_>, ServiceBusError>>()?;
+        drop(rule_stmt);
+
+        let effective_default_ttl = sub_ttl.min(topic_default_ttl);
+        for msg in messages {
+            let mut delivered: Option<NewMessage> = None;
+            let mut filter_error: Option<String> = None;
+            for rule in &rules {
+                match evaluate_rule(rule, msg) {
+                    Ok(Some(mutated)) => {
+                        delivered = Some(mutated);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        filter_error = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
+
+            if let Some(reason_desc) = filter_error {
+                if dlq_on_filter_err {
+                    let seq = next_seq;
+                    next_seq = next_seq.saturating_add(1);
+                    crate::store_forward::insert_message_row(
+                        tx,
+                        &entity_path,
+                        "dlq",
+                        seq,
+                        msg,
+                        now_ms,
+                        effective_default_ttl,
+                        Some(("FilterEvaluationException", &reason_desc)),
+                    )?;
+                    assigned.push(SequenceNumber(seq));
+                }
+                continue;
+            }
+
+            if let Some(out_msg) = delivered {
+                if let Some(dest) = &forward_to {
+                    if let Some(seq) = crate::store_forward::deliver_to_destination_tx(
+                        tx,
+                        dest,
+                        &entity_path,
+                        &out_msg,
+                        now_ms,
+                        hops_remaining,
+                        None,
+                    )? {
+                        assigned.push(seq);
+                    }
+                } else {
+                    let seq = next_seq;
+                    next_seq = next_seq.saturating_add(1);
+                    crate::store_forward::insert_message_row(
+                        tx,
+                        &entity_path,
+                        "main",
+                        seq,
+                        &out_msg,
+                        now_ms,
+                        effective_default_ttl,
+                        None,
+                    )?;
+                    assigned.push(SequenceNumber(seq));
+                }
+            }
+        }
+
+        tx.execute(
+            "UPDATE subscriptions SET next_sequence_number = ?1 WHERE entity_path = ?2",
+            params![next_seq, entity_path],
+        )
+        .map_err(sql_err)?;
+    }
+
+    Ok(assigned)
 }

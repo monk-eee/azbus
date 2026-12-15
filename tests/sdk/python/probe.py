@@ -92,9 +92,38 @@ def main() -> None:
             assert len(dlq) == 1 and str(dlq[0]) == "py-batch-1"
             assert dlq[0].dead_letter_reason == "PoisonOrder"
 
+        # 5. Topic fan-out + SQL-92 filter & rule action (`events` -> `all` and `urgent`).
+        with client.get_topic_sender("events") as topic_sender:
+            topic_sender.send_messages(
+                ServiceBusMessage(
+                    "py-topic-urgent",
+                    message_id="py-evt-1",
+                    application_properties={"region": "apac", "priority": 5},
+                )
+            )
+            topic_sender.send_messages(
+                ServiceBusMessage(
+                    "py-topic-low",
+                    message_id="py-evt-2",
+                    application_properties={"region": "emea", "priority": 1},
+                )
+            )
+
+        with client.get_subscription_receiver("events", "urgent", max_wait_time=5) as urgent_sub:
+            u_msgs = urgent_sub.receive_messages(max_message_count=1, max_wait_time=5)
+            assert len(u_msgs) == 1 and str(u_msgs[0]) == "py-topic-urgent"
+            proc_by = u_msgs[0].application_properties.get(b"processed_by") or u_msgs[0].application_properties.get("processed_by")
+            assert proc_by in (b"urgent-sub", "urgent-sub"), f"unexpected processed_by: {u_msgs[0].application_properties}"
+            urgent_sub.complete_message(u_msgs[0])
+
+        with client.get_subscription_receiver(
+            "events", "all", receive_mode=ServiceBusReceiveMode.RECEIVE_AND_DELETE, max_wait_time=5
+        ) as all_sub:
+            a_msgs = all_sub.receive_messages(max_message_count=2, max_wait_time=5)
+            assert [str(m) for m in a_msgs] == ["py-topic-urgent", "py-topic-low"]
+
     print(
-        "PYTHON_SDK_SPIKE_OK: single + batch + peek + renew + complete + "
-        "dead-letter + defer/receive-deferred + schedule/cancel + DLQ passed"
+        "PYTHON_SDK_SPIKE_OK: queue + $management + topics/subscriptions/SQL-92 filter+action passed"
     )
 
 

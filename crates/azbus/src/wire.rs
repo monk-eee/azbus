@@ -306,6 +306,8 @@ pub struct SubscriptionConfig {
     pub default_ttl_ms: u64,
     pub dead_letter_on_expiration: bool,
     pub dead_letter_on_filter_exception: bool,
+    pub forward_to: Option<EntityName>,
+    pub forward_dead_lettered_messages_to: Option<EntityName>,
 }
 
 impl SubscriptionConfig {
@@ -318,6 +320,8 @@ impl SubscriptionConfig {
             default_ttl_ms: DEFAULT_MESSAGE_TTL_MS,
             dead_letter_on_expiration: false,
             dead_letter_on_filter_exception: true,
+            forward_to: None,
+            forward_dead_lettered_messages_to: None,
         }
     }
 
@@ -378,6 +382,8 @@ pub struct QueueConfig {
     pub max_delivery_count: u32,
     pub default_ttl_ms: u64,
     pub dead_letter_on_expiration: bool,
+    pub forward_to: Option<EntityName>,
+    pub forward_dead_lettered_messages_to: Option<EntityName>,
 }
 
 impl QueueConfig {
@@ -389,6 +395,8 @@ impl QueueConfig {
             max_delivery_count: DEFAULT_MAX_DELIVERY_COUNT,
             default_ttl_ms: DEFAULT_MESSAGE_TTL_MS,
             dead_letter_on_expiration: false,
+            forward_to: None,
+            forward_dead_lettered_messages_to: None,
         }
     }
 }

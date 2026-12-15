@@ -42,6 +42,8 @@ pub struct QueueSeed {
     pub default_message_ttl: Option<String>,
     #[serde(default)]
     pub dead_lettering_on_message_expiration: bool,
+    pub forward_to: Option<String>,
+    pub forward_dead_lettered_messages_to: Option<String>,
 }
 
 /// One `[[topics]]` entry in `azbus.toml`.
@@ -66,6 +68,8 @@ pub struct SubscriptionSeed {
     pub dead_lettering_on_message_expiration: bool,
     #[serde(default = "default_true")]
     pub dead_lettering_on_filter_evaluation_exceptions: bool,
+    pub forward_to: Option<String>,
+    pub forward_dead_lettered_messages_to: Option<String>,
     #[serde(default)]
     pub rules: Vec<RuleSeed>,
 }
@@ -116,6 +120,18 @@ impl QueueSeed {
             Some(raw) => duration_ms(raw, "default_message_ttl")?,
             None => DEFAULT_MESSAGE_TTL_MS,
         };
+        let forward_to = self
+            .forward_to
+            .as_deref()
+            .map(EntityName::parse)
+            .transpose()
+            .into_app_err("invalid forward_to entity name in seed file")?;
+        let forward_dlq = self
+            .forward_dead_lettered_messages_to
+            .as_deref()
+            .map(EntityName::parse)
+            .transpose()
+            .into_app_err("invalid forward_dead_lettered_messages_to entity name in seed file")?;
         Ok(QueueConfig {
             name,
             lock_duration_ms,
@@ -124,6 +140,8 @@ impl QueueSeed {
                 .unwrap_or(DEFAULT_MAX_DELIVERY_COUNT),
             default_ttl_ms,
             dead_letter_on_expiration: self.dead_lettering_on_message_expiration,
+            forward_to,
+            forward_dead_lettered_messages_to: forward_dlq,
         })
     }
 }
@@ -200,6 +218,20 @@ async fn apply_seed_document(store: &BrokerStore, doc: &SeedDocument) -> Result<
                 None => topic_ttl,
             };
             let with_default = sub_seed.rules.is_empty();
+            let sub_forward_to = sub_seed
+                .forward_to
+                .as_deref()
+                .map(EntityName::parse)
+                .transpose()
+                .into_app_err("invalid subscription forward_to in seed file")?;
+            let sub_forward_dlq = sub_seed
+                .forward_dead_lettered_messages_to
+                .as_deref()
+                .map(EntityName::parse)
+                .transpose()
+                .into_app_err(
+                    "invalid subscription forward_dead_lettered_messages_to in seed file",
+                )?;
             store
                 .ensure_subscription(
                     SubscriptionConfig {
@@ -213,6 +245,8 @@ async fn apply_seed_document(store: &BrokerStore, doc: &SeedDocument) -> Result<
                         dead_letter_on_expiration: sub_seed.dead_lettering_on_message_expiration,
                         dead_letter_on_filter_exception: sub_seed
                             .dead_lettering_on_filter_evaluation_exceptions,
+                        forward_to: sub_forward_to,
+                        forward_dead_lettered_messages_to: sub_forward_dlq,
                     },
                     with_default,
                 )
