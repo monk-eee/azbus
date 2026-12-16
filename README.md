@@ -83,6 +83,7 @@ uv run scripts/test_audits.py
 | [Product specification](docs/specs/azbus.md) | Target scope (`v0.1.0`–`v0.5.0+`), AMQP/AtomPub/SQL-92 design, schema, and port contract |
 | [Architecture decision records](docs/adr.d/README.md) | Design choices, alternatives, and verification criteria |
 | [SDK matrix probes](tests/sdk/README.md) | Official `.NET`, `Python`, `JavaScript`, `Java`, and `Go` verification suites |
+| [Differential harness](tests/differential/README.md) | Offline-first live-Azure vs Azbus 12-scenario differential conformance suite |
 | [AMQP wire cassettes](tests/cassettes/README.md) | Sanitized AMQP 1.0 transcripts replayed offline in `cargo test` (ADR-0009) |
 | [Onboarding](ONBOARDING.md) | Mental model, workspace layering, and getting started |
 | [Contributing](CONTRIBUTING.md) | Validation commands, DCO sign-off, and PR discipline |
