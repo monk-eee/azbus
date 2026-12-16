@@ -1,5 +1,6 @@
 //! HTTP/1.1 + HTTP/2 AtomPub Administration REST and HTTP Data Plane REST router on `arty`.
 
+use crate::amqp_conn::BrokerState;
 use crate::atompub_xml::{
     format_iso8601_utc, parse_queue_description, parse_rule_description,
     parse_subscription_description, parse_topic_description, render_error_xml,
@@ -12,12 +13,14 @@ use crate::wire::{
     BrokerMessage, EntityName, LockToken, NewMessage, PropertyValue, ReceiveMode, SequenceNumber,
     ServiceBusError, SubQueue, subscription_storage_path,
 };
+use crate::ws_amqp::ws_amqp_handler;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::State;
 use axum::http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header,
 };
+use axum::routing::get;
 use serde_json::{Map, Value as JsonValue};
 use std::collections::BTreeMap;
 
@@ -27,16 +30,19 @@ const CONTENT_TYPE_ENTRY: &str = "application/atom+xml;type=entry;charset=utf-8"
 const CONTENT_TYPE_FEED: &str = "application/atom+xml;type=feed;charset=utf-8";
 const CONTENT_TYPE_XML: &str = "application/xml;charset=utf-8";
 
-/// Shared HTTP server state for AtomPub and HTTP Data Plane routes.
+/// Shared HTTP server state for AtomPub, HTTP Data Plane, and AMQP-over-WebSockets routes.
 #[derive(Clone)]
 pub struct HttpState {
     pub store: BrokerStore,
+    pub broker: BrokerState,
     pub namespace_name: String,
+    pub is_tls: bool,
 }
 
 /// Builds the Axum router served by `azuniverse_runtime::serve_arty` on port `10041`.
 pub fn build_http_router(state: HttpState) -> Router {
     Router::new()
+        .route("/$servicebus/websocket", get(ws_amqp_handler))
         .fallback(handle_http_request)
         .with_state(state)
 }
@@ -47,7 +53,7 @@ async fn handle_http_request(State(state): State<HttpState>, req: Request<Body>)
     let headers = req.headers().clone();
     let path = percent_decode(uri.path().trim_matches('/'));
     let query = parse_query(uri.query().unwrap_or(""));
-    let base_url = resolve_base_url(&headers);
+    let base_url = resolve_base_url(&headers, state.is_tls);
 
     let body = match to_bytes(req.into_body(), MAX_HTTP_BODY_BYTES).await {
         Ok(bytes) => bytes,
@@ -889,12 +895,13 @@ fn is_transport_header(name: &str) -> bool {
     ) || name.starts_with("x-ms-")
 }
 
-fn resolve_base_url(headers: &HeaderMap) -> String {
+fn resolve_base_url(headers: &HeaderMap, is_tls: bool) -> String {
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("127.0.0.1:10041");
-    format!("http://{host}")
+    let scheme = if is_tls { "https" } else { "http" };
+    format!("{scheme}://{host}")
 }
 
 fn with_xml_decl(entry: &str) -> String {

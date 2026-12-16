@@ -20,12 +20,16 @@ azuniverse-clock = { workspace = true }
 azuniverse-runtime = { workspace = true }
 azuniverse-seed = { workspace = true }
 azuniverse-store = { workspace = true }
+azuniverse-tls = { workspace = true }
 axum = { workspace = true }
 clap = { workspace = true }
 ohno = { workspace = true }
+rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 tracing = { workspace = true }
 
 [lints]

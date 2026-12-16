@@ -30,7 +30,7 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Run the Azbus AMQP 1.0 and admin servers.
-    Serve(ServeCmd),
+    Serve(Box<ServeCmd>),
     /// Check the status of a running Azbus instance via its admin port.
     Status,
     /// Inspect the local data directory and SQLite schema version.
@@ -65,6 +65,21 @@ struct ServeCmd {
     /// Optional SDK label stored in recorded cassette metadata (e.g. `dotnet-7.20.1`).
     #[arg(long, value_name = "LABEL")]
     record_sdk: Option<String>,
+    /// Generate a local development CA and server certificate via `azuniverse-tls` for AMQPS and HTTPS.
+    #[arg(long)]
+    tls_generate: bool,
+    /// PEM server certificate chain path (must be paired with `--tls-key`).
+    #[arg(long, value_name = "PATH")]
+    tls_cert: Option<PathBuf>,
+    /// PEM private key path (must be paired with `--tls-cert`).
+    #[arg(long, value_name = "PATH")]
+    tls_key: Option<PathBuf>,
+    /// PKCS#12 (.pfx/.p12) server identity bundle path.
+    #[arg(long, value_name = "PATH")]
+    tls_pfx: Option<PathBuf>,
+    /// Password for `--tls-pfx` (only valid with `--tls-pfx`).
+    #[arg(long, value_name = "PASSWORD")]
+    tls_pfx_password: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -115,6 +130,18 @@ fn run() -> Result<(), AppError> {
                 initial_queues.push(EntityName::parse(raw).into_app_err("invalid --queue name")?);
             }
 
+            let tls = azuniverse_tls::Settings::resolve(
+                azuniverse_tls::TlsOptions {
+                    cert: args.tls_cert,
+                    key: args.tls_key,
+                    pfx: args.tls_pfx,
+                    pfx_password: args.tls_pfx_password,
+                    generate: args.tls_generate.then_some(true),
+                },
+                azuniverse_tls::TlsOptions::default(),
+            )
+            .into_app_err("invalid TLS configuration")?;
+
             let boot =
                 BootOptions::new("azbus").with_seismograph_monitor(runtime_cfg.seismograph_monitor);
             let options = ServerOptions {
@@ -124,6 +151,7 @@ fn run() -> Result<(), AppError> {
                 initial_queues,
                 record_dir: args.record_dir,
                 record_sdk: args.record_sdk,
+                tls,
             };
             block_on_with(&boot, move |_| async move { run_serve(options).await })?
         }

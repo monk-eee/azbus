@@ -16,12 +16,15 @@ pub mod store_forward;
 pub mod store_sessions;
 pub mod store_topics;
 pub mod store_tx;
+pub mod tls;
 pub mod wire;
+pub mod ws_amqp;
 
 use crate::amqp_conn::{BrokerState, serve_connection};
 use crate::cassette::CassetteRecorder;
 use crate::http_server::{HttpState, build_http_router};
 use crate::store::BrokerStore;
+use crate::tls::{TlsBundle, TlsListener, accept_amqp_tls, prepare_tls};
 use crate::wire::{EntityName, QueueConfig};
 use azuniverse_clock::{Clock, SystemClock};
 use azuniverse_runtime::{
@@ -32,6 +35,7 @@ use ohno::{AppError, IntoAppError as _};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -43,7 +47,6 @@ pub const DEFAULT_HTTP_PORT: u16 = 10041;
 pub const DEFAULT_ADMIN_PORT: u16 = 10042;
 
 /// Server configuration resolved from CLI flags.
-#[derive(Debug, Clone)]
 pub struct ServerOptions {
     pub runtime: RuntimeConfig,
     pub amqp_port: u16,
@@ -51,6 +54,7 @@ pub struct ServerOptions {
     pub initial_queues: Vec<EntityName>,
     pub record_dir: Option<PathBuf>,
     pub record_sdk: Option<String>,
+    pub tls: Option<azuniverse_tls::Settings>,
 }
 
 /// Running Azbus listeners (used by both `azbus serve` and integration tests).
@@ -58,11 +62,15 @@ pub struct RunningServer {
     pub amqp_addr: SocketAddr,
     pub http_addr: SocketAddr,
     pub admin_addr: SocketAddr,
+    pub is_tls: bool,
+    pub ca_certificate_pem: Option<String>,
+    pub ca_pem_path: Option<PathBuf>,
     pub broker: BrokerState,
     pub shutdown: Shutdown,
     amqp_task: exec::JoinHandle<()>,
     http_task: exec::JoinHandle<()>,
     admin_task: exec::JoinHandle<Result<(), std::io::Error>>,
+    _tls_temp_dir: Option<TempDir>,
 }
 
 impl RunningServer {
@@ -135,7 +143,45 @@ pub async fn start_server(
     }
     let shutdown = Shutdown::new();
 
-    // Bind AMQP 1.0 listener.
+    // Prepare optional TLS identities via `azuniverse-tls` on `arty`'s blocking pool.
+    let tls_bundle: Option<TlsBundle> = match &options.tls {
+        Some(settings) => {
+            let owned = match settings {
+                azuniverse_tls::Settings::Generate => azuniverse_tls::Settings::Generate,
+                azuniverse_tls::Settings::Pem { cert, key } => azuniverse_tls::Settings::Pem {
+                    cert: cert.clone(),
+                    key: key.clone(),
+                },
+                azuniverse_tls::Settings::Pfx { path, password } => azuniverse_tls::Settings::Pfx {
+                    path: path.clone(),
+                    password: password.clone(),
+                },
+            };
+            let now = clock.now();
+            let bind_ip = options.runtime.bind;
+            let data_dir = options.runtime.location.clone();
+            let prepared = exec::spawn_blocking(move || {
+                prepare_tls(&owned, data_dir.as_deref(), bind_ip, now)
+            })
+            .await
+            .into_app_err("TLS preparation task failed")??;
+            Some(prepared)
+        }
+        None => None,
+    };
+    let is_tls = tls_bundle.is_some();
+    let (amqp_tls, http_tls, ca_certificate_pem, ca_pem_path, tls_temp_dir) = match tls_bundle {
+        Some(bundle) => (
+            Some(bundle.amqp_acceptor),
+            Some(bundle.http_acceptor),
+            bundle.ca_certificate_pem,
+            bundle.ca_pem_path,
+            bundle._temp_dir,
+        ),
+        None => (None, None, None, None, None),
+    };
+
+    // Bind AMQP 1.0 (or AMQPS) listener.
     let amqp_bind = SocketAddr::new(options.runtime.bind, options.amqp_port);
     let amqp_listener = TcpListener::bind(amqp_bind)
         .await
@@ -144,7 +190,7 @@ pub async fn start_server(
         .local_addr()
         .into_app_err("failed to inspect AMQP listener address")?;
 
-    // Bind HTTP/AtomPub/Data Plane listener on `arty` via `azuniverse_runtime::serve_arty`.
+    // Bind HTTP/HTTPS AtomPub, Data Plane, and AMQP-over-WebSockets listener on `arty`.
     let http_bind = SocketAddr::new(options.runtime.bind, options.http_port);
     let http_listener = TcpListener::bind(http_bind)
         .await
@@ -154,10 +200,19 @@ pub async fn start_server(
         .into_app_err("failed to inspect HTTP/AtomPub listener address")?;
     let http_router = build_http_router(HttpState {
         store: store.clone(),
+        broker: broker.clone(),
         namespace_name: "azbus-local".to_owned(),
+        is_tls,
     });
     let http_shutdown = shutdown.clone();
-    let http_task = exec::spawn(serve_arty(http_listener, http_router, http_shutdown));
+    let http_task = match http_tls {
+        Some(acceptor) => exec::spawn(serve_arty(
+            TlsListener::new(http_listener, acceptor),
+            http_router,
+            http_shutdown,
+        )),
+        None => exec::spawn(serve_arty(http_listener, http_router, http_shutdown)),
+    };
 
     // Bind Azuniverse admin server (`/healthz`, `/readyz`, `/status`).
     let admin_listener = bind_admin(options.runtime.admin_addr)
@@ -172,7 +227,7 @@ pub async fn start_server(
     let admin_task =
         exec::spawn(async move { serve_admin(admin_listener, admin, admin_shutdown).await });
 
-    // Spawn AMQP accept loop; each accepted connection runs round-robin across `arty` workers.
+    // Spawn AMQP/AMQPS accept loop; each accepted connection runs round-robin across `arty` workers.
     let accept_broker = broker.clone();
     let accept_shutdown = shutdown.clone();
     let amqp_task = exec::spawn(async move {
@@ -183,9 +238,24 @@ pub async fn start_server(
                     match accepted {
                         Ok((stream, peer)) => {
                             let conn_broker = accept_broker.clone();
+                            let acceptor = amqp_tls.clone();
                             drop(exec::spawn_balanced(async move {
-                                if let Err(err) = serve_connection(stream, conn_broker).await {
-                                    warn!(%peer, error = %err, "AMQP connection closed with error");
+                                match acceptor {
+                                    Some(tls) => match accept_amqp_tls(&tls, stream).await {
+                                        Ok(tls_stream) => {
+                                            if let Err(err) = serve_connection(tls_stream, conn_broker).await {
+                                                warn!(%peer, error = %err, "AMQPS connection closed with error");
+                                            }
+                                        }
+                                        Err(err) => {
+                                            warn!(%peer, error = %err, "AMQPS TLS handshake failed");
+                                        }
+                                    },
+                                    None => {
+                                        if let Err(err) = serve_connection(stream, conn_broker).await {
+                                            warn!(%peer, error = %err, "AMQP connection closed with error");
+                                        }
+                                    }
                                 }
                             }));
                         }
@@ -199,17 +269,21 @@ pub async fn start_server(
     });
 
     readiness.set_ready(true);
-    info!(%amqp_addr, %http_addr, %admin_addr, "Azbus listening");
+    info!(%amqp_addr, %http_addr, %admin_addr, is_tls, "Azbus listening");
 
     Ok(RunningServer {
         amqp_addr,
         http_addr,
         admin_addr,
+        is_tls,
+        ca_certificate_pem,
+        ca_pem_path,
         broker,
         shutdown,
         amqp_task,
         http_task,
         admin_task,
+        _tls_temp_dir: tls_temp_dir,
     })
 }
 
@@ -224,10 +298,15 @@ pub async fn run_serve(options: ServerOptions) -> Result<(), AppError> {
         None => Arc::new(SystemClock),
     };
     let server = start_server(&options, clock).await?;
+    let http_scheme = if server.is_tls { "https" } else { "http" };
+    let amqp_proto = if server.is_tls { "AMQPS" } else { "AMQP 1.0" };
     println!(
-        "Azbus listening — AMQP: {}, HTTP/AtomPub: http://{}, Admin: http://{}",
+        "Azbus listening — {amqp_proto}: {}, AtomPub/WS: {http_scheme}://{}, Admin: http://{}",
         server.amqp_addr, server.http_addr, server.admin_addr
     );
+    if let Some(ca_path) = &server.ca_pem_path {
+        println!("Local CA certificate: {}", ca_path.display());
+    }
     println!(
         "Connection string: Endpoint=sb://{};SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;",
         server.amqp_addr

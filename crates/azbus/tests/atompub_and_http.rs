@@ -88,6 +88,7 @@ fn test_server_options() -> ServerOptions {
         initial_queues: vec![],
         record_dir: None,
         record_sdk: None,
+        tls: None,
     }
 }
 
