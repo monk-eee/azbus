@@ -4,8 +4,8 @@ use azbus_amqp::{
     AmqpError, AmqpMessage, Attach, Begin, CbsRequest, DeliveryState, Descriptor, Detach,
     Disposition, ErrorCondition, Flow, Frame, FrameType, MessageBody, MessageHeader,
     MessageProperties, Open, PROTOCOL_AMQP, PROTOCOL_SASL, Performative, ProtocolHeader, Role,
-    SERVICE_BUS_BATCH_MESSAGE_FORMAT, SaslCode, SaslFrame, Terminus, Transfer, Value, decode_value,
-    encode_value,
+    SERVICE_BUS_BATCH_MESSAGE_FORMAT, SaslCode, SaslFrame, Terminus, TransactionCommand, Transfer,
+    Value, decode_value, encode_value,
 };
 
 #[test]
@@ -77,6 +77,7 @@ fn all_transport_performatives_roundtrip() {
             rcv_settle_mode: Some(0),
             source: Some(Terminus::with_address("orders")),
             target: Some(Terminus::with_address("orders")),
+            is_coordinator: false,
             initial_delivery_count: Some(0),
             max_message_size: Some(262_144),
             properties: Vec::new(),
@@ -100,6 +101,10 @@ fn all_transport_performatives_roundtrip() {
             message_format: 0,
             settled: false,
             more: false,
+            state: Some(DeliveryState::Transactional {
+                txn_id: b"tx-1".to_vec(),
+                outcome: Some(Box::new(DeliveryState::Accepted)),
+            }),
             payload: b"payload".to_vec(),
         }),
         Performative::Disposition(Disposition {
@@ -229,4 +234,14 @@ fn rejects_deeply_nested_and_truncated_values() {
     let seqs = Value::Array(vec![Value::Long(1), Value::Long(2), Value::Long(99)]);
     encode_value(&seqs, &mut arr_buf);
     assert_eq!(decode_value(&arr_buf).expect("long array").0, seqs);
+
+    assert_eq!(
+        TransactionCommand::from_value(&TransactionCommand::Declare.to_value()),
+        Some(TransactionCommand::Declare)
+    );
+    let dis = TransactionCommand::Discharge {
+        txn_id: b"txn-9".to_vec(),
+        fail: true,
+    };
+    assert_eq!(TransactionCommand::from_value(&dis.to_value()), Some(dis));
 }

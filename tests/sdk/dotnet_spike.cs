@@ -1,5 +1,6 @@
 #:package Azure.Messaging.ServiceBus@7.20.1
 using Azure.Messaging.ServiceBus;
+using System.Transactions;
 
 var port = Environment.GetEnvironmentVariable("AZBUS_AMQP_PORT") ?? "10040";
 var connectionString =
@@ -161,4 +162,25 @@ await using (var nextRecv = await client.AcceptNextSessionAsync("session-orders"
     await nextRecv.CompleteMessageAsync(sm2);
 }
 
-Console.WriteLine("DOTNET_SDK_SPIKE_OK: queues + $management + topics/SQL-92 + dedup + sessions passed");
+// 10. AMQP Local Transactions (`TransactionScope` rollback + commit on `orders`).
+using (var tsRollback = new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
+{
+    await sender.SendMessageAsync(new ServiceBusMessage("tx-rolled-back"));
+    // Deliberately do NOT call tsRollback.Complete() -> triggers Discharge(fail=true).
+}
+var shouldBeNull = await receiver.ReceiveMessageAsync(TimeSpan.FromMilliseconds(350));
+if (shouldBeNull != null)
+    throw new InvalidOperationException($"Expected rolled-back tx message to disappear, got: {shouldBeNull.Body}");
+
+using (var tsCommit = new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
+{
+    await sender.SendMessageAsync(new ServiceBusMessage("tx-committed"));
+    tsCommit.Complete();
+}
+var txMsg = await receiver.ReceiveMessageAsync(TimeSpan.FromSeconds(5))
+    ?? throw new InvalidOperationException("Expected committed transaction message");
+if (txMsg.Body.ToString() != "tx-committed")
+    throw new InvalidOperationException($"Unexpected tx body: {txMsg.Body}");
+await receiver.CompleteMessageAsync(txMsg);
+
+Console.WriteLine("DOTNET_SDK_SPIKE_OK: queues + $management + topics/SQL-92 + dedup + sessions + transactions passed");

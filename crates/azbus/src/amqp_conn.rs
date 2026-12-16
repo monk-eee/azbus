@@ -4,14 +4,15 @@ use crate::amqp_convert::{amqp_to_new_message, broker_to_amqp_message};
 use crate::cassette::{CassetteRecorder, ConnectionRecorder, FrameDir};
 use crate::management::handle_management_request;
 use crate::store::BrokerStore;
+use crate::store_tx::StagedTxOp;
 use crate::wire::{
     EntityName, EntityTarget, LockToken, ReceiveMode, ServiceBusError, SubQueue,
     subscription_storage_path,
 };
 use azbus_amqp::{
     AmqpError, AmqpMessage, Attach, Begin, CbsRequest, DeliveryState, Detach, Disposition,
-    ErrorCondition, Flow, Frame, FrameType, MAX_FRAME_SIZE, Open, Performative, ProtocolHeader,
-    Role, SaslCode, SaslFrame, Transfer, Value,
+    ErrorCondition, Flow, Frame, FrameType, MAX_FRAME_SIZE, MessageBody, Open, Performative,
+    ProtocolHeader, Role, SaslCode, SaslFrame, TransactionCommand, Transfer, Value,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -142,6 +143,7 @@ enum LinkKind {
         reply_to: Option<String>,
         queued: VecDeque<Vec<u8>>,
     },
+    CoordinatorInbound,
     ManagementInbound {
         queue: EntityName,
         sub_queue: SubQueue,
@@ -180,6 +182,7 @@ struct PendingTransfer {
     delivery_id: u32,
     message_format: u32,
     settled: bool,
+    state: Option<DeliveryState>,
     payload: Vec<u8>,
 }
 
@@ -290,6 +293,8 @@ where
 
     // 2. Main AMQP frame + delivery pump loop.
     let mut sessions: BTreeMap<u16, SessionState> = BTreeMap::new();
+    let mut transactions: BTreeMap<Vec<u8>, Vec<StagedTxOp>> = BTreeMap::new();
+    let mut next_txn_seq: u64 = 1;
     let mut next_delivery_tag_seq: u64 = 1;
 
     loop {
@@ -374,12 +379,20 @@ where
             }
             Performative::Transfer(tx) => {
                 if let Some(session) = sessions.get_mut(&frame.channel) {
-                    handle_transfer(io, broker, session, tx).await?;
+                    handle_transfer(
+                        io,
+                        broker,
+                        session,
+                        tx,
+                        &mut transactions,
+                        &mut next_txn_seq,
+                    )
+                    .await?;
                 }
             }
             Performative::Disposition(disp) => {
                 if let Some(session) = sessions.get_mut(&frame.channel) {
-                    handle_disposition(io, broker, session, disp).await?;
+                    handle_disposition(io, broker, session, disp, &mut transactions).await?;
                 }
             }
             Performative::Detach(detach) => {
@@ -446,23 +459,70 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
     }
     .unwrap_or_default();
 
-    let parsed = EntityTarget::parse_amqp_address(address);
-    let kind_res: Result<LinkKind, ServiceBusError> = match parsed {
-        Ok(EntityTarget::Cbs) => match server_role {
-            Role::Receiver => Ok(LinkKind::CbsInbound),
-            Role::Sender => Ok(LinkKind::CbsOutbound {
-                reply_to: client_attach
-                    .target
-                    .as_ref()
-                    .and_then(|t| t.address.clone()),
-                queued: VecDeque::new(),
-            }),
-        },
-        Ok(EntityTarget::Queue { name, sub_queue }) => {
-            match broker.store.queue_exists(name.clone()).await {
-                Ok(true) => match server_role {
-                    Role::Receiver => Ok(LinkKind::QueueInbound { queue: name }),
-                    Role::Sender => {
+    let kind_res: Result<LinkKind, ServiceBusError> =
+        if client_attach.is_coordinator && server_role == Role::Receiver {
+            Ok(LinkKind::CoordinatorInbound)
+        } else {
+            match EntityTarget::parse_amqp_address(address) {
+                Ok(EntityTarget::Cbs) => match server_role {
+                    Role::Receiver => Ok(LinkKind::CbsInbound),
+                    Role::Sender => Ok(LinkKind::CbsOutbound {
+                        reply_to: client_attach
+                            .target
+                            .as_ref()
+                            .and_then(|t| t.address.clone()),
+                        queued: VecDeque::new(),
+                    }),
+                },
+                Ok(EntityTarget::Queue { name, sub_queue }) => {
+                    match broker.store.queue_exists(name.clone()).await {
+                        Ok(true) => match server_role {
+                            Role::Receiver => Ok(LinkKind::QueueInbound { queue: name }),
+                            Role::Sender => {
+                                let mode = if client_attach.snd_settle_mode == Some(1) {
+                                    ReceiveMode::ReceiveAndDelete
+                                } else {
+                                    ReceiveMode::PeekLock
+                                };
+                                attach_outbound_entity(
+                                    broker,
+                                    name,
+                                    sub_queue,
+                                    mode,
+                                    &mut client_attach,
+                                    conn_owner,
+                                    held_sessions,
+                                )
+                                .await
+                            }
+                        },
+                        Ok(false) => {
+                            if server_role == Role::Receiver
+                                && sub_queue == SubQueue::Main
+                                && broker
+                                    .store
+                                    .topic_exists(name.clone())
+                                    .await
+                                    .unwrap_or(false)
+                            {
+                                Ok(LinkKind::TopicInbound { topic: name })
+                            } else {
+                                Err(ServiceBusError::EntityNotFound(name.to_string()))
+                            }
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                Ok(EntityTarget::Subscription {
+                    topic,
+                    subscription,
+                    sub_queue,
+                }) => match broker
+                    .store
+                    .subscription_exists(topic.clone(), subscription.clone())
+                    .await
+                {
+                    Ok(true) if server_role == Role::Sender => {
                         let mode = if client_attach.snd_settle_mode == Some(1) {
                             ReceiveMode::ReceiveAndDelete
                         } else {
@@ -470,7 +530,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                         };
                         attach_outbound_entity(
                             broker,
-                            name,
+                            subscription_storage_path(&topic, &subscription),
                             sub_queue,
                             mode,
                             &mut client_attach,
@@ -479,88 +539,45 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                         )
                         .await
                     }
+                    Ok(true) => Err(ServiceBusError::InvalidArgument(
+                        "cannot attach sender link directly to a subscription".to_owned(),
+                    )),
+                    Ok(false) => Err(ServiceBusError::EntityNotFound(address.to_owned())),
+                    Err(err) => Err(err),
                 },
-                Ok(false) => {
-                    if server_role == Role::Receiver
-                        && sub_queue == SubQueue::Main
-                        && broker
-                            .store
-                            .topic_exists(name.clone())
-                            .await
-                            .unwrap_or(false)
-                    {
-                        Ok(LinkKind::TopicInbound { topic: name })
-                    } else {
-                        Err(ServiceBusError::EntityNotFound(name.to_string()))
+                Ok(EntityTarget::Management {
+                    entity: Some(name),
+                    sub_queue,
+                }) => {
+                    let exists = match broker.store.receiver_entity_exists(name.clone()).await {
+                        Ok(true) => Ok(true),
+                        Ok(false) => broker.store.topic_exists(name.clone()).await,
+                        Err(err) => Err(err),
+                    };
+                    match exists {
+                        Ok(true) => match server_role {
+                            Role::Receiver => Ok(LinkKind::ManagementInbound {
+                                queue: name,
+                                sub_queue,
+                            }),
+                            Role::Sender => Ok(LinkKind::ManagementOutbound {
+                                reply_to: client_attach
+                                    .target
+                                    .as_ref()
+                                    .and_then(|t| t.address.clone()),
+                                queued: VecDeque::new(),
+                            }),
+                        },
+                        Ok(false) => Err(ServiceBusError::EntityNotFound(name.to_string())),
+                        Err(err) => Err(err),
                     }
+                }
+                Ok(EntityTarget::Management { entity: None, .. }) => {
+                    Err(ServiceBusError::EntityNotFound(address.to_owned()))
                 }
                 Err(err) => Err(err),
             }
-        }
-        Ok(EntityTarget::Subscription {
-            topic,
-            subscription,
-            sub_queue,
-        }) => match broker
-            .store
-            .subscription_exists(topic.clone(), subscription.clone())
-            .await
-        {
-            Ok(true) if server_role == Role::Sender => {
-                let mode = if client_attach.snd_settle_mode == Some(1) {
-                    ReceiveMode::ReceiveAndDelete
-                } else {
-                    ReceiveMode::PeekLock
-                };
-                attach_outbound_entity(
-                    broker,
-                    subscription_storage_path(&topic, &subscription),
-                    sub_queue,
-                    mode,
-                    &mut client_attach,
-                    conn_owner,
-                    held_sessions,
-                )
-                .await
-            }
-            Ok(true) => Err(ServiceBusError::InvalidArgument(
-                "cannot attach sender link directly to a subscription".to_owned(),
-            )),
-            Ok(false) => Err(ServiceBusError::EntityNotFound(address.to_owned())),
-            Err(err) => Err(err),
-        },
-        Ok(EntityTarget::Management {
-            entity: Some(name),
-            sub_queue,
-        }) => {
-            let exists = match broker.store.receiver_entity_exists(name.clone()).await {
-                Ok(true) => Ok(true),
-                Ok(false) => broker.store.topic_exists(name.clone()).await,
-                Err(err) => Err(err),
-            };
-            match exists {
-                Ok(true) => match server_role {
-                    Role::Receiver => Ok(LinkKind::ManagementInbound {
-                        queue: name,
-                        sub_queue,
-                    }),
-                    Role::Sender => Ok(LinkKind::ManagementOutbound {
-                        reply_to: client_attach
-                            .target
-                            .as_ref()
-                            .and_then(|t| t.address.clone()),
-                        queued: VecDeque::new(),
-                    }),
-                },
-                Ok(false) => Err(ServiceBusError::EntityNotFound(name.to_string())),
-                Err(err) => Err(err),
-            }
-        }
-        Ok(EntityTarget::Management { entity: None, .. }) => {
-            Err(ServiceBusError::EntityNotFound(address.to_owned()))
-        }
-        Err(err) => Err(err),
-    };
+        };
 
     match kind_res {
         Ok(kind) => {
@@ -572,6 +589,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                 rcv_settle_mode: client_attach.rcv_settle_mode.or(Some(0)),
                 source: client_attach.source.clone(),
                 target: client_attach.target.clone(),
+                is_coordinator: client_attach.is_coordinator,
                 initial_delivery_count: if server_role == Role::Sender {
                     Some(0)
                 } else {
@@ -634,6 +652,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                 } else {
                     client_attach.target
                 },
+                is_coordinator: false,
                 initial_delivery_count: if server_role == Role::Sender {
                     Some(0)
                 } else {
@@ -713,6 +732,8 @@ async fn handle_transfer<S: AsyncWrite + Unpin>(
     broker: &BrokerState,
     session: &mut SessionState,
     tx: Transfer,
+    transactions: &mut BTreeMap<Vec<u8>, Vec<StagedTxOp>>,
+    next_txn_seq: &mut u64,
 ) -> Result<(), AmqpError> {
     session.next_incoming_id = session.next_incoming_id.wrapping_add(1);
 
@@ -733,6 +754,7 @@ async fn handle_transfer<S: AsyncWrite + Unpin>(
             delivery_id,
             message_format: tx.message_format,
             settled: tx.settled,
+            state: tx.state,
             payload: tx.payload,
         };
         if tx.more {
@@ -759,7 +781,73 @@ async fn handle_transfer<S: AsyncWrite + Unpin>(
         )
     };
 
+    let tx_id = match &completed.state {
+        Some(DeliveryState::Transactional { txn_id, .. }) => Some(txn_id.clone()),
+        _ => None,
+    };
+
     let outcome = match link_kind {
+        LinkKind::CoordinatorInbound => {
+            let msg = AmqpMessage::decode(&completed.payload)?;
+            match msg.body {
+                MessageBody::Value(val) => match TransactionCommand::from_value(&val) {
+                    Some(TransactionCommand::Declare) => {
+                        let seq = *next_txn_seq;
+                        *next_txn_seq = next_txn_seq.wrapping_add(1);
+                        let txn_id = format!("azbus-txn-{seq:08x}").into_bytes();
+                        transactions.insert(txn_id.clone(), Vec::new());
+                        DeliveryState::Declared { txn_id }
+                    }
+                    Some(TransactionCommand::Discharge { txn_id, fail }) => {
+                        let Some(ops) = transactions.remove(&txn_id) else {
+                            return send_transfer_reply(
+                                stream,
+                                session,
+                                &completed,
+                                DeliveryState::Rejected {
+                                    error: Some(ErrorCondition::new(
+                                        "amqp:transaction:unknown-id",
+                                        "unknown transaction id",
+                                    )),
+                                },
+                                local_handle,
+                                replenish_flow,
+                            )
+                            .await;
+                        };
+                        if fail {
+                            // Rollback: staged ops discarded.
+                            DeliveryState::Accepted
+                        } else {
+                            match broker.store.commit_transaction(ops).await {
+                                Ok(()) => {
+                                    broker.notify_waiters();
+                                    DeliveryState::Accepted
+                                }
+                                Err(err) => DeliveryState::Rejected {
+                                    error: Some(ErrorCondition::new(
+                                        err.amqp_condition(),
+                                        err.to_string(),
+                                    )),
+                                },
+                            }
+                        }
+                    }
+                    None => DeliveryState::Rejected {
+                        error: Some(ErrorCondition::new(
+                            "amqp:invalid-field",
+                            "expected Declare or Discharge coordinator command",
+                        )),
+                    },
+                },
+                _ => DeliveryState::Rejected {
+                    error: Some(ErrorCondition::new(
+                        "amqp:invalid-field",
+                        "coordinator message body must be an AMQP value",
+                    )),
+                },
+            }
+        }
         LinkKind::CbsInbound => {
             let msg = AmqpMessage::decode(&completed.payload)?;
             let req = CbsRequest::from_message(&msg)?;
@@ -787,29 +875,69 @@ async fn handle_transfer<S: AsyncWrite + Unpin>(
         LinkKind::QueueInbound { queue } => {
             let messages =
                 AmqpMessage::decode_transfer_payload(completed.message_format, &completed.payload)?;
-            let domain_msgs = messages.iter().map(amqp_to_new_message).collect();
-            match broker.store.enqueue(queue, domain_msgs).await {
-                Ok(_) => {
-                    broker.notify_waiters();
-                    DeliveryState::Accepted
+            let domain_msgs: Vec<_> = messages.iter().map(amqp_to_new_message).collect();
+            if let Some(txn_id) = tx_id {
+                if let Some(staged) = transactions.get_mut(&txn_id) {
+                    staged.push(StagedTxOp::EnqueueQueue {
+                        queue,
+                        messages: domain_msgs,
+                    });
+                    DeliveryState::Transactional {
+                        txn_id,
+                        outcome: Some(Box::new(DeliveryState::Accepted)),
+                    }
+                } else {
+                    DeliveryState::Rejected {
+                        error: Some(ErrorCondition::new(
+                            "amqp:transaction:unknown-id",
+                            "unknown transaction id",
+                        )),
+                    }
                 }
-                Err(err) => DeliveryState::Rejected {
-                    error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
-                },
+            } else {
+                match broker.store.enqueue(queue, domain_msgs).await {
+                    Ok(_) => {
+                        broker.notify_waiters();
+                        DeliveryState::Accepted
+                    }
+                    Err(err) => DeliveryState::Rejected {
+                        error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
+                    },
+                }
             }
         }
         LinkKind::TopicInbound { topic } => {
             let messages =
                 AmqpMessage::decode_transfer_payload(completed.message_format, &completed.payload)?;
-            let domain_msgs = messages.iter().map(amqp_to_new_message).collect();
-            match broker.store.publish_to_topic(topic, domain_msgs).await {
-                Ok(_) => {
-                    broker.notify_waiters();
-                    DeliveryState::Accepted
+            let domain_msgs: Vec<_> = messages.iter().map(amqp_to_new_message).collect();
+            if let Some(txn_id) = tx_id {
+                if let Some(staged) = transactions.get_mut(&txn_id) {
+                    staged.push(StagedTxOp::PublishTopic {
+                        topic,
+                        messages: domain_msgs,
+                    });
+                    DeliveryState::Transactional {
+                        txn_id,
+                        outcome: Some(Box::new(DeliveryState::Accepted)),
+                    }
+                } else {
+                    DeliveryState::Rejected {
+                        error: Some(ErrorCondition::new(
+                            "amqp:transaction:unknown-id",
+                            "unknown transaction id",
+                        )),
+                    }
                 }
-                Err(err) => DeliveryState::Rejected {
-                    error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
-                },
+            } else {
+                match broker.store.publish_to_topic(topic, domain_msgs).await {
+                    Ok(_) => {
+                        broker.notify_waiters();
+                        DeliveryState::Accepted
+                    }
+                    Err(err) => DeliveryState::Rejected {
+                        error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
+                    },
+                }
             }
         }
         LinkKind::CbsOutbound { .. }
@@ -822,6 +950,25 @@ async fn handle_transfer<S: AsyncWrite + Unpin>(
         },
     };
 
+    send_transfer_reply(
+        stream,
+        session,
+        &completed,
+        outcome,
+        local_handle,
+        replenish_flow,
+    )
+    .await
+}
+
+async fn send_transfer_reply<S: AsyncWrite + Unpin>(
+    stream: &mut ConnIo<S>,
+    session: &SessionState,
+    completed: &PendingTransfer,
+    outcome: DeliveryState,
+    local_handle: u32,
+    replenish_flow: Option<(u32, u32)>,
+) -> Result<(), AmqpError> {
     if !completed.settled {
         let disp = Performative::Disposition(Disposition {
             role: Role::Receiver,
@@ -857,81 +1004,111 @@ async fn handle_disposition<S: AsyncWrite + Unpin>(
     broker: &BrokerState,
     session: &mut SessionState,
     disp: Disposition,
+    transactions: &mut BTreeMap<Vec<u8>, Vec<StagedTxOp>>,
 ) -> Result<(), AmqpError> {
     let last = disp.last.unwrap_or(disp.first);
+    let (txn_id, effective_state) = match disp.state.clone() {
+        Some(DeliveryState::Transactional { txn_id, outcome }) => {
+            (Some(txn_id), outcome.map(|o| *o))
+        }
+        other => (None, other),
+    };
+
     let mut delivery_id = disp.first;
     let mut settlement_error: Option<ServiceBusError> = None;
     loop {
         if let Some(entry) = session.unsettled.remove(&delivery_id) {
-            let outcome = match &disp.state {
-                Some(DeliveryState::Accepted) => {
-                    broker
-                        .store
-                        .complete(entry.queue, entry.sub_queue, entry.lock_token)
-                        .await
-                }
-                Some(DeliveryState::Modified {
-                    undeliverable_here: true,
-                    ..
-                }) => {
-                    broker
-                        .store
-                        .defer(entry.queue, entry.sub_queue, entry.lock_token)
-                        .await
-                }
-                Some(DeliveryState::Released | DeliveryState::Modified { .. }) => {
-                    let res = broker
-                        .store
-                        .abandon(entry.queue, entry.sub_queue, entry.lock_token)
-                        .await;
-                    if res.is_ok() {
-                        broker.notify_waiters();
+            if let Some(ref tid) = txn_id {
+                if let Some(staged) = transactions.get_mut(tid) {
+                    match &effective_state {
+                        Some(DeliveryState::Accepted) => staged.push(StagedTxOp::Complete {
+                            queue: entry.queue,
+                            sub_queue: entry.sub_queue,
+                            lock_token: entry.lock_token,
+                        }),
+                        Some(DeliveryState::Modified {
+                            undeliverable_here: true,
+                            ..
+                        }) => staged.push(StagedTxOp::Defer {
+                            queue: entry.queue,
+                            sub_queue: entry.sub_queue,
+                            lock_token: entry.lock_token,
+                        }),
+                        Some(DeliveryState::Released | DeliveryState::Modified { .. }) => {
+                            staged.push(StagedTxOp::Abandon {
+                                queue: entry.queue,
+                                sub_queue: entry.sub_queue,
+                                lock_token: entry.lock_token,
+                            });
+                        }
+                        Some(DeliveryState::Rejected { error }) => {
+                            let (reason, description) = extract_dlq_reason(error.as_ref());
+                            staged.push(StagedTxOp::DeadLetter {
+                                queue: entry.queue,
+                                sub_queue: entry.sub_queue,
+                                lock_token: entry.lock_token,
+                                reason,
+                                description,
+                            });
+                        }
+                        _ => {}
                     }
-                    res
+                } else if settlement_error.is_none() {
+                    settlement_error = Some(ServiceBusError::InvalidArgument(
+                        "unknown transaction id".to_owned(),
+                    ));
                 }
-                Some(DeliveryState::Rejected { error }) => {
-                    let reason = error
-                        .as_ref()
-                        .and_then(|e| {
-                            e.info
-                                .iter()
-                                .find(|(k, _)| k.as_str() == Some("DeadLetterReason"))
-                                .and_then(|(_, v)| v.as_str())
-                        })
-                        .unwrap_or("DeadLettered")
-                        .to_owned();
-                    let description = error
-                        .as_ref()
-                        .and_then(|e| {
-                            e.info
-                                .iter()
-                                .find(|(k, _)| k.as_str() == Some("DeadLetterErrorDescription"))
-                                .and_then(|(_, v)| v.as_str())
-                                .or(e.description.as_deref())
-                        })
-                        .unwrap_or("")
-                        .to_owned();
-                    let res = broker
-                        .store
-                        .dead_letter(
-                            entry.queue,
-                            entry.sub_queue,
-                            entry.lock_token,
-                            reason,
-                            description,
-                        )
-                        .await;
-                    if res.is_ok() {
-                        broker.notify_waiters();
+            } else {
+                let outcome = match &effective_state {
+                    Some(DeliveryState::Accepted) => {
+                        broker
+                            .store
+                            .complete(entry.queue, entry.sub_queue, entry.lock_token)
+                            .await
                     }
-                    res
+                    Some(DeliveryState::Modified {
+                        undeliverable_here: true,
+                        ..
+                    }) => {
+                        broker
+                            .store
+                            .defer(entry.queue, entry.sub_queue, entry.lock_token)
+                            .await
+                    }
+                    Some(DeliveryState::Released | DeliveryState::Modified { .. }) => {
+                        let res = broker
+                            .store
+                            .abandon(entry.queue, entry.sub_queue, entry.lock_token)
+                            .await;
+                        if res.is_ok() {
+                            broker.notify_waiters();
+                        }
+                        res
+                    }
+                    Some(DeliveryState::Rejected { error }) => {
+                        let (reason, description) = extract_dlq_reason(error.as_ref());
+                        let res = broker
+                            .store
+                            .dead_letter(
+                                entry.queue,
+                                entry.sub_queue,
+                                entry.lock_token,
+                                reason,
+                                description,
+                            )
+                            .await;
+                        if res.is_ok() {
+                            broker.notify_waiters();
+                        }
+                        res
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(err) = outcome
+                    && settlement_error.is_none()
+                {
+                    settlement_error = Some(err);
                 }
-                None => Ok(()),
-            };
-            if let Err(err) = outcome
-                && settlement_error.is_none()
-            {
-                settlement_error = Some(err);
             }
         }
         if delivery_id >= last {
@@ -941,8 +1118,8 @@ async fn handle_disposition<S: AsyncWrite + Unpin>(
     }
 
     if !disp.settled {
-        let reply_state = match settlement_error {
-            None => match disp.state {
+        let base_state = match settlement_error {
+            None => match effective_state {
                 Some(DeliveryState::Rejected { .. }) => DeliveryState::Rejected { error: None },
                 Some(DeliveryState::Released) => DeliveryState::Released,
                 Some(DeliveryState::Modified {
@@ -954,11 +1131,18 @@ async fn handle_disposition<S: AsyncWrite + Unpin>(
                     undeliverable_here,
                     message_annotations: Vec::new(),
                 },
-                Some(DeliveryState::Accepted) | None => DeliveryState::Accepted,
+                _ => DeliveryState::Accepted,
             },
             Some(err) => DeliveryState::Rejected {
                 error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
             },
+        };
+        let reply_state = match txn_id {
+            Some(tid) => DeliveryState::Transactional {
+                txn_id: tid,
+                outcome: Some(Box::new(base_state)),
+            },
+            None => base_state,
         };
         let reply = Performative::Disposition(Disposition {
             role: Role::Sender,
@@ -970,6 +1154,29 @@ async fn handle_disposition<S: AsyncWrite + Unpin>(
         write_frame(stream, &Frame::amqp(session.local_channel, reply.encode())).await?;
     }
     Ok(())
+}
+
+fn extract_dlq_reason(error: Option<&ErrorCondition>) -> (String, String) {
+    let reason = error
+        .and_then(|e| {
+            e.info
+                .iter()
+                .find(|(k, _)| k.as_str() == Some("DeadLetterReason"))
+                .and_then(|(_, v)| v.as_str())
+        })
+        .unwrap_or("DeadLettered")
+        .to_owned();
+    let description = error
+        .and_then(|e| {
+            e.info
+                .iter()
+                .find(|(k, _)| k.as_str() == Some("DeadLetterErrorDescription"))
+                .and_then(|(_, v)| v.as_str())
+                .or(e.description.as_deref())
+        })
+        .unwrap_or("")
+        .to_owned();
+    (reason, description)
 }
 
 async fn pump_deliveries<S: AsyncWrite + Unpin>(
@@ -1011,6 +1218,7 @@ async fn pump_deliveries<S: AsyncWrite + Unpin>(
                     message_format: 0,
                     settled: true,
                     more: false,
+                    state: None,
                     payload,
                 });
                 write_frame(stream, &Frame::amqp(session.local_channel, tx.encode())).await?;
@@ -1093,6 +1301,7 @@ async fn pump_deliveries<S: AsyncWrite + Unpin>(
                             message_format: 0,
                             settled,
                             more: false,
+                            state: None,
                             payload,
                         });
                         write_frame(stream, &Frame::amqp(session.local_channel, tx.encode()))

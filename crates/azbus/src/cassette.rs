@@ -647,6 +647,14 @@ fn same_delivery_state_kind(a: &Option<DeliveryState>, b: &Option<DeliveryState>
                 Some(DeliveryState::Rejected { error: Some(_) }),
                 Some(DeliveryState::Rejected { error: Some(_) })
             )
+            | (
+                Some(DeliveryState::Declared { .. }),
+                Some(DeliveryState::Declared { .. })
+            )
+            | (
+                Some(DeliveryState::Transactional { .. }),
+                Some(DeliveryState::Transactional { .. })
+            )
     )
 }
 
@@ -943,6 +951,7 @@ mod tests {
                 message_format: 0,
                 settled: false,
                 more: false,
+                state: None,
                 payload: cbs_msg.encode(),
             })
             .encode(),
