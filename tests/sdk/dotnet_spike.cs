@@ -186,6 +186,30 @@ if (txMsg.Body.ToString() != "tx-committed")
     throw new InvalidOperationException($"Unexpected tx body: {txMsg.Body}");
 await receiver.CompleteMessageAsync(txMsg);
 
+// 10b. Cross-entity send-via transaction (`EnableCrossEntityTransactions = true`):
+// atomically Complete on `orders` + Send to `orders-out` via transfer link!
+await sender.SendMessageAsync(new ServiceBusMessage("cross-entity-in"));
+await using (var crossClient = new ServiceBusClient(connectionString, new ServiceBusClientOptions { EnableCrossEntityTransactions = true }))
+{
+    await using var crossRecv = crossClient.CreateReceiver("orders");
+    await using var crossSend = crossClient.CreateSender("orders-out");
+    await using var outRecv = crossClient.CreateReceiver("orders-out");
+
+    var inbound = await crossRecv.ReceiveMessageAsync(TimeSpan.FromSeconds(5))
+        ?? throw new InvalidOperationException("Expected cross-entity-in message");
+    using (var crossTs = new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
+    {
+        await crossRecv.CompleteMessageAsync(inbound);
+        await crossSend.SendMessageAsync(new ServiceBusMessage("cross-entity-out"));
+        crossTs.Complete();
+    }
+    var outbound = await outRecv.ReceiveMessageAsync(TimeSpan.FromSeconds(5))
+        ?? throw new InvalidOperationException("Expected cross-entity-out message after atomic commit");
+    if (outbound.Body.ToString() != "cross-entity-out")
+        throw new InvalidOperationException($"Unexpected cross-entity body: {outbound.Body}");
+    await outRecv.CompleteMessageAsync(outbound);
+}
+
 // 11. Live AtomPub Administration REST (`ServiceBusAdministrationClient` on port 10041).
 var httpPort = Environment.GetEnvironmentVariable("AZBUS_HTTP_PORT");
 if (!string.IsNullOrEmpty(httpPort))
