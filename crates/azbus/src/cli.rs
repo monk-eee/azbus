@@ -1,12 +1,14 @@
 //! `azbus` command-line interface built directly on `azuniverse-runtime`.
 
 use crate::auth::{AuthMode, AuthOptions, AuthzMode, SasRule};
+use crate::conformance;
 use crate::store::BROKER_SCHEMA;
 use crate::wire::EntityName;
 use crate::{DEFAULT_ADMIN_PORT, DEFAULT_AMQP_PORT, DEFAULT_HTTP_PORT, ServerOptions, run_serve};
 use azuniverse_runtime::boot::{BootOptions, block_on_with, disable_seismograph_recording};
 use azuniverse_runtime::{
-    RuntimeArgs, RuntimeDefaults, admin_get, init_logging, validate_bind_safety,
+    ConformanceCommand, ConformanceFormat, RuntimeArgs, RuntimeDefaults, admin_get, init_logging,
+    validate_bind_safety,
 };
 use azuniverse_store::{DiskLayout, inspect, require_directory};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -40,6 +42,11 @@ enum Command {
     Reset(ResetCmd),
     /// Print ready-to-use local Service Bus environment variables.
     Env(EnvCmd),
+    /// Export the canonical Azbus Service Bus conformance manifest (`json` or `markdown`).
+    Conformance {
+        #[command(subcommand)]
+        command: ConformanceCommand,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -105,6 +112,9 @@ struct ServeCmd {
     /// Import a Microsoft Azure Service Bus Emulator `Config.json` topology file at startup.
     #[arg(long, value_name = "PATH")]
     import_ms_config: Option<PathBuf>,
+    /// Opt-in Event Grid HTTP/HTTPS webhook endpoint for Service Bus broker notifications.
+    #[arg(long, value_name = "URL")]
+    events_endpoint: Option<String>,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy)]
@@ -228,6 +238,7 @@ fn run() -> Result<(), AppError> {
                 tls,
                 auth,
                 import_ms_config: args.import_ms_config,
+                events_endpoint: args.events_endpoint,
             };
             block_on_with(&boot, move |_| async move { run_serve(options).await })?
         }
@@ -291,6 +302,15 @@ fn run() -> Result<(), AppError> {
                 "SERVICEBUS_CONNECTION_STRING='Endpoint=sb://{host}:{};SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;'",
                 args.amqp_port
             );
+            Ok(())
+        }
+        Command::Conformance { command } => {
+            let ConformanceCommand::Export { format } = command;
+            let rendered = match format {
+                ConformanceFormat::Json => conformance::export_json()?,
+                ConformanceFormat::Markdown => conformance::export_markdown()?,
+            };
+            println!("{rendered}");
             Ok(())
         }
     }

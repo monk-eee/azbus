@@ -45,6 +45,7 @@ fn base_options(tls: Option<azuniverse_tls::Settings>, queues: Vec<EntityName>) 
         tls,
         auth: azbus::auth::AuthOptions::default(),
         import_ms_config: None,
+        events_endpoint: None,
     }
 }
 

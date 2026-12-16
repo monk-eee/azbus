@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 azbus-amqp = { workspace = true }
 azuniverse-clock = { workspace = true }
+azuniverse-events = { workspace = true }
 azuniverse-identity = { workspace = true }
 azuniverse-runtime = { workspace = true }
 azuniverse-seed = { workspace = true }

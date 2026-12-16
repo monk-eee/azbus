@@ -91,6 +91,7 @@ fn test_server_options() -> ServerOptions {
         tls: None,
         auth: azbus::auth::AuthOptions::default(),
         import_ms_config: None,
+        events_endpoint: None,
     }
 }
 
