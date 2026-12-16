@@ -36,7 +36,7 @@ Build locally with the pinned multi-stage [Dockerfile](../Dockerfile)
 
 ```sh
 docker build -t azbus:local .
-docker run --rm -p 127.0.0.1:10040:10040 -p 127.0.0.1:10042:10042 azbus:local \
+docker run --rm -p 127.0.0.1:10040:10040 -p 127.0.0.1:10041:10041 -p 127.0.0.1:10042:10042 azbus:local \
   serve --bind 0.0.0.0 --in-memory --queue orders
 ```
 

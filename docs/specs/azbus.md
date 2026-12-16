@@ -4,7 +4,7 @@
 
 **Repository:** `monk-eee/azbus`
 **License:** `MIT OR Apache-2.0`
-**Status:** Draft v1 (`v0.1.0` bootstrap + AMQP 1.0 SDK handshake spike)
+**Status:** Implemented (`v0.1.0`–`v0.5.0` scope complete on `main`; 5/5 official SDKs passing in CI; ready for initial `v0.1.0` release)
 
 > Personal open-source project. Not affiliated with, endorsed by, or supported by Microsoft. "Azure" and "Azure Service Bus" are used only to describe wire compatibility. **Never put production secrets, real SAS keys, or sensitive customer payloads into Azbus.** Payloads are stored unencrypted in local SQLite for testing.
 

@@ -1,6 +1,6 @@
 # ADR-0008: AtomPub Administration REST, SQL-92 filter engine, and operation-level conformance
 
-- **Status:** Proposed
+- **Status:** Accepted
 
 ## Context
 

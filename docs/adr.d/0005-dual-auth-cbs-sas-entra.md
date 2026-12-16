@@ -1,6 +1,6 @@
 # ADR-0005: Dual authentication with SAS tokens, CBS, and Entra ID
 
-- **Status:** Proposed
+- **Status:** Accepted
 
 ## Context
 

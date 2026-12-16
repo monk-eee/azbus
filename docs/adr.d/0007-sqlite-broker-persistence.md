@@ -1,6 +1,6 @@
 # ADR-0007: SQLite WAL broker persistence, deterministic timers, sessions, and transactions
 
-- **Status:** Proposed
+- **Status:** Accepted
 
 ## Context
 
