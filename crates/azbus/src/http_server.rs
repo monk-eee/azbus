@@ -591,18 +591,21 @@ async fn try_handle_data_plane(
         let res = if is_topic {
             state
                 .store
-                .publish_to_topic(storage_entity, vec![msg])
+                .publish_to_topic(storage_entity.clone(), vec![msg])
                 .await
                 .map(|_| ())
         } else {
             state
                 .store
-                .enqueue(storage_entity, vec![msg])
+                .enqueue(storage_entity.clone(), vec![msg])
                 .await
                 .map(|_| ())
         };
         return Some(match res {
-            Ok(()) => empty_response(StatusCode::CREATED),
+            Ok(()) => {
+                state.broker.notify_enqueued(&storage_entity);
+                empty_response(StatusCode::CREATED)
+            }
             Err(err) => sb_error(err),
         });
     }

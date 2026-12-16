@@ -113,6 +113,7 @@ fn server_opts(auth: AuthOptions, queues: Vec<EntityName>) -> ServerOptions {
         tls: None,
         auth,
         import_ms_config: None,
+        events_endpoint: None,
     }
 }
 

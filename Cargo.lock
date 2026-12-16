@@ -335,6 +335,7 @@ dependencies = [
  "axum",
  "azbus-amqp",
  "azuniverse-clock",
+ "azuniverse-events",
  "azuniverse-identity",
  "azuniverse-runtime",
  "azuniverse-seed",
@@ -364,6 +365,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "759e7083982194e0ce409b77ee1176fa7e6a3c9120258c2ef563d16fda6eaed6"
 dependencies = [
  "tick",
+]
+
+[[package]]
+name = "azuniverse-events"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e3cb93647307985480dfa5343482b6b79349513c944aa085b9a510dd31a78c43"
+dependencies = [
+ "anyspawn",
+ "azuniverse-clock",
+ "azuniverse-http",
+ "http",
+ "layered",
+ "recoverable",
+ "seatbelt",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

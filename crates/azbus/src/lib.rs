@@ -2,10 +2,13 @@
 
 pub mod amqp_conn;
 pub mod amqp_convert;
+mod amqp_delivery;
 pub mod atompub_xml;
 pub mod auth;
 pub mod cassette;
 pub mod cli;
+pub mod conformance;
+pub mod events;
 pub mod filter;
 pub mod http_server;
 pub mod management;
@@ -60,6 +63,7 @@ pub struct ServerOptions {
     pub tls: Option<azuniverse_tls::Settings>,
     pub auth: AuthOptions,
     pub import_ms_config: Option<PathBuf>,
+    pub events_endpoint: Option<String>,
 }
 
 /// Running Azbus listeners (used by both `azbus serve` and integration tests).
@@ -138,6 +142,17 @@ pub async fn start_server(
     }
 
     let mut broker = BrokerState::new(store.clone(), "azbus-local");
+    if let Some(endpoint) = &options.events_endpoint {
+        let ep = endpoint.clone();
+        let data_dir = options.runtime.location.clone();
+        let evt_clock = Arc::clone(&clock);
+        let emitter = exec::spawn_blocking(move || {
+            crate::events::EventEmitter::open(&ep, data_dir.as_deref(), "azbus-local", evt_clock)
+        })
+        .await
+        .into_app_err("event emitter setup task failed")??;
+        broker = broker.with_events(emitter);
+    }
     if let Some(dir) = &options.record_dir {
         let queue_names: Vec<String> = store
             .list_queues()
