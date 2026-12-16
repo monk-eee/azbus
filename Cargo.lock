@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "azbus"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "azbus-amqp",
@@ -358,7 +358,7 @@ dependencies = [
 
 [[package]]
 name = "azbus-amqp"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "azuniverse-bench"
