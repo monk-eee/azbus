@@ -9,6 +9,7 @@ pub mod cassette;
 pub mod cli;
 pub mod conformance;
 pub mod events;
+pub mod faults;
 pub mod filter;
 pub mod host_reg;
 pub mod http_server;
@@ -82,6 +83,7 @@ pub struct RunningServer {
     pub ca_certificate_pem: Option<String>,
     pub ca_pem_path: Option<PathBuf>,
     pub auth: AuthContext,
+    pub faults: Option<Arc<azuniverse_faults::Faults>>,
     pub broker: BrokerState,
     pub shutdown: Shutdown,
     host_reg: Option<HostRegistration>,
@@ -253,10 +255,20 @@ pub async fn start_server(
     )?;
     broker = broker.with_auth(auth.clone());
 
+    let faults = options.runtime.fault_injection.then(|| {
+        Arc::new(azuniverse_faults::Faults::new(
+            options.runtime.fault_seed.unwrap_or(0),
+        ))
+    });
+    if let Some(f) = &faults {
+        broker = broker.with_faults(Arc::clone(f));
+    }
+
     let http_router = build_http_router(HttpState {
         store: store.clone(),
         broker: broker.clone(),
         auth: Some(auth.clone()),
+        faults: faults.clone(),
         namespace_name: "azbus-local".to_owned(),
         is_tls,
     });
@@ -270,14 +282,17 @@ pub async fn start_server(
         None => exec::spawn(serve_arty(http_listener, http_router, http_shutdown)),
     };
 
-    // Bind Azuniverse admin server (`/healthz`, `/readyz`, `/status`).
+    // Bind Azuniverse admin server (`/healthz`, `/readyz`, `/status`, optional `/faults`).
     let admin_listener = bind_admin(options.runtime.admin_addr)
         .await
         .into_app_err("failed to bind Azuniverse admin listener")?;
     let admin_addr = admin_listener
         .local_addr()
         .into_app_err("failed to inspect Azuniverse admin listener address")?;
-    let admin = Admin::new("azbus", env!("CARGO_PKG_VERSION")).with_clock(clock);
+    let mut admin = Admin::new("azbus", env!("CARGO_PKG_VERSION")).with_clock(clock);
+    if let Some(f) = &faults {
+        admin = admin.with_routes(crate::faults::faults_admin_router(Arc::clone(f)));
+    }
     let readiness = admin.readiness();
     let admin_shutdown = shutdown.clone();
     let admin_task =
@@ -341,6 +356,7 @@ pub async fn start_server(
         ca_certificate_pem,
         ca_pem_path,
         auth,
+        faults,
         broker,
         shutdown,
         host_reg,

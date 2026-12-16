@@ -337,6 +337,7 @@ dependencies = [
  "azuniverse-bench",
  "azuniverse-clock",
  "azuniverse-events",
+ "azuniverse-faults",
  "azuniverse-identity",
  "azuniverse-runtime",
  "azuniverse-seed",
@@ -397,6 +398,15 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "azuniverse-faults"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4737289efa4eaa6139c8b4053f04b9c8efcc3f712e062343715414b3106ecce5"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

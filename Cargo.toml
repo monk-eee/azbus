@@ -23,6 +23,7 @@ azbus-amqp = { version = "=0.1.0", path = "crates/azbus-amqp" }
 azuniverse-bench = { version = "=0.2.1" }
 azuniverse-clock = { version = "=0.2.1", default-features = false }
 azuniverse-events = { version = "=0.2.1" }
+azuniverse-faults = { version = "=0.2.1" }
 azuniverse-identity = { version = "=0.2.1" }
 azuniverse-runtime = { version = "=0.2.1" }
 azuniverse-seed = { version = "=0.2.1", default-features = false }

@@ -36,6 +36,7 @@ pub struct BrokerState {
     pub recorder: Option<Arc<CassetteRecorder>>,
     pub auth: Option<AuthContext>,
     pub events: Option<EventEmitter>,
+    pub faults: Option<Arc<azuniverse_faults::Faults>>,
 }
 
 impl BrokerState {
@@ -47,6 +48,7 @@ impl BrokerState {
             recorder: None,
             auth: None,
             events: None,
+            faults: None,
         }
     }
 
@@ -62,6 +64,11 @@ impl BrokerState {
 
     pub fn with_events(mut self, events: EventEmitter) -> Self {
         self.events = Some(events);
+        self
+    }
+
+    pub fn with_faults(mut self, faults: Arc<azuniverse_faults::Faults>) -> Self {
+        self.faults = Some(faults);
         self
     }
 
