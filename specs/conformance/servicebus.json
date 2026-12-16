@@ -15,19 +15,19 @@
       "plane": "amqp-cbs",
       "operation": "$cbs put-token (servicebus.windows.net:sastoken and jwt)",
       "state": "compatible",
-      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/auth_and_ms_config.rs"]
+      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/integration/auth_and_ms_config.rs"]
     },
     {
       "plane": "amqp-data-plane",
       "operation": "Queue send (single and 0x80013700 Service Bus batch)",
       "state": "compatible",
-      "evidence": ["tests/sdk/run_sdk.py", "tests/cassettes/dotnet-v010.json", "crates/azbus/tests/amqp_spike.rs"]
+      "evidence": ["tests/sdk/run_sdk.py", "tests/cassettes/dotnet-v010.json", "crates/azbus/tests/integration/amqp_spike.rs"]
     },
     {
       "plane": "amqp-data-plane",
       "operation": "Queue receive (PeekLock, ReceiveAndDelete, $deadletterqueue)",
       "state": "compatible",
-      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/store_lifecycle.rs"]
+      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/integration/store_lifecycle.rs"]
     },
     {
       "plane": "amqp-data-plane",
@@ -39,86 +39,86 @@
       "plane": "amqp-management",
       "operation": "com.microsoft:peek-message, renew-lock, update-disposition, receive-by-sequence-number",
       "state": "compatible",
-      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/store_lifecycle.rs"]
+      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/integration/store_lifecycle.rs"]
     },
     {
       "plane": "amqp-management",
       "operation": "com.microsoft:schedule-message and cancel-scheduled-message",
       "state": "compatible",
-      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/store_lifecycle.rs"]
+      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/integration/store_lifecycle.rs"]
     },
     {
       "plane": "amqp-topics",
       "operation": "Topic fan-out, subscriptions, SQL-92 filter/action engine, correlation filters, rule CRUD",
       "state": "compatible",
-      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/topics_and_rules.rs"]
+      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/integration/topics_and_rules.rs"]
     },
     {
       "plane": "amqp-topics",
       "operation": "Auto-forwarding (ForwardTo, ForwardDeadLetteredMessagesTo, 4-hop $transferdeadletterqueue)",
       "state": "compatible",
-      "evidence": ["crates/azbus/tests/autoforward.rs"]
+      "evidence": ["crates/azbus/tests/integration/autoforward.rs"]
     },
     {
       "plane": "amqp-sessions",
       "operation": "Message sessions (session-filter, locked-until-utc, get/set-session-state, renew-session-lock, get-message-sessions)",
       "state": "compatible",
-      "evidence": ["tests/sdk/dotnet_spike.cs", "crates/azbus/tests/sessions_and_dedup.rs"]
+      "evidence": ["tests/sdk/dotnet_spike.cs", "crates/azbus/tests/integration/sessions_and_dedup.rs"]
     },
     {
       "plane": "amqp-dedup",
       "operation": "Duplicate detection window driven by injectable clock",
       "state": "compatible",
-      "evidence": ["tests/sdk/dotnet_spike.cs", "crates/azbus/tests/sessions_and_dedup.rs"]
+      "evidence": ["tests/sdk/dotnet_spike.cs", "crates/azbus/tests/integration/sessions_and_dedup.rs"]
     },
     {
       "plane": "amqp-transactions",
       "operation": "AMQP 1.0 Part 4 local transactions ($coordinator Declare, Discharge, TransactionalState)",
       "state": "known-difference",
       "notes": "Single-entity and staged multi-op atomic SQLite commit/rollback verified with .NET TransactionScope; cross-entity send-via transfer routing is not yet implemented.",
-      "evidence": ["tests/sdk/dotnet_spike.cs", "crates/azbus/tests/transactions.rs"]
+      "evidence": ["tests/sdk/dotnet_spike.cs", "crates/azbus/tests/integration/transactions.rs"]
     },
     {
       "plane": "atompub-admin",
       "operation": "AtomPub XML CRUD (/$namespaceinfo, /$Resources/Queues, /$Resources/Topics, queues, topics, subscriptions, rules, CountDetails)",
       "state": "compatible",
-      "evidence": ["tests/sdk/dotnet_spike.cs", "crates/azbus/tests/atompub_and_http.rs"]
+      "evidence": ["tests/sdk/dotnet_spike.cs", "crates/azbus/tests/integration/atompub_and_http.rs"]
     },
     {
       "plane": "http-data-plane",
       "operation": "HTTP Data Plane REST (POST /messages, POST|DELETE /messages/head, POST|PUT|DELETE /messages/{seq}/{lock})",
       "state": "compatible",
-      "evidence": ["crates/azbus/tests/atompub_and_http.rs"]
+      "evidence": ["crates/azbus/tests/integration/atompub_and_http.rs"]
     },
     {
       "plane": "transport-websockets",
       "operation": "AMQP-over-WebSockets (/$servicebus/websocket, subprotocol amqp)",
       "state": "compatible",
-      "evidence": ["crates/azbus/tests/websockets_and_tls.rs"]
+      "evidence": ["crates/azbus/tests/integration/websockets_and_tls.rs"]
     },
     {
       "plane": "transport-tls",
       "operation": "AMQPS (port 10040) and HTTPS/WSS (port 10041) via azuniverse-tls (--tls-generate, PEM, PFX)",
       "state": "compatible",
-      "evidence": ["crates/azbus/tests/websockets_and_tls.rs"]
+      "evidence": ["crates/azbus/tests/integration/websockets_and_tls.rs"]
     },
     {
       "plane": "auth-rbac",
       "operation": "Dual SAS HMAC-SHA256 + Entra ID JWKS / Managed Identity / Service Bus RBAC roles",
       "state": "compatible",
-      "evidence": ["crates/azbus/tests/auth_and_ms_config.rs"]
+      "evidence": ["crates/azbus/tests/integration/auth_and_ms_config.rs"]
     },
     {
       "plane": "seeding-events",
       "operation": "azbus.toml seeding, --import-ms-config Config.json, opt-in Event Grid delivery via azuniverse-events",
       "state": "compatible",
-      "evidence": ["crates/azbus/tests/auth_and_ms_config.rs", "crates/azbus/tests/conformance_and_events.rs"]
+      "evidence": ["crates/azbus/tests/integration/auth_and_ms_config.rs", "crates/azbus/tests/integration/conformance_and_events.rs"]
     },
     {
       "plane": "quotas-lifecycle",
       "operation": "AutoDeleteOnIdle and MaxSizeInMegabytes QuotaExceeded enforcement",
-      "state": "unsupported",
-      "notes": "Planned for v0.5.0+."
+      "state": "compatible",
+      "evidence": ["crates/azbus/tests/integration/quotas_and_autodelete.rs"]
     }
   ]
 }

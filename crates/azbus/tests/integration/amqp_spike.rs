@@ -1,5 +1,3 @@
-#![allow(clippy::expect_used)] // Test assertions may panic on unexpected protocol failure.
-
 use azbus::amqp_convert::amqp_to_new_message;
 use azbus::wire::EntityName;
 use azbus::{ServerOptions, start_server};

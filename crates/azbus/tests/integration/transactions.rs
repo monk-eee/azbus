@@ -1,5 +1,3 @@
-#![allow(clippy::expect_used)] // Test assertions may panic on unexpected broker failure.
-
 use azbus::amqp_conn::{BrokerState, serve_connection};
 use azbus::store::BrokerStore;
 use azbus::store_tx::StagedTxOp;

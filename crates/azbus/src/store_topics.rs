@@ -21,14 +21,19 @@ impl BrokerStore {
                 tx.execute(
                     "INSERT OR IGNORE INTO topics (
                         name, default_ttl_ms, created_at_ms,
-                        requires_duplicate_detection, dedup_window_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        requires_duplicate_detection, dedup_window_ms,
+                        max_size_mb, auto_delete_on_idle_ms, accessed_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?3)",
                     params![
                         config.name.as_str(),
                         i64::try_from(config.default_ttl_ms).unwrap_or(i64::MAX),
                         now_ms,
                         i64::from(config.requires_duplicate_detection),
                         i64::try_from(config.dedup_window_ms).unwrap_or(600_000),
+                        i64::try_from(config.max_size_mb.max(1)).unwrap_or(1024),
+                        config
+                            .auto_delete_on_idle_ms
+                            .and_then(|v| i64::try_from(v).ok()),
                     ],
                 )
                 .map_err(sql_err)?;
@@ -91,8 +96,9 @@ impl BrokerStore {
                             entity_path, topic, name, lock_duration_ms, max_delivery_count,
                             default_ttl_ms, dead_letter_on_expiration,
                             dead_letter_on_filter_exception, next_sequence_number, created_at_ms,
-                            forward_to, forward_dead_lettered_messages_to, requires_session
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12)",
+                            forward_to, forward_dead_lettered_messages_to, requires_session,
+                            auto_delete_on_idle_ms, accessed_at_ms
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?9)",
                         params![
                             entity_path.as_str(),
                             config.topic.as_str(),
@@ -109,6 +115,9 @@ impl BrokerStore {
                                 .as_ref()
                                 .map(EntityName::as_str),
                             i64::from(config.requires_session),
+                            config
+                                .auto_delete_on_idle_ms
+                                .and_then(|v| i64::try_from(v).ok()),
                         ],
                     )
                     .map_err(sql_err)?;
@@ -370,6 +379,12 @@ pub(crate) fn publish_to_topic_tx(
     let Some((topic_default_ttl, requires_dedup, dedup_window_ms)) = topic_meta else {
         return Err(ServiceBusError::EntityNotFound(topic.to_owned()));
     };
+
+    let incoming_bytes: u64 = messages
+        .iter()
+        .map(|m| u64::try_from(m.body.len()).unwrap_or(0))
+        .fold(0u64, u64::saturating_add);
+    crate::store_quotas::check_topic_quota_and_touch_tx(tx, topic, incoming_bytes, now_ms)?;
 
     let mut filtered_messages = Vec::with_capacity(messages.len());
     for msg in messages {

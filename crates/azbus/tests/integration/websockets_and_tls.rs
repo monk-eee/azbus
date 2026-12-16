@@ -1,8 +1,6 @@
 //! End-to-end AMQP-over-WebSockets (`/$servicebus/websocket`) and `azuniverse-tls`
 //! (AMQPS + HTTPS AtomPub/Data Plane) integration tests on `arty`.
 
-#![allow(clippy::expect_used)] // Test assertions may panic on unexpected fixture failure.
-
 use azbus::wire::EntityName;
 use azbus::{ServerOptions, start_server};
 use azbus_amqp::{

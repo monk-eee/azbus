@@ -159,6 +159,8 @@ impl QueueSeed {
             dedup_window_ms,
             forward_to,
             forward_dead_lettered_messages_to: forward_dlq,
+            max_size_mb: crate::wire::DEFAULT_MAX_SIZE_MB,
+            auto_delete_on_idle_ms: None,
         })
     }
 }
@@ -224,6 +226,8 @@ async fn apply_seed_document(store: &BrokerStore, doc: &SeedDocument) -> Result<
                 default_ttl_ms: topic_ttl,
                 requires_duplicate_detection: topic_seed.requires_duplicate_detection,
                 dedup_window_ms: topic_dedup_ms,
+                max_size_mb: crate::wire::DEFAULT_MAX_SIZE_MB,
+                auto_delete_on_idle_ms: None,
             })
             .await
             .into_app_err("failed to apply seeded topic")?;
@@ -271,6 +275,7 @@ async fn apply_seed_document(store: &BrokerStore, doc: &SeedDocument) -> Result<
                         requires_session: sub_seed.requires_session,
                         forward_to: sub_forward_to,
                         forward_dead_lettered_messages_to: sub_forward_dlq,
+                        auto_delete_on_idle_ms: None,
                     },
                     with_default,
                 )

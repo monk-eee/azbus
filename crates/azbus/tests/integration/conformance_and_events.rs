@@ -1,7 +1,5 @@
 //! Integration tests for `azbus conformance export` and opt-in Event Grid delivery (`azuniverse-events`).
 
-#![allow(clippy::expect_used)] // Test assertions may panic on unexpected fixture failure.
-
 use azbus::auth::AuthOptions;
 use azbus::conformance::{ConformanceManifest, ConformanceState, export_json, export_markdown};
 use azbus::wire::EntityName;
