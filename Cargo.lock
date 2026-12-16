@@ -226,6 +226,7 @@ dependencies = [
 name = "azbus"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "azbus-amqp",
  "azuniverse-clock",
  "azuniverse-runtime",

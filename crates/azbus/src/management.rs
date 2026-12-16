@@ -760,6 +760,7 @@ fn domain_error_response(correlation_id: Option<Value>, err: &ServiceBusError) -
         ServiceBusError::MessageLockLost(_) | ServiceBusError::SessionLockLost(_) => 410,
         ServiceBusError::SessionCannotBeLocked(_) => 409,
         ServiceBusError::EntityNotFound(_) | ServiceBusError::MessageNotFound(_) => 404,
+        ServiceBusError::EntityAlreadyExists(_) => 409,
         ServiceBusError::InvalidArgument(_) | ServiceBusError::InvalidEntityName(_) => 400,
         ServiceBusError::Unauthorized(_) => 401,
         ServiceBusError::Storage(_) => 500,

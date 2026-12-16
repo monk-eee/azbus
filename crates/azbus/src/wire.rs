@@ -253,6 +253,25 @@ impl LockToken {
             b[15]
         )
     }
+
+    /// Parses a hyphenated or bare 32-hex-character UUID string into a [`LockToken`].
+    pub fn from_uuid_string(raw: &str) -> Option<Self> {
+        let hex: String = raw
+            .trim()
+            .trim_matches(|c| c == '{' || c == '}')
+            .chars()
+            .filter(|c| *c != '-')
+            .collect();
+        if hex.len() != 32 {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            let s = std::str::from_utf8(chunk).ok()?;
+            bytes[idx] = u8::from_str_radix(s, 16).ok()?;
+        }
+        Some(Self(bytes))
+    }
 }
 
 impl fmt::Display for LockToken {
@@ -478,6 +497,7 @@ pub struct BrokerMessage {
 pub enum ServiceBusError {
     InvalidEntityName(String),
     EntityNotFound(String),
+    EntityAlreadyExists(String),
     MessageNotFound(SequenceNumber),
     MessageLockLost(String),
     SessionCannotBeLocked(String),
@@ -493,6 +513,7 @@ impl ServiceBusError {
         match self {
             Self::InvalidEntityName(_) | Self::InvalidArgument(_) => "amqp:invalid-field",
             Self::EntityNotFound(_) => "amqp:not-found",
+            Self::EntityAlreadyExists(_) => "com.microsoft:entity-already-exists",
             Self::MessageNotFound(_) => "com.microsoft:message-not-found",
             Self::MessageLockLost(_) => "com.microsoft:message-lock-lost",
             Self::SessionCannotBeLocked(_) => "com.microsoft:session-cannot-be-locked",
@@ -508,6 +529,9 @@ impl fmt::Display for ServiceBusError {
         match self {
             Self::InvalidEntityName(name) => write!(f, "invalid Service Bus entity name `{name}`"),
             Self::EntityNotFound(name) => write!(f, "messaging entity `{name}` could not be found"),
+            Self::EntityAlreadyExists(name) => {
+                write!(f, "messaging entity `{name}` already exists")
+            }
             Self::MessageNotFound(seq) => {
                 write!(f, "message with sequence number {} was not found", seq.0)
             }

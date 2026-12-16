@@ -12,8 +12,15 @@ Run official Azure Service Bus SDKs (.NET, Python, JavaScript, Java, and Go) loc
 
 ## Status
 
-**Active `v0.1.0` build-out (`v0.1.0-dev`).**
-The two-crate Rust workspace (`azbus-amqp` and `azbus`) runs on published `azuniverse-*` `=0.2.1` crates and the Microsoft Oxidizer/`arty` runtime. All five official Azure Service Bus SDKs (`.NET`, `Python`, `JavaScript`, `Java`, and `Go`) pass the `v0.1.0` queue contract in CI (`sdk-matrix.yml`) over `127.0.0.1:10040` (`UseDevelopmentEmulator=true`): SASL (`MSSBCBS`, `PLAIN`, `ANONYMOUS`), `$cbs` `put-token`, single & `0x80013700` batch send, `PeekLock`/`ReceiveAndDelete` receive, `Complete`/`Abandon`/`DeadLetter`, `$deadletterqueue`, `<queue>/$management` (`peek-message`, `renew-lock`, `update-disposition`, `defer` + `receive-by-sequence-number`, `schedule-message`, `cancel-scheduled-message`), SQLite WAL persistence with `TestClock` lock/TTL/schedule transitions, idempotent `--seed azbus.toml`, sanitized AMQP wire cassettes (`--record-dir`, offline replay in `cargo test`), and `status`/`doctor`/`reset --yes`/`env` CLI commands.
+**Active build-out (`v0.1.0`–`v0.3.0` core complete; `v0.4.0` AtomPub & HTTP REST active).**
+The two-crate Rust workspace (`azbus-amqp` and `azbus`) runs on published `azuniverse-*` `=0.2.1` crates and the Microsoft Oxidizer/`arty` runtime. All five official Azure Service Bus SDKs (`.NET`, `Python`, `JavaScript`, `Java`, and `Go`) pass CI (`sdk-matrix.yml`) over `127.0.0.1:10040` (`UseDevelopmentEmulator=true`):
+
+- **Queues & `$management` (`v0.1.0`)**: SASL (`MSSBCBS`, `PLAIN`, `ANONYMOUS`), `$cbs` `put-token`, single & `0x80013700` batch send, `PeekLock`/`ReceiveAndDelete`, `Complete`/`Abandon`/`DeadLetter`, `$deadletterqueue`, `peek-message`, `renew-lock`, `update-disposition`, `defer` + `receive-by-sequence-number`, `schedule-message`/`cancel-scheduled-message`, SQLite WAL persistence with `TestClock`, idempotent `--seed azbus.toml`, sanitized AMQP wire cassettes (`--record-dir`), and `status`/`doctor`/`reset --yes`/`env` CLI commands.
+- **Topics, Subscriptions & SQL-92 (`v0.2.0`)**: Atomic topic fan-out, bounded SQL-92 filter & rule action engine (`SET`/`REMOVE`), correlation filters, `$management` rule CRUD (`enumerate-rules`/`add-rule`/`remove-rule`), and 4-hop `ForwardTo` / `ForwardDeadLetteredMessagesTo` with `$transferdeadletterqueue` loop protection.
+- **Sessions, Dedup & Transactions (`v0.3.0`)**: Clock-driven duplicate detection windows, exclusive message session locks (`com.microsoft:session-filter`, `com.microsoft:locked-until-utc`, `get/set-session-state`, `renew-session-lock`, `get-message-sessions`), and AMQP 1.0 Part 4 `$coordinator` local transactions (`Declare`/`Discharge`, staged atomic commit/rollback, verified with live `.NET` `TransactionScope`).
+- **AtomPub Administration & HTTP Data Plane (`v0.4.0` Track 1)**: Port `10041` served on `arty` via `azuniverse-runtime::serve_arty` with AtomPub XML CRUD (`/$namespaceinfo`, `/$Resources/Queues`, `/$Resources/Topics`, queues, topics, subscriptions, rules, live `CountDetails`, verified with live `.NET` `ServiceBusAdministrationClient`) and HTTP Data Plane REST (`POST /messages`, `POST`/`DELETE /messages/head`, complete/unlock/renew).
+
+AMQP-over-WebSockets, `--tls-generate` / AMQPS + HTTPS (`azuniverse-tls`), and SAS HMAC-SHA256 + Entra ID JWKS/RBAC enforcement (`azuniverse-identity`) are next in `v0.4.0`.
 
 ## Quick start
 

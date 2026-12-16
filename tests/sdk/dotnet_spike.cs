@@ -1,5 +1,8 @@
 #:package Azure.Messaging.ServiceBus@7.20.1
+using Azure.Core.Pipeline;
 using Azure.Messaging.ServiceBus;
+using Azure.Messaging.ServiceBus.Administration;
+using System.Net.Http;
 using System.Transactions;
 
 var port = Environment.GetEnvironmentVariable("AZBUS_AMQP_PORT") ?? "10040";
@@ -183,4 +186,66 @@ if (txMsg.Body.ToString() != "tx-committed")
     throw new InvalidOperationException($"Unexpected tx body: {txMsg.Body}");
 await receiver.CompleteMessageAsync(txMsg);
 
-Console.WriteLine("DOTNET_SDK_SPIKE_OK: queues + $management + topics/SQL-92 + dedup + sessions + transactions passed");
+// 11. Live AtomPub Administration REST (`ServiceBusAdministrationClient` on port 10041).
+var httpPort = Environment.GetEnvironmentVariable("AZBUS_HTTP_PORT");
+if (!string.IsNullOrEmpty(httpPort))
+{
+    using var httpClient = new HttpClient(new LocalHttpRedirectHandler());
+    var adminOpts = new ServiceBusAdministrationClientOptions
+    {
+        Transport = new HttpClientTransport(httpClient),
+    };
+    var adminConn = $"Endpoint=sb://127.0.0.1:{httpPort};SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;";
+    var admin = new ServiceBusAdministrationClient(adminConn, adminOpts);
+
+    var nsInfo = await admin.GetNamespacePropertiesAsync();
+    if (nsInfo.Value.MessagingSku != MessagingSku.Standard)
+        throw new InvalidOperationException($"Unexpected SKU: {nsInfo.Value.MessagingSku}");
+
+    var qProps = await admin.CreateQueueAsync(new CreateQueueOptions("admin-created")
+    {
+        LockDuration = TimeSpan.FromSeconds(45),
+        MaxDeliveryCount = 6,
+    });
+    if (qProps.Value.MaxDeliveryCount != 6)
+        throw new InvalidOperationException($"Expected MaxDeliveryCount=6, got {qProps.Value.MaxDeliveryCount}");
+
+    // Send over AMQP to the dynamically AtomPub-created queue and verify runtime counts!
+    await using (var dynSender = client.CreateSender("admin-created"))
+    {
+        await dynSender.SendMessageAsync(new ServiceBusMessage("via-atompub"));
+    }
+    var qRuntime = await admin.GetQueueRuntimePropertiesAsync("admin-created");
+    if (qRuntime.Value.ActiveMessageCount != 1)
+        throw new InvalidOperationException($"Expected ActiveMessageCount=1, got {qRuntime.Value.ActiveMessageCount}");
+
+    qProps.Value.MaxDeliveryCount = 9;
+    var qUpdated = await admin.UpdateQueueAsync(qProps.Value);
+    if (qUpdated.Value.MaxDeliveryCount != 9)
+        throw new InvalidOperationException($"Expected updated MaxDeliveryCount=9, got {qUpdated.Value.MaxDeliveryCount}");
+
+    await admin.CreateTopicAsync("admin-topic");
+    await admin.CreateSubscriptionAsync("admin-topic", "admin-sub");
+    await admin.CreateRuleAsync("admin-topic", "admin-sub", new CreateRuleOptions("vip", new SqlRuleFilter("tier = 'gold'")));
+    await admin.DeleteRuleAsync("admin-topic", "admin-sub", "vip");
+    await admin.DeleteSubscriptionAsync("admin-topic", "admin-sub");
+    await admin.DeleteTopicAsync("admin-topic");
+    await admin.DeleteQueueAsync("admin-created");
+}
+
+Console.WriteLine("DOTNET_SDK_SPIKE_OK: queues + $management + topics/SQL-92 + dedup + sessions + transactions + AtomPub admin passed");
+
+sealed class LocalHttpRedirectHandler : DelegatingHandler
+{
+    public LocalHttpRedirectHandler() : base(new HttpClientHandler()) { }
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        if (request.RequestUri != null && request.RequestUri.Scheme == "https")
+        {
+            var ub = new UriBuilder(request.RequestUri) { Scheme = "http" };
+            request.RequestUri = ub.Uri;
+        }
+        return base.SendAsync(request, cancellationToken);
+    }
+}

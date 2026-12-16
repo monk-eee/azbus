@@ -45,9 +45,11 @@ def wait_ready(admin_port: int, proc: subprocess.Popen[str], timeout_s: float = 
 
 def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Path | None = None) -> int:
     amqp_port = free_port()
+    http_port = free_port()
     admin_port = free_port()
     env = os.environ.copy()
     env["AZBUS_AMQP_PORT"] = str(amqp_port)
+    env["AZBUS_HTTP_PORT"] = str(http_port)
 
     with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False, encoding="utf-8") as seed:
         seed.write(
@@ -79,6 +81,8 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Pat
         str(seed_path),
         "--amqp-port",
         str(amqp_port),
+        "--http-port",
+        str(http_port),
         "--admin-port",
         str(admin_port),
     ]
