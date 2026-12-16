@@ -187,74 +187,86 @@ pub(crate) async fn handle_transfer<S: AsyncWrite + Unpin>(
             DeliveryState::Accepted
         }
         LinkKind::QueueInbound { queue } => {
-            let messages =
-                AmqpMessage::decode_transfer_payload(completed.message_format, &completed.payload)?;
-            let domain_msgs: Vec<_> = messages.iter().map(amqp_to_new_message).collect();
-            if let Some(txn_id) = tx_id {
-                if let Some(staged) = transactions.get_mut(&txn_id) {
-                    staged.push(StagedTxOp::EnqueueQueue {
-                        queue,
-                        messages: domain_msgs,
-                    });
-                    DeliveryState::Transactional {
-                        txn_id,
-                        outcome: Some(Box::new(DeliveryState::Accepted)),
+            if let Some(rejected) = check_amqp_send_fault(broker, queue.as_str()).await? {
+                rejected
+            } else {
+                let messages = AmqpMessage::decode_transfer_payload(
+                    completed.message_format,
+                    &completed.payload,
+                )?;
+                let domain_msgs: Vec<_> = messages.iter().map(amqp_to_new_message).collect();
+                if let Some(txn_id) = tx_id {
+                    if let Some(staged) = transactions.get_mut(&txn_id) {
+                        staged.push(StagedTxOp::EnqueueQueue {
+                            queue,
+                            messages: domain_msgs,
+                        });
+                        DeliveryState::Transactional {
+                            txn_id,
+                            outcome: Some(Box::new(DeliveryState::Accepted)),
+                        }
+                    } else {
+                        DeliveryState::Rejected {
+                            error: Some(ErrorCondition::new(
+                                "amqp:transaction:unknown-id",
+                                "unknown transaction id",
+                            )),
+                        }
                     }
                 } else {
-                    DeliveryState::Rejected {
-                        error: Some(ErrorCondition::new(
-                            "amqp:transaction:unknown-id",
-                            "unknown transaction id",
-                        )),
+                    match broker.store.enqueue(queue.clone(), domain_msgs).await {
+                        Ok(_) => {
+                            broker.notify_enqueued(&queue);
+                            DeliveryState::Accepted
+                        }
+                        Err(err) => DeliveryState::Rejected {
+                            error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
+                        },
                     }
-                }
-            } else {
-                match broker.store.enqueue(queue.clone(), domain_msgs).await {
-                    Ok(_) => {
-                        broker.notify_enqueued(&queue);
-                        DeliveryState::Accepted
-                    }
-                    Err(err) => DeliveryState::Rejected {
-                        error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
-                    },
                 }
             }
         }
         LinkKind::TopicInbound { topic } => {
-            let messages =
-                AmqpMessage::decode_transfer_payload(completed.message_format, &completed.payload)?;
-            let domain_msgs: Vec<_> = messages.iter().map(amqp_to_new_message).collect();
-            if let Some(txn_id) = tx_id {
-                if let Some(staged) = transactions.get_mut(&txn_id) {
-                    staged.push(StagedTxOp::PublishTopic {
-                        topic,
-                        messages: domain_msgs,
-                    });
-                    DeliveryState::Transactional {
-                        txn_id,
-                        outcome: Some(Box::new(DeliveryState::Accepted)),
+            if let Some(rejected) = check_amqp_send_fault(broker, topic.as_str()).await? {
+                rejected
+            } else {
+                let messages = AmqpMessage::decode_transfer_payload(
+                    completed.message_format,
+                    &completed.payload,
+                )?;
+                let domain_msgs: Vec<_> = messages.iter().map(amqp_to_new_message).collect();
+                if let Some(txn_id) = tx_id {
+                    if let Some(staged) = transactions.get_mut(&txn_id) {
+                        staged.push(StagedTxOp::PublishTopic {
+                            topic,
+                            messages: domain_msgs,
+                        });
+                        DeliveryState::Transactional {
+                            txn_id,
+                            outcome: Some(Box::new(DeliveryState::Accepted)),
+                        }
+                    } else {
+                        DeliveryState::Rejected {
+                            error: Some(ErrorCondition::new(
+                                "amqp:transaction:unknown-id",
+                                "unknown transaction id",
+                            )),
+                        }
                     }
                 } else {
-                    DeliveryState::Rejected {
-                        error: Some(ErrorCondition::new(
-                            "amqp:transaction:unknown-id",
-                            "unknown transaction id",
-                        )),
+                    match broker
+                        .store
+                        .publish_to_topic(topic.clone(), domain_msgs)
+                        .await
+                    {
+                        Ok(_) => {
+                            broker.notify_enqueued(&topic);
+                            DeliveryState::Accepted
+                        }
+                        Err(err) => DeliveryState::Rejected {
+                            error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
+                        },
                     }
-                }
-            } else {
-                match broker
-                    .store
-                    .publish_to_topic(topic.clone(), domain_msgs)
-                    .await
-                {
-                    Ok(_) => {
-                        broker.notify_enqueued(&topic);
-                        DeliveryState::Accepted
-                    }
-                    Err(err) => DeliveryState::Rejected {
-                        error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
-                    },
                 }
             }
         }
@@ -277,6 +289,25 @@ pub(crate) async fn handle_transfer<S: AsyncWrite + Unpin>(
         replenish_flow,
     )
     .await
+}
+
+async fn check_amqp_send_fault(
+    broker: &BrokerState,
+    entity_path: &str,
+) -> Result<Option<DeliveryState>, AmqpError> {
+    let Some(faults) = &broker.faults else {
+        return Ok(None);
+    };
+    match crate::faults::maybe_inject_amqp_fault(faults, "SEND", entity_path).await {
+        crate::faults::AmqpFaultOutcome::Continue => Ok(None),
+        crate::faults::AmqpFaultOutcome::ResetConnection => Err(AmqpError::Truncated),
+        crate::faults::AmqpFaultOutcome::Reject {
+            condition,
+            description,
+        } => Ok(Some(DeliveryState::Rejected {
+            error: Some(ErrorCondition::new(condition, description)),
+        })),
+    }
 }
 
 async fn send_transfer_reply<S: AsyncWrite + Unpin>(

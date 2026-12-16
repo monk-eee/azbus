@@ -37,6 +37,7 @@ pub struct HttpState {
     pub store: BrokerStore,
     pub broker: BrokerState,
     pub auth: Option<AuthContext>,
+    pub faults: Option<std::sync::Arc<azuniverse_faults::Faults>>,
     pub namespace_name: String,
     pub is_tls: bool,
 }
@@ -65,6 +66,13 @@ async fn handle_http_request(State(state): State<HttpState>, req: Request<Body>)
     let path = percent_decode(uri.path().trim_matches('/'));
     let query = parse_query(uri.query().unwrap_or(""));
     let base_url = resolve_base_url(&headers, state.is_tls);
+
+    if let Some(faults) = &state.faults
+        && let Some(fault_resp) =
+            crate::faults::maybe_inject_http_fault(faults, method.as_str(), uri.path()).await
+    {
+        return fault_resp;
+    }
 
     if let Some(auth) = &state.auth
         && auth.is_enforced()

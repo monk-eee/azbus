@@ -4,6 +4,8 @@ All notable changes to Azbus will be documented in this file.
 
 ## Unreleased
 
+- Opt-in deterministic fault injection (`--fault-injection` / `--fault-seed`) built directly on `azuniverse-faults` (`=0.2.1`): mounts `/faults` and `/faults/{id}` on the loopback admin server (port `10042`) and evaluates rules on HTTP/AtomPub (`10041`, including `Retry-After`) and AMQP queue/topic sends (`10040`, mapping to `com.microsoft:server-busy`, `amqp:resource-limit-exceeded`, or connection reset).
+
 ## [0.1.0] - 2026-12-16
 
 Initial release of Azbus — single-binary pure-Rust Azure Service Bus emulator built on `azuniverse-*` (`=0.2.1`) and Microsoft Oxidizer/`arty`.
