@@ -20,6 +20,7 @@ publish = ["crates-io"]
 azbus-amqp = { version = "=0.1.0", path = "crates/azbus-amqp" }
 
 # Published Azuniverse platform crates (exact pins; never git dependencies).
+azuniverse-bench = { version = "=0.2.1" }
 azuniverse-clock = { version = "=0.2.1", default-features = false }
 azuniverse-events = { version = "=0.2.1" }
 azuniverse-identity = { version = "=0.2.1" }

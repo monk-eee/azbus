@@ -73,9 +73,8 @@
     },
     {
       "plane": "amqp-transactions",
-      "operation": "AMQP 1.0 Part 4 local transactions ($coordinator Declare, Discharge, TransactionalState)",
-      "state": "known-difference",
-      "notes": "Single-entity and staged multi-op atomic SQLite commit/rollback verified with .NET TransactionScope; cross-entity send-via transfer routing is not yet implemented.",
+      "operation": "AMQP 1.0 Part 4 local and cross-entity send-via transactions ($coordinator Declare, Discharge, TransactionalState, com.microsoft:transfer-destination-address)",
+      "state": "compatible",
       "evidence": ["tests/sdk/dotnet_spike.cs", "crates/azbus/tests/integration/transactions.rs"]
     },
     {

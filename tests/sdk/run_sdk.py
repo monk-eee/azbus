@@ -57,6 +57,8 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Pat
             '[[queues]]\nname = "orders"\nlock_duration = "PT1M"\n'
             'max_delivery_count = 10\ndefault_message_ttl = "P14D"\n'
             "dead_lettering_on_message_expiration = true\n\n"
+            '[[queues]]\nname = "orders-out"\nlock_duration = "PT1M"\n'
+            'max_delivery_count = 10\ndefault_message_ttl = "P14D"\n\n'
             '[[queues]]\nname = "dedup-orders"\n'
             "requires_duplicate_detection = true\n"
             'duplicate_detection_history_time_window = "PT10M"\n\n'

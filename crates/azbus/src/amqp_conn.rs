@@ -506,6 +506,10 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
     let kind_res: Result<LinkKind, ServiceBusError> =
         if client_attach.is_coordinator && server_role == Role::Receiver {
             Ok(LinkKind::CoordinatorInbound)
+        } else if server_role == Role::Receiver
+            && let Some(dest_raw) = extract_transfer_destination(&client_attach)
+        {
+            attach_transfer_destination(broker, address, dest_raw).await
         } else {
             match EntityTarget::parse_amqp_address(address) {
                 Ok(EntityTarget::Cbs) => match server_role {
@@ -888,4 +892,64 @@ async fn attach_outbound_entity(
         mode,
         session_id: Some(locked_sid),
     })
+}
+
+fn extract_transfer_destination(attach: &Attach) -> Option<&str> {
+    attach.properties.iter().find_map(|(k, v)| {
+        if k.as_str() == Some("com.microsoft:transfer-destination-address") {
+            v.as_str()
+        } else {
+            None
+        }
+    })
+}
+
+async fn attach_transfer_destination(
+    broker: &BrokerState,
+    via_address: &str,
+    dest_address: &str,
+) -> Result<LinkKind, ServiceBusError> {
+    // Verify the transfer-via entity exists.
+    match EntityTarget::parse_amqp_address(via_address)? {
+        EntityTarget::Queue { name, .. } => {
+            let exists = broker.store.queue_exists(name.clone()).await?
+                || broker.store.topic_exists(name.clone()).await?;
+            if !exists {
+                return Err(ServiceBusError::EntityNotFound(name.to_string()));
+            }
+        }
+        EntityTarget::Subscription {
+            topic,
+            subscription,
+            ..
+        } => {
+            if !broker
+                .store
+                .subscription_exists(topic.clone(), subscription.clone())
+                .await?
+            {
+                return Err(ServiceBusError::EntityNotFound(format!(
+                    "{topic}/subscriptions/{subscription}"
+                )));
+            }
+        }
+        _ => return Err(ServiceBusError::EntityNotFound(via_address.to_owned())),
+    }
+
+    // Route transfers on this link straight to the declared destination queue or topic.
+    match EntityTarget::parse_amqp_address(dest_address)? {
+        EntityTarget::Queue {
+            name,
+            sub_queue: SubQueue::Main,
+        } => {
+            if broker.store.queue_exists(name.clone()).await? {
+                Ok(LinkKind::QueueInbound { queue: name })
+            } else if broker.store.topic_exists(name.clone()).await? {
+                Ok(LinkKind::TopicInbound { topic: name })
+            } else {
+                Err(ServiceBusError::EntityNotFound(name.to_string()))
+            }
+        }
+        _ => Err(ServiceBusError::EntityNotFound(dest_address.to_owned())),
+    }
 }
