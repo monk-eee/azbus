@@ -43,6 +43,8 @@ fn base_options(tls: Option<azuniverse_tls::Settings>, queues: Vec<EntityName>) 
         record_dir: None,
         record_sdk: None,
         tls,
+        auth: azbus::auth::AuthOptions::default(),
+        import_ms_config: None,
     }
 }
 

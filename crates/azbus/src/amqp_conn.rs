@@ -1,6 +1,7 @@
 //! Async AMQP 1.0 connection driver running on `arty` workers via `azuniverse-runtime`.
 
 use crate::amqp_convert::{amqp_to_new_message, broker_to_amqp_message};
+use crate::auth::{AuthContext, GrantedAccess, Operation};
 use crate::cassette::{CassetteRecorder, ConnectionRecorder, FrameDir};
 use crate::management::handle_management_request;
 use crate::store::BrokerStore;
@@ -34,6 +35,7 @@ pub struct BrokerState {
     pub container_id: String,
     pub notify: Arc<Notify>,
     pub recorder: Option<Arc<CassetteRecorder>>,
+    pub auth: Option<AuthContext>,
 }
 
 impl BrokerState {
@@ -43,11 +45,17 @@ impl BrokerState {
             container_id: container_id.into(),
             notify: Arc::new(Notify::new()),
             recorder: None,
+            auth: None,
         }
     }
 
     pub fn with_recorder(mut self, recorder: Arc<CassetteRecorder>) -> Self {
         self.recorder = Some(recorder);
+        self
+    }
+
+    pub fn with_auth(mut self, auth: AuthContext) -> Self {
+        self.auth = Some(auth);
         self
     }
 
@@ -296,6 +304,11 @@ where
     let mut transactions: BTreeMap<Vec<u8>, Vec<StagedTxOp>> = BTreeMap::new();
     let mut next_txn_seq: u64 = 1;
     let mut next_delivery_tag_seq: u64 = 1;
+    let mut conn_granted = if broker.auth.as_ref().is_some_and(AuthContext::is_enforced) {
+        GrantedAccess::default()
+    } else {
+        GrantedAccess::full()
+    };
 
     loop {
         let notified = broker.notify.notified();
@@ -369,7 +382,16 @@ where
             }
             Performative::Attach(attach) => {
                 if let Some(session) = sessions.get_mut(&frame.channel) {
-                    handle_attach(io, broker, session, attach, conn_owner, held_sessions).await?;
+                    handle_attach(
+                        io,
+                        broker,
+                        session,
+                        attach,
+                        conn_owner,
+                        held_sessions,
+                        &conn_granted,
+                    )
+                    .await?;
                 }
             }
             Performative::Flow(flow) => {
@@ -386,6 +408,7 @@ where
                         tx,
                         &mut transactions,
                         &mut next_txn_seq,
+                        &mut conn_granted,
                     )
                     .await?;
                 }
@@ -442,6 +465,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
     mut client_attach: Attach,
     conn_owner: &str,
     held_sessions: &mut Vec<(EntityName, String)>,
+    conn_granted: &GrantedAccess,
 ) -> Result<(), AmqpError> {
     let local_handle = session.next_local_handle;
     session.next_local_handle = session.next_local_handle.saturating_add(1);
@@ -578,6 +602,34 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                 Err(err) => Err(err),
             }
         };
+
+    let kind_res = kind_res.and_then(|kind| {
+        if !broker.auth.as_ref().is_some_and(AuthContext::is_enforced) {
+            return Ok(kind);
+        }
+        let permitted = match &kind {
+            LinkKind::CbsInbound | LinkKind::CbsOutbound { .. } => true,
+            LinkKind::CoordinatorInbound => {
+                conn_granted.permits(Operation::Send) || conn_granted.permits(Operation::Listen)
+            }
+            LinkKind::QueueInbound { .. } | LinkKind::TopicInbound { .. } => {
+                conn_granted.permits(Operation::Send)
+            }
+            LinkKind::QueueOutbound { .. } => conn_granted.permits(Operation::Listen),
+            LinkKind::ManagementInbound { .. } | LinkKind::ManagementOutbound { .. } => {
+                conn_granted.permits(Operation::Manage)
+                    || conn_granted.permits(Operation::Send)
+                    || conn_granted.permits(Operation::Listen)
+            }
+        };
+        if permitted {
+            Ok(kind)
+        } else {
+            Err(ServiceBusError::Unauthorized(
+                "missing or insufficient CBS token for requested Service Bus link".to_owned(),
+            ))
+        }
+    });
 
     match kind_res {
         Ok(kind) => {
@@ -727,6 +779,7 @@ async fn handle_flow<S: AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_transfer<S: AsyncWrite + Unpin>(
     stream: &mut ConnIo<S>,
     broker: &BrokerState,
@@ -734,6 +787,7 @@ async fn handle_transfer<S: AsyncWrite + Unpin>(
     tx: Transfer,
     transactions: &mut BTreeMap<Vec<u8>, Vec<StagedTxOp>>,
     next_txn_seq: &mut u64,
+    conn_granted: &mut GrantedAccess,
 ) -> Result<(), AmqpError> {
     session.next_incoming_id = session.next_incoming_id.wrapping_add(1);
 
@@ -851,7 +905,30 @@ async fn handle_transfer<S: AsyncWrite + Unpin>(
         LinkKind::CbsInbound => {
             let msg = AmqpMessage::decode(&completed.payload)?;
             let req = CbsRequest::from_message(&msg)?;
-            let resp_bytes = req.response(200, "OK").encode();
+            let (code, desc) = match &broker.auth {
+                Some(auth) if auth.is_enforced() => {
+                    let token_str = match &msg.body {
+                        MessageBody::Value(Value::String(s)) => s.clone(),
+                        MessageBody::Data(chunks) => {
+                            let bytes: Vec<u8> =
+                                chunks.iter().flat_map(|c| c.iter().copied()).collect();
+                            String::from_utf8_lossy(&bytes).into_owned()
+                        }
+                        _ => String::new(),
+                    };
+                    match auth.authenticate_cbs(req.token_type.as_deref().unwrap_or(""), &token_str)
+                    {
+                        Ok(grant) => {
+                            conn_granted.merge(&grant);
+                            (200, "OK")
+                        }
+                        Err(crate::auth::AuthFailure::Unauthorized(reason)) => (401, reason),
+                        Err(crate::auth::AuthFailure::Forbidden(reason)) => (403, reason),
+                    }
+                }
+                _ => (200, "OK"),
+            };
+            let resp_bytes = req.response(code, desc).encode();
             if let Some(reply_link) = find_cbs_outbound_mut(session, req.reply_to.as_deref())
                 && let LinkKind::CbsOutbound { queued, .. } = &mut reply_link.kind
             {

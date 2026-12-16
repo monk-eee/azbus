@@ -3,11 +3,13 @@
 pub mod amqp_conn;
 pub mod amqp_convert;
 pub mod atompub_xml;
+pub mod auth;
 pub mod cassette;
 pub mod cli;
 pub mod filter;
 pub mod http_server;
 pub mod management;
+pub mod ms_config;
 pub mod seed;
 pub mod sql_filter;
 pub mod store;
@@ -21,6 +23,7 @@ pub mod wire;
 pub mod ws_amqp;
 
 use crate::amqp_conn::{BrokerState, serve_connection};
+use crate::auth::{AuthContext, AuthOptions};
 use crate::cassette::CassetteRecorder;
 use crate::http_server::{HttpState, build_http_router};
 use crate::store::BrokerStore;
@@ -55,6 +58,8 @@ pub struct ServerOptions {
     pub record_dir: Option<PathBuf>,
     pub record_sdk: Option<String>,
     pub tls: Option<azuniverse_tls::Settings>,
+    pub auth: AuthOptions,
+    pub import_ms_config: Option<PathBuf>,
 }
 
 /// Running Azbus listeners (used by both `azbus serve` and integration tests).
@@ -65,6 +70,7 @@ pub struct RunningServer {
     pub is_tls: bool,
     pub ca_certificate_pem: Option<String>,
     pub ca_pem_path: Option<PathBuf>,
+    pub auth: AuthContext,
     pub broker: BrokerState,
     pub shutdown: Shutdown,
     amqp_task: exec::JoinHandle<()>,
@@ -110,6 +116,18 @@ pub async fn start_server(
     if let Some(seed_path) = &options.runtime.seed {
         let count = crate::seed::apply_seed_file(&store, seed_path).await?;
         info!(queues = count, path = %seed_path.display(), "Applied Azbus seed file");
+    }
+
+    if let Some(ms_path) = &options.import_ms_config {
+        let summary = crate::ms_config::import_ms_config_file(&store, ms_path).await?;
+        info!(
+            queues = summary.queues,
+            topics = summary.topics,
+            subscriptions = summary.subscriptions,
+            rules = summary.rules,
+            path = %ms_path.display(),
+            "Imported Microsoft Service Bus Emulator Config.json"
+        );
     }
 
     for queue in &options.initial_queues {
@@ -198,9 +216,21 @@ pub async fn start_server(
     let http_addr = http_listener
         .local_addr()
         .into_app_err("failed to inspect HTTP/AtomPub listener address")?;
+
+    let http_scheme = if is_tls { "https" } else { "http" };
+    let issuer_base_url = format!("{http_scheme}://{http_addr}");
+    let auth = AuthContext::build(
+        &options.auth,
+        &issuer_base_url,
+        options.runtime.bind.is_loopback(),
+        Arc::clone(&clock),
+    )?;
+    broker = broker.with_auth(auth.clone());
+
     let http_router = build_http_router(HttpState {
         store: store.clone(),
         broker: broker.clone(),
+        auth: Some(auth.clone()),
         namespace_name: "azbus-local".to_owned(),
         is_tls,
     });
@@ -278,6 +308,7 @@ pub async fn start_server(
         is_tls,
         ca_certificate_pem,
         ca_pem_path,
+        auth,
         broker,
         shutdown,
         amqp_task,
@@ -306,6 +337,13 @@ pub async fn run_serve(options: ServerOptions) -> Result<(), AppError> {
     );
     if let Some(ca_path) = &server.ca_pem_path {
         println!("Local CA certificate: {}", ca_path.display());
+    }
+    if server.auth.managed_identity_header().is_some() {
+        println!(
+            "Local Managed Identity endpoint: {http_scheme}://{}{}",
+            server.http_addr,
+            azuniverse_identity::MANAGED_IDENTITY_PATH
+        );
     }
     println!(
         "Connection string: Endpoint=sb://{};SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;",

@@ -8,6 +8,7 @@ use crate::atompub_xml::{
     render_rule_feed, render_subscription_entry, render_subscription_feed, render_topic_entry,
     render_topic_feed,
 };
+use crate::auth::{AuthContext, AuthFailure, Operation};
 use crate::store::BrokerStore;
 use crate::wire::{
     BrokerMessage, EntityName, LockToken, NewMessage, PropertyValue, ReceiveMode, SequenceNumber,
@@ -35,16 +36,26 @@ const CONTENT_TYPE_XML: &str = "application/xml;charset=utf-8";
 pub struct HttpState {
     pub store: BrokerStore,
     pub broker: BrokerState,
+    pub auth: Option<AuthContext>,
     pub namespace_name: String,
     pub is_tls: bool,
 }
 
 /// Builds the Axum router served by `azuniverse_runtime::serve_arty` on port `10041`.
 pub fn build_http_router(state: HttpState) -> Router {
-    Router::new()
+    let issuer_router = state
+        .auth
+        .as_ref()
+        .and_then(AuthContext::local_issuer)
+        .map(azuniverse_identity::LocalIssuer::router);
+    let router = Router::new()
         .route("/$servicebus/websocket", get(ws_amqp_handler))
         .fallback(handle_http_request)
-        .with_state(state)
+        .with_state(state);
+    match issuer_router {
+        Some(issuer) => issuer.merge(router),
+        None => router,
+    }
 }
 
 async fn handle_http_request(State(state): State<HttpState>, req: Request<Body>) -> Response<Body> {
@@ -54,6 +65,18 @@ async fn handle_http_request(State(state): State<HttpState>, req: Request<Body>)
     let path = percent_decode(uri.path().trim_matches('/'));
     let query = parse_query(uri.query().unwrap_or(""));
     let base_url = resolve_base_url(&headers, state.is_tls);
+
+    if let Some(auth) = &state.auth
+        && auth.is_enforced()
+    {
+        let required_op = required_http_operation(&method, &path);
+        let auth_hdr = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if let Err(err) = auth.authorize_http(auth_hdr, required_op) {
+            return auth_error_response(err, &base_url);
+        }
+    }
 
     let body = match to_bytes(req.into_body(), MAX_HTTP_BODY_BYTES).await {
         Ok(bytes) => bytes,
@@ -1024,3 +1047,34 @@ fn strip_suffix_ignore_case<'a>(value: &'a str, suffix: &str) -> Option<&'a str>
 
 // Keep unused-import lint clean for SequenceNumber if only parsed via i64.
 const _: fn(i64) -> SequenceNumber = SequenceNumber;
+
+fn required_http_operation(method: &Method, path: &str) -> Operation {
+    if strip_suffix_ignore_case(path, "/messages").is_some() && *method == Method::POST {
+        return Operation::Send;
+    }
+    if split_once_ignore_case(path, "/messages/").is_some() {
+        return Operation::Listen;
+    }
+    Operation::Manage
+}
+
+fn auth_error_response(err: AuthFailure, base_url: &str) -> Response<Body> {
+    match err {
+        AuthFailure::Unauthorized(reason) => {
+            let auth_uri = format!("{base_url}/azbus-local-tenant");
+            let challenge = azuniverse_identity::BearerChallenge::new(
+                azuniverse_identity::ChallengeStyle::Quoted,
+            )
+            .param("authorization_uri", &auth_uri)
+            .and_then(|c| c.param("resource_id", "https://servicebus.azure.net"))
+            .map_or_else(|_| "Bearer".to_owned(), |c| c.to_string());
+            Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(header::CONTENT_TYPE, CONTENT_TYPE_XML)
+                .header(header::WWW_AUTHENTICATE, challenge)
+                .body(Body::from(render_error_xml(401, reason)))
+                .unwrap_or_else(|_| empty_response(StatusCode::UNAUTHORIZED))
+        }
+        AuthFailure::Forbidden(reason) => xml_error(StatusCode::FORBIDDEN, reason),
+    }
+}
