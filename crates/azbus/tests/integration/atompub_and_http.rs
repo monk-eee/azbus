@@ -1,7 +1,5 @@
 //! End-to-end AtomPub Administration REST and HTTP Data Plane REST integration tests on `arty`.
 
-#![allow(clippy::expect_used)] // Test assertions may panic on unexpected fixture failure.
-
 use azbus::{ServerOptions, start_server};
 use azuniverse_clock::TestClock;
 use azuniverse_runtime::boot::{BootOptions, block_on_with};

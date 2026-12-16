@@ -1,5 +1,3 @@
-#![allow(clippy::expect_used)] // Test assertions may panic on unexpected broker failure.
-
 use azbus::seed::apply_seed_str;
 use azbus::store::BrokerStore;
 use azbus::wire::{EntityName, NewMessage, ReceiveMode, ServiceBusError, SubQueue};

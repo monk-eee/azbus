@@ -1,8 +1,6 @@
 //! End-to-end tests for dual SAS HMAC-SHA256 / Entra ID (`azuniverse-identity`) auth + RBAC
 //! and `--import-ms-config <Config.json>` topology import.
 
-#![allow(clippy::expect_used)] // Test assertions may panic on unexpected fixture failure.
-
 use azbus::auth::{AuthMode, AuthOptions, AuthzMode, Operation, SasRule};
 use azbus::ms_config::import_ms_config_str;
 use azbus::wire::{EntityName, NewMessage, PropertyValue, ReceiveMode, SubQueue};

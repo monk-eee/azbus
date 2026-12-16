@@ -1,5 +1,3 @@
-#![allow(clippy::expect_used)] // Test assertions may panic on unexpected cassette failure.
-
 use azbus::cassette::{AmqpCassette, assert_cassette_sanitized, replay_cassette};
 use azuniverse_runtime::boot::{BootOptions, block_on_with};
 use std::path::PathBuf;

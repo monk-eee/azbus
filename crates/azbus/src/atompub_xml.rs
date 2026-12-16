@@ -317,6 +317,30 @@ fn extract_u32(xml: &str, tag: &str) -> Option<u32> {
     extract_text(xml, tag)?.parse::<u32>().ok()
 }
 
+fn extract_u64(xml: &str, tag: &str) -> Option<u64> {
+    extract_text(xml, tag)?.parse::<u64>().ok()
+}
+
+/// Parses `<AutoDeleteOnIdle>`, treating .NET `TimeSpan.MaxValue` (>= 100 years) as disabled (`None`).
+fn parse_optional_idle_duration(raw: &str) -> Result<Option<u64>, ServiceBusError> {
+    const HUNDRED_YEARS_MS: u64 = 100 * 365 * 86_400_000;
+    let ms = parse_iso8601_duration(raw).ok_or_else(|| {
+        ServiceBusError::InvalidArgument(format!("invalid AutoDeleteOnIdle: {raw}"))
+    })?;
+    if ms >= HUNDRED_YEARS_MS {
+        Ok(None)
+    } else {
+        Ok(Some(ms))
+    }
+}
+
+fn format_idle_duration(auto_delete_ms: Option<u64>) -> String {
+    match auto_delete_ms {
+        Some(ms) => format_iso8601_duration(ms),
+        None => "P10675199DT2H48M5.4775807S".to_owned(),
+    }
+}
+
 fn extract_attr(attrs: &str, attr_local_name: &str) -> Option<String> {
     let mut rest = attrs;
     while let Some(eq) = rest.find('=') {
@@ -395,6 +419,14 @@ pub fn parse_queue_description(
     {
         cfg.forward_dead_lettered_messages_to = Some(parse_forward_target(&raw)?);
     }
+    if let Some(v) = extract_u64(scope, "MaxSizeInMegabytes") {
+        cfg.max_size_mb = v.max(1);
+    }
+    if let Some(raw) = extract_text(scope, "AutoDeleteOnIdle")
+        && !raw.is_empty()
+    {
+        cfg.auto_delete_on_idle_ms = parse_optional_idle_duration(&raw)?;
+    }
     Ok(cfg)
 }
 
@@ -427,6 +459,14 @@ pub fn parse_topic_description(
                 "invalid DuplicateDetectionHistoryTimeWindow: {raw}"
             ))
         })?;
+    }
+    if let Some(v) = extract_u64(scope, "MaxSizeInMegabytes") {
+        cfg.max_size_mb = v.max(1);
+    }
+    if let Some(raw) = extract_text(scope, "AutoDeleteOnIdle")
+        && !raw.is_empty()
+    {
+        cfg.auto_delete_on_idle_ms = parse_optional_idle_duration(&raw)?;
     }
     Ok(cfg)
 }
@@ -478,6 +518,11 @@ pub fn parse_subscription_description(
         && !raw.is_empty()
     {
         cfg.forward_dead_lettered_messages_to = Some(parse_forward_target(&raw)?);
+    }
+    if let Some(raw) = extract_text(scope, "AutoDeleteOnIdle")
+        && !raw.is_empty()
+    {
+        cfg.auto_delete_on_idle_ms = parse_optional_idle_duration(&raw)?;
     }
     let default_rule = if let Some((_, rule_xml)) = find_element(scope, "DefaultRuleDescription") {
         let rule_name = extract_text(rule_xml, "Name")
@@ -618,8 +663,10 @@ pub fn render_queue_entry(base_url: &str, rec: &QueueRecord, now_ms: i64) -> Str
         })
         .unwrap_or_default();
 
+    let auto_delete = format_idle_duration(rec.config.auto_delete_on_idle_ms);
     format!(
-        r#"<entry xmlns="{ATOM_NS}"><id>{id}</id><title type="text">{title}</title><published>{created}</published><updated>{updated}</updated><author><name>azbus</name></author><link rel="self" href="{id}"/><content type="application/xml"><QueueDescription xmlns="{SB_NS}" xmlns:i="{XSI_NS}"><LockDuration>{lock_dur}</LockDuration><MaxSizeInMegabytes>1024</MaxSizeInMegabytes><RequiresDuplicateDetection>{req_dedup}</RequiresDuplicateDetection><RequiresSession>{req_session}</RequiresSession><DefaultMessageTimeToLive>{ttl}</DefaultMessageTimeToLive><DeadLetteringOnMessageExpiration>{dlq_exp}</DeadLetteringOnMessageExpiration><DuplicateDetectionHistoryTimeWindow>{dedup_win}</DuplicateDetectionHistoryTimeWindow><MaxDeliveryCount>{max_del}</MaxDeliveryCount><EnableBatchedOperations>true</EnableBatchedOperations><SizeInBytes>{size}</SizeInBytes><MessageCount>{msg_count}</MessageCount><IsAnonymousAccessible>false</IsAnonymousAccessible><Status>Active</Status><CreatedAt>{created}</CreatedAt><UpdatedAt>{updated}</UpdatedAt><AccessedAt>{updated}</AccessedAt><SupportOrdering>true</SupportOrdering>{counts_xml}<AutoDeleteOnIdle>P10675199DT2H48M5.4775807S</AutoDeleteOnIdle><EnablePartitioning>false</EnablePartitioning>{forward_to}{forward_dlq}<EnableExpress>false</EnableExpress></QueueDescription></content></entry>"#,
+        r#"<entry xmlns="{ATOM_NS}"><id>{id}</id><title type="text">{title}</title><published>{created}</published><updated>{updated}</updated><author><name>azbus</name></author><link rel="self" href="{id}"/><content type="application/xml"><QueueDescription xmlns="{SB_NS}" xmlns:i="{XSI_NS}"><LockDuration>{lock_dur}</LockDuration><MaxSizeInMegabytes>{max_mb}</MaxSizeInMegabytes><RequiresDuplicateDetection>{req_dedup}</RequiresDuplicateDetection><RequiresSession>{req_session}</RequiresSession><DefaultMessageTimeToLive>{ttl}</DefaultMessageTimeToLive><DeadLetteringOnMessageExpiration>{dlq_exp}</DeadLetteringOnMessageExpiration><DuplicateDetectionHistoryTimeWindow>{dedup_win}</DuplicateDetectionHistoryTimeWindow><MaxDeliveryCount>{max_del}</MaxDeliveryCount><EnableBatchedOperations>true</EnableBatchedOperations><SizeInBytes>{size}</SizeInBytes><MessageCount>{msg_count}</MessageCount><IsAnonymousAccessible>false</IsAnonymousAccessible><Status>Active</Status><CreatedAt>{created}</CreatedAt><UpdatedAt>{updated}</UpdatedAt><AccessedAt>{updated}</AccessedAt><SupportOrdering>true</SupportOrdering>{counts_xml}<AutoDeleteOnIdle>{auto_delete}</AutoDeleteOnIdle><EnablePartitioning>false</EnablePartitioning>{forward_to}{forward_dlq}<EnableExpress>false</EnableExpress></QueueDescription></content></entry>"#,
+        max_mb = rec.config.max_size_mb,
         req_dedup = rec.config.requires_duplicate_detection,
         req_session = rec.config.requires_session,
         dlq_exp = rec.config.dead_letter_on_expiration,
@@ -649,8 +696,10 @@ pub fn render_topic_entry(base_url: &str, rec: &TopicRecord, now_ms: i64) -> Str
     let dedup_win = format_iso8601_duration(rec.config.dedup_window_ms);
     let counts_xml = render_count_details(MessageCountDetails::default());
 
+    let auto_delete = format_idle_duration(rec.config.auto_delete_on_idle_ms);
     format!(
-        r#"<entry xmlns="{ATOM_NS}"><id>{id}</id><title type="text">{title}</title><published>{created}</published><updated>{updated}</updated><author><name>azbus</name></author><link rel="self" href="{id}"/><content type="application/xml"><TopicDescription xmlns="{SB_NS}" xmlns:i="{XSI_NS}"><DefaultMessageTimeToLive>{ttl}</DefaultMessageTimeToLive><MaxSizeInMegabytes>1024</MaxSizeInMegabytes><RequiresDuplicateDetection>{req_dedup}</RequiresDuplicateDetection><DuplicateDetectionHistoryTimeWindow>{dedup_win}</DuplicateDetectionHistoryTimeWindow><EnableBatchedOperations>true</EnableBatchedOperations><SizeInBytes>{size}</SizeInBytes><FilteringMessagesBeforePublishing>false</FilteringMessagesBeforePublishing><IsAnonymousAccessible>false</IsAnonymousAccessible><Status>Active</Status><CreatedAt>{created}</CreatedAt><UpdatedAt>{updated}</UpdatedAt><AccessedAt>{updated}</AccessedAt><SupportOrdering>true</SupportOrdering>{counts_xml}<SubscriptionCount>{sub_count}</SubscriptionCount><AutoDeleteOnIdle>P10675199DT2H48M5.4775807S</AutoDeleteOnIdle><EnablePartitioning>false</EnablePartitioning><EnableExpress>false</EnableExpress></TopicDescription></content></entry>"#,
+        r#"<entry xmlns="{ATOM_NS}"><id>{id}</id><title type="text">{title}</title><published>{created}</published><updated>{updated}</updated><author><name>azbus</name></author><link rel="self" href="{id}"/><content type="application/xml"><TopicDescription xmlns="{SB_NS}" xmlns:i="{XSI_NS}"><DefaultMessageTimeToLive>{ttl}</DefaultMessageTimeToLive><MaxSizeInMegabytes>{max_mb}</MaxSizeInMegabytes><RequiresDuplicateDetection>{req_dedup}</RequiresDuplicateDetection><DuplicateDetectionHistoryTimeWindow>{dedup_win}</DuplicateDetectionHistoryTimeWindow><EnableBatchedOperations>true</EnableBatchedOperations><SizeInBytes>{size}</SizeInBytes><FilteringMessagesBeforePublishing>false</FilteringMessagesBeforePublishing><IsAnonymousAccessible>false</IsAnonymousAccessible><Status>Active</Status><CreatedAt>{created}</CreatedAt><UpdatedAt>{updated}</UpdatedAt><AccessedAt>{updated}</AccessedAt><SupportOrdering>true</SupportOrdering>{counts_xml}<SubscriptionCount>{sub_count}</SubscriptionCount><AutoDeleteOnIdle>{auto_delete}</AutoDeleteOnIdle><EnablePartitioning>false</EnablePartitioning><EnableExpress>false</EnableExpress></TopicDescription></content></entry>"#,
+        max_mb = rec.config.max_size_mb,
         req_dedup = rec.config.requires_duplicate_detection,
         size = rec.size_bytes,
         sub_count = rec.subscription_count,
@@ -695,8 +744,9 @@ pub fn render_subscription_entry(base_url: &str, rec: &SubscriptionRecord, now_m
         })
         .unwrap_or_default();
 
+    let auto_delete = format_idle_duration(rec.config.auto_delete_on_idle_ms);
     format!(
-        r#"<entry xmlns="{ATOM_NS}"><id>{id}</id><title type="text">{title}</title><published>{created}</published><updated>{updated}</updated><link rel="self" href="{id}"/><content type="application/xml"><SubscriptionDescription xmlns="{SB_NS}" xmlns:i="{XSI_NS}"><LockDuration>{lock_dur}</LockDuration><RequiresSession>{req_session}</RequiresSession><DefaultMessageTimeToLive>{ttl}</DefaultMessageTimeToLive><DeadLetteringOnMessageExpiration>{dlq_exp}</DeadLetteringOnMessageExpiration><DeadLetteringOnFilterEvaluationExceptions>{dlq_filter}</DeadLetteringOnFilterEvaluationExceptions><MessageCount>{msg_count}</MessageCount><MaxDeliveryCount>{max_del}</MaxDeliveryCount><EnableBatchedOperations>true</EnableBatchedOperations><Status>Active</Status>{forward_to}{forward_dlq}<CreatedAt>{created}</CreatedAt><UpdatedAt>{updated}</UpdatedAt><AccessedAt>{updated}</AccessedAt>{counts_xml}<AutoDeleteOnIdle>P10675199DT2H48M5.4775807S</AutoDeleteOnIdle></SubscriptionDescription></content></entry>"#,
+        r#"<entry xmlns="{ATOM_NS}"><id>{id}</id><title type="text">{title}</title><published>{created}</published><updated>{updated}</updated><link rel="self" href="{id}"/><content type="application/xml"><SubscriptionDescription xmlns="{SB_NS}" xmlns:i="{XSI_NS}"><LockDuration>{lock_dur}</LockDuration><RequiresSession>{req_session}</RequiresSession><DefaultMessageTimeToLive>{ttl}</DefaultMessageTimeToLive><DeadLetteringOnMessageExpiration>{dlq_exp}</DeadLetteringOnMessageExpiration><DeadLetteringOnFilterEvaluationExceptions>{dlq_filter}</DeadLetteringOnFilterEvaluationExceptions><MessageCount>{msg_count}</MessageCount><MaxDeliveryCount>{max_del}</MaxDeliveryCount><EnableBatchedOperations>true</EnableBatchedOperations><Status>Active</Status>{forward_to}{forward_dlq}<CreatedAt>{created}</CreatedAt><UpdatedAt>{updated}</UpdatedAt><AccessedAt>{updated}</AccessedAt>{counts_xml}<AutoDeleteOnIdle>{auto_delete}</AutoDeleteOnIdle></SubscriptionDescription></content></entry>"#,
         req_session = rec.config.requires_session,
         dlq_exp = rec.config.dead_letter_on_expiration,
         dlq_filter = rec.config.dead_letter_on_filter_exception,

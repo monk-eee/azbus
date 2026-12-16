@@ -19,6 +19,9 @@ pub const DEFAULT_MESSAGE_TTL_MS: u64 = 14 * 24 * 60 * 60 * 1_000;
 /// Default duplicate detection history window (10 minutes).
 pub const DEFAULT_DEDUP_WINDOW_MS: u64 = 10 * 60 * 1_000;
 
+/// Default maximum entity size in megabytes (1 GiB).
+pub const DEFAULT_MAX_SIZE_MB: u64 = 1024;
+
 /// A validated Service Bus queue or topic path segment(s).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EntityName(String);
@@ -309,6 +312,8 @@ pub struct TopicConfig {
     pub default_ttl_ms: u64,
     pub requires_duplicate_detection: bool,
     pub dedup_window_ms: u64,
+    pub max_size_mb: u64,
+    pub auto_delete_on_idle_ms: Option<u64>,
 }
 
 impl TopicConfig {
@@ -318,6 +323,8 @@ impl TopicConfig {
             default_ttl_ms: DEFAULT_MESSAGE_TTL_MS,
             requires_duplicate_detection: false,
             dedup_window_ms: DEFAULT_DEDUP_WINDOW_MS,
+            max_size_mb: DEFAULT_MAX_SIZE_MB,
+            auto_delete_on_idle_ms: None,
         }
     }
 }
@@ -335,6 +342,7 @@ pub struct SubscriptionConfig {
     pub requires_session: bool,
     pub forward_to: Option<EntityName>,
     pub forward_dead_lettered_messages_to: Option<EntityName>,
+    pub auto_delete_on_idle_ms: Option<u64>,
 }
 
 impl SubscriptionConfig {
@@ -350,6 +358,7 @@ impl SubscriptionConfig {
             requires_session: false,
             forward_to: None,
             forward_dead_lettered_messages_to: None,
+            auto_delete_on_idle_ms: None,
         }
     }
 
@@ -415,6 +424,8 @@ pub struct QueueConfig {
     pub dedup_window_ms: u64,
     pub forward_to: Option<EntityName>,
     pub forward_dead_lettered_messages_to: Option<EntityName>,
+    pub max_size_mb: u64,
+    pub auto_delete_on_idle_ms: Option<u64>,
 }
 
 impl QueueConfig {
@@ -431,6 +442,8 @@ impl QueueConfig {
             dedup_window_ms: DEFAULT_DEDUP_WINDOW_MS,
             forward_to: None,
             forward_dead_lettered_messages_to: None,
+            max_size_mb: DEFAULT_MAX_SIZE_MB,
+            auto_delete_on_idle_ms: None,
         }
     }
 }
@@ -502,6 +515,7 @@ pub enum ServiceBusError {
     MessageLockLost(String),
     SessionCannotBeLocked(String),
     SessionLockLost(String),
+    QuotaExceeded(String),
     Unauthorized(String),
     InvalidArgument(String),
     Storage(String),
@@ -518,6 +532,7 @@ impl ServiceBusError {
             Self::MessageLockLost(_) => "com.microsoft:message-lock-lost",
             Self::SessionCannotBeLocked(_) => "com.microsoft:session-cannot-be-locked",
             Self::SessionLockLost(_) => "com.microsoft:session-lock-lost",
+            Self::QuotaExceeded(_) => "com.microsoft:quota-exceeded",
             Self::Unauthorized(_) => "amqp:unauthorized-access",
             Self::Storage(_) => "amqp:internal-error",
         }
@@ -538,6 +553,7 @@ impl fmt::Display for ServiceBusError {
             Self::MessageLockLost(token) => write!(f, "lock lost for token `{token}`"),
             Self::SessionCannotBeLocked(reason) => write!(f, "session cannot be locked: {reason}"),
             Self::SessionLockLost(sid) => write!(f, "session lock lost for `{sid}`"),
+            Self::QuotaExceeded(reason) => write!(f, "entity size quota exceeded: {reason}"),
             Self::Unauthorized(reason) => write!(f, "unauthorized: {reason}"),
             Self::InvalidArgument(reason) => write!(f, "invalid argument: {reason}"),
             Self::Storage(reason) => write!(f, "storage failure: {reason}"),

@@ -130,12 +130,24 @@ CREATE TABLE sessions (
 );
 ";
 
+const MIGRATION_V6: &str = r"
+ALTER TABLE queues ADD COLUMN max_size_mb INTEGER NOT NULL DEFAULT 1024;
+ALTER TABLE queues ADD COLUMN auto_delete_on_idle_ms INTEGER;
+ALTER TABLE queues ADD COLUMN accessed_at_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE topics ADD COLUMN max_size_mb INTEGER NOT NULL DEFAULT 1024;
+ALTER TABLE topics ADD COLUMN auto_delete_on_idle_ms INTEGER;
+ALTER TABLE topics ADD COLUMN accessed_at_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE subscriptions ADD COLUMN auto_delete_on_idle_ms INTEGER;
+ALTER TABLE subscriptions ADD COLUMN accessed_at_ms INTEGER NOT NULL DEFAULT 0;
+";
+
 const MIGRATIONS: &[Migration] = &[
     Migration::sql(1, MIGRATION_V1),
     Migration::sql(2, MIGRATION_V2),
     Migration::sql(3, MIGRATION_V3),
     Migration::sql(4, MIGRATION_V4),
     Migration::sql(5, MIGRATION_V5),
+    Migration::sql(6, MIGRATION_V6),
 ];
 
 /// Azbus SQLite schema descriptor for `azuniverse-store`.
@@ -188,8 +200,9 @@ impl BrokerStore {
                         name, lock_duration_ms, max_delivery_count, default_ttl_ms,
                         dead_letter_on_expiration, next_sequence_number, created_at_ms,
                         forward_to, forward_dead_lettered_messages_to,
-                        requires_session, requires_duplicate_detection, dedup_window_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        requires_session, requires_duplicate_detection, dedup_window_ms,
+                        max_size_mb, auto_delete_on_idle_ms, accessed_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?6)",
                     params![
                         config.name.as_str(),
                         i64::try_from(config.lock_duration_ms).unwrap_or(60_000),
@@ -205,6 +218,10 @@ impl BrokerStore {
                         i64::from(config.requires_session),
                         i64::from(config.requires_duplicate_detection),
                         i64::try_from(config.dedup_window_ms).unwrap_or(600_000),
+                        i64::try_from(config.max_size_mb.max(1)).unwrap_or(1024),
+                        config
+                            .auto_delete_on_idle_ms
+                            .and_then(|v| i64::try_from(v).ok()),
                     ],
                 )
                 .map_err(sql_err)?;
@@ -334,6 +351,19 @@ impl BrokerStore {
                     filtered.push(msg);
                 }
 
+                if !filtered.is_empty() {
+                    let incoming_bytes: u64 = filtered
+                        .iter()
+                        .map(|m| u64::try_from(m.body.len()).unwrap_or(0))
+                        .fold(0u64, u64::saturating_add);
+                    crate::store_quotas::check_queue_quota_and_touch_tx(
+                        tx,
+                        queue.as_str(),
+                        incoming_bytes,
+                        now_ms,
+                    )?;
+                }
+
                 if let Some(dest) = meta.forward_to {
                     let mut assigned = Vec::with_capacity(filtered.len());
                     for msg in &filtered {
@@ -448,6 +478,7 @@ impl BrokerStore {
         self.store
             .write(move |tx| -> Result<Vec<BrokerMessage>, ServiceBusError> {
                 let settings = load_entity_settings(tx, queue.as_str())?;
+                let _ = crate::store_quotas::touch_entity_accessed_tx(tx, queue.as_str(), now_ms);
                 sweep_queue(
                     tx,
                     queue.as_str(),

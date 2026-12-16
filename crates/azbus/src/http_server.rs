@@ -970,6 +970,7 @@ fn sb_error(err: ServiceBusError) -> Response<Body> {
             StatusCode::GONE
         }
         ServiceBusError::SessionCannotBeLocked(_) => StatusCode::CONFLICT,
+        ServiceBusError::QuotaExceeded(_) => StatusCode::FORBIDDEN,
         ServiceBusError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
         ServiceBusError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
     };

@@ -83,8 +83,9 @@ impl BrokerStore {
                         name, lock_duration_ms, max_delivery_count, default_ttl_ms,
                         dead_letter_on_expiration, next_sequence_number, created_at_ms,
                         forward_to, forward_dead_lettered_messages_to,
-                        requires_session, requires_duplicate_detection, dedup_window_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        requires_session, requires_duplicate_detection, dedup_window_ms,
+                        max_size_mb, auto_delete_on_idle_ms, accessed_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?6)",
                     params![
                         config.name.as_str(),
                         i64::try_from(config.lock_duration_ms).unwrap_or(60_000),
@@ -100,6 +101,10 @@ impl BrokerStore {
                         i64::from(config.requires_session),
                         i64::from(config.requires_duplicate_detection),
                         i64::try_from(config.dedup_window_ms).unwrap_or(600_000),
+                        i64::try_from(config.max_size_mb.max(1)).unwrap_or(1024),
+                        config
+                            .auto_delete_on_idle_ms
+                            .and_then(|v| i64::try_from(v).ok()),
                     ],
                 )
                 .map_err(sql_err)?;
@@ -132,7 +137,9 @@ impl BrokerStore {
                              dead_letter_on_expiration = ?5,
                              forward_to = ?6,
                              forward_dead_lettered_messages_to = ?7,
-                             dedup_window_ms = ?8
+                             dedup_window_ms = ?8,
+                             max_size_mb = ?9,
+                             auto_delete_on_idle_ms = ?10
                          WHERE name = ?1",
                         params![
                             config.name.as_str(),
@@ -146,6 +153,10 @@ impl BrokerStore {
                                 .as_ref()
                                 .map(EntityName::as_str),
                             i64::try_from(config.dedup_window_ms).unwrap_or(600_000),
+                            i64::try_from(config.max_size_mb.max(1)).unwrap_or(1024),
+                            config
+                                .auto_delete_on_idle_ms
+                                .and_then(|v| i64::try_from(v).ok()),
                         ],
                     )
                     .map_err(sql_err)?;
@@ -252,14 +263,19 @@ impl BrokerStore {
                 tx.execute(
                     "INSERT INTO topics (
                         name, default_ttl_ms, created_at_ms,
-                        requires_duplicate_detection, dedup_window_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        requires_duplicate_detection, dedup_window_ms,
+                        max_size_mb, auto_delete_on_idle_ms, accessed_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?3)",
                     params![
                         config.name.as_str(),
                         i64::try_from(config.default_ttl_ms).unwrap_or(i64::MAX),
                         now_ms,
                         i64::from(config.requires_duplicate_detection),
                         i64::try_from(config.dedup_window_ms).unwrap_or(600_000),
+                        i64::try_from(config.max_size_mb.max(1)).unwrap_or(1024),
+                        config
+                            .auto_delete_on_idle_ms
+                            .and_then(|v| i64::try_from(v).ok()),
                     ],
                 )
                 .map_err(sql_err)?;
@@ -280,22 +296,30 @@ impl BrokerStore {
     ///
     /// Returns [`ServiceBusError::EntityNotFound`] if the topic does not exist.
     pub async fn update_topic(&self, config: TopicConfig) -> Result<TopicRecord, ServiceBusError> {
+        let now_ms = self.clock.now_millis();
         self.store
             .write(move |tx| -> Result<TopicRecord, ServiceBusError> {
                 let updated = tx
                     .execute(
-                        "UPDATE topics SET default_ttl_ms = ?2, dedup_window_ms = ?3 WHERE name = ?1",
+                        "UPDATE topics
+                         SET default_ttl_ms = ?2, dedup_window_ms = ?3,
+                             max_size_mb = ?4, auto_delete_on_idle_ms = ?5
+                         WHERE name = ?1",
                         params![
                             config.name.as_str(),
                             i64::try_from(config.default_ttl_ms).unwrap_or(i64::MAX),
                             i64::try_from(config.dedup_window_ms).unwrap_or(600_000),
+                            i64::try_from(config.max_size_mb.max(1)).unwrap_or(1024),
+                            config
+                                .auto_delete_on_idle_ms
+                                .and_then(|v| i64::try_from(v).ok()),
                         ],
                     )
                     .map_err(sql_err)?;
                 if updated == 0 {
                     return Err(ServiceBusError::EntityNotFound(config.name.to_string()));
                 }
-                load_topic_record(tx, config.name.as_str())?
+                load_topic_record(tx, config.name.as_str(), now_ms)?
                     .ok_or_else(|| ServiceBusError::EntityNotFound(config.name.to_string()))
             })
             .await
@@ -311,8 +335,9 @@ impl BrokerStore {
         &self,
         name: EntityName,
     ) -> Result<Option<TopicRecord>, ServiceBusError> {
+        let now_ms = self.clock.now_millis();
         self.store
-            .read(move |tx| load_topic_record(tx, name.as_str()))
+            .read(move |tx| load_topic_record(tx, name.as_str(), now_ms))
             .await
             .map_err(store_err)?
     }
@@ -327,6 +352,7 @@ impl BrokerStore {
         skip: usize,
         top: usize,
     ) -> Result<Vec<TopicRecord>, ServiceBusError> {
+        let now_ms = self.clock.now_millis();
         self.store
             .read(move |tx| -> Result<Vec<TopicRecord>, ServiceBusError> {
                 let mut stmt = tx
@@ -345,7 +371,7 @@ impl BrokerStore {
                     .map_err(sql_err)?;
                 let mut out = Vec::with_capacity(names.len());
                 for name in names {
-                    if let Some(rec) = load_topic_record(tx, &name)? {
+                    if let Some(rec) = load_topic_record(tx, &name, now_ms)? {
                         out.push(rec);
                     }
                 }
@@ -439,8 +465,9 @@ impl BrokerStore {
                         entity_path, topic, name, lock_duration_ms, max_delivery_count,
                         default_ttl_ms, dead_letter_on_expiration,
                         dead_letter_on_filter_exception, next_sequence_number, created_at_ms,
-                        forward_to, forward_dead_lettered_messages_to, requires_session
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12)",
+                        forward_to, forward_dead_lettered_messages_to, requires_session,
+                        auto_delete_on_idle_ms, accessed_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13, ?9)",
                     params![
                         entity_path.as_str(),
                         config.topic.as_str(),
@@ -457,6 +484,9 @@ impl BrokerStore {
                             .as_ref()
                             .map(EntityName::as_str),
                         i64::from(config.requires_session),
+                        config
+                            .auto_delete_on_idle_ms
+                            .and_then(|v| i64::try_from(v).ok()),
                     ],
                 )
                 .map_err(sql_err)?;
@@ -508,7 +538,8 @@ impl BrokerStore {
                              dead_letter_on_expiration = ?5,
                              dead_letter_on_filter_exception = ?6,
                              forward_to = ?7,
-                             forward_dead_lettered_messages_to = ?8
+                             forward_dead_lettered_messages_to = ?8,
+                             auto_delete_on_idle_ms = ?9
                          WHERE entity_path = ?1",
                         params![
                             entity_path.as_str(),
@@ -522,6 +553,9 @@ impl BrokerStore {
                                 .forward_dead_lettered_messages_to
                                 .as_ref()
                                 .map(EntityName::as_str),
+                            config
+                                .auto_delete_on_idle_ms
+                                .and_then(|v| i64::try_from(v).ok()),
                         ],
                     )
                     .map_err(sql_err)?;
@@ -924,13 +958,17 @@ fn load_queue_record(
         i64,
         i64,
         i64,
+        i64,
+        Option<i64>,
+        i64,
     );
     let row: Option<Row> = tx
         .query_row(
             "SELECT name, lock_duration_ms, max_delivery_count, default_ttl_ms,
                     dead_letter_on_expiration, created_at_ms,
                     forward_to, forward_dead_lettered_messages_to,
-                    requires_session, requires_duplicate_detection, dedup_window_ms
+                    requires_session, requires_duplicate_detection, dedup_window_ms,
+                    max_size_mb, auto_delete_on_idle_ms, accessed_at_ms
              FROM queues WHERE name = ?1",
             params![name],
             |r| {
@@ -946,6 +984,9 @@ fn load_queue_record(
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
                 ))
             },
         )
@@ -963,10 +1004,16 @@ fn load_queue_record(
         req_session,
         req_dedup,
         dedup_ms,
+        max_size_mb,
+        auto_delete_ms,
+        accessed_at_ms,
     )) = row
     else {
         return Ok(None);
     };
+    if crate::store_quotas::is_idle_expired(auto_delete_ms, created_at_ms, accessed_at_ms, now_ms) {
+        return Ok(None);
+    }
     let (counts, size_bytes) = load_counts_and_size(tx, &name_raw, now_ms)?;
     Ok(Some(QueueRecord {
         config: QueueConfig {
@@ -983,6 +1030,8 @@ fn load_queue_record(
                 .as_deref()
                 .map(EntityName::parse)
                 .transpose()?,
+            max_size_mb: u64::try_from(max_size_mb).unwrap_or(1024),
+            auto_delete_on_idle_ms: auto_delete_ms.and_then(|v| u64::try_from(v).ok()),
         },
         created_at_ms,
         counts,
@@ -993,20 +1042,47 @@ fn load_queue_record(
 fn load_topic_record(
     tx: &Transaction<'_>,
     name: &str,
+    now_ms: i64,
 ) -> Result<Option<TopicRecord>, ServiceBusError> {
-    let row: Option<(String, i64, i64, i64, i64)> = tx
+    type Row = (String, i64, i64, i64, i64, i64, Option<i64>, i64);
+    let row: Option<Row> = tx
         .query_row(
             "SELECT name, default_ttl_ms, created_at_ms,
-                    requires_duplicate_detection, dedup_window_ms
+                    requires_duplicate_detection, dedup_window_ms,
+                    max_size_mb, auto_delete_on_idle_ms, accessed_at_ms
              FROM topics WHERE name = ?1",
             params![name],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
         )
         .optional()
         .map_err(sql_err)?;
-    let Some((name_raw, ttl_ms, created_at_ms, req_dedup, dedup_ms)) = row else {
+    let Some((
+        name_raw,
+        ttl_ms,
+        created_at_ms,
+        req_dedup,
+        dedup_ms,
+        max_size_mb,
+        auto_delete_ms,
+        accessed_at_ms,
+    )) = row
+    else {
         return Ok(None);
     };
+    if crate::store_quotas::is_idle_expired(auto_delete_ms, created_at_ms, accessed_at_ms, now_ms) {
+        return Ok(None);
+    }
     let sub_count: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM subscriptions WHERE topic = ?1",
@@ -1030,6 +1106,8 @@ fn load_topic_record(
             default_ttl_ms: u64::try_from(ttl_ms).unwrap_or(14 * 86_400_000),
             requires_duplicate_detection: req_dedup != 0,
             dedup_window_ms: u64::try_from(dedup_ms).unwrap_or(600_000),
+            max_size_mb: u64::try_from(max_size_mb).unwrap_or(1024),
+            auto_delete_on_idle_ms: auto_delete_ms.and_then(|v| u64::try_from(v).ok()),
         },
         created_at_ms,
         subscription_count: u64::try_from(sub_count).unwrap_or(0),
@@ -1054,12 +1132,15 @@ fn load_subscription_record(
         Option<String>,
         Option<String>,
         i64,
+        Option<i64>,
+        i64,
     );
     let row: Option<Row> = tx
         .query_row(
             "SELECT topic, name, lock_duration_ms, max_delivery_count, default_ttl_ms,
                     dead_letter_on_expiration, dead_letter_on_filter_exception, created_at_ms,
-                    forward_to, forward_dead_lettered_messages_to, requires_session
+                    forward_to, forward_dead_lettered_messages_to, requires_session,
+                    auto_delete_on_idle_ms, accessed_at_ms
              FROM subscriptions WHERE entity_path = ?1",
             params![entity_path],
             |r| {
@@ -1075,6 +1156,8 @@ fn load_subscription_record(
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
                 ))
             },
         )
@@ -1092,10 +1175,15 @@ fn load_subscription_record(
         forward_to,
         forward_dlq,
         req_session,
+        auto_delete_ms,
+        accessed_at_ms,
     )) = row
     else {
         return Ok(None);
     };
+    if crate::store_quotas::is_idle_expired(auto_delete_ms, created_at_ms, accessed_at_ms, now_ms) {
+        return Ok(None);
+    }
     let (counts, _) = load_counts_and_size(tx, entity_path, now_ms)?;
     Ok(Some(SubscriptionRecord {
         config: SubscriptionConfig {
@@ -1112,6 +1200,7 @@ fn load_subscription_record(
                 .as_deref()
                 .map(EntityName::parse)
                 .transpose()?,
+            auto_delete_on_idle_ms: auto_delete_ms.and_then(|v| u64::try_from(v).ok()),
         },
         created_at_ms,
         counts,
