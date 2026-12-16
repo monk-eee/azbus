@@ -16,6 +16,9 @@ pub const DEFAULT_MAX_DELIVERY_COUNT: u32 = 10;
 /// Default message time-to-live (14 days).
 pub const DEFAULT_MESSAGE_TTL_MS: u64 = 14 * 24 * 60 * 60 * 1_000;
 
+/// Default duplicate detection history window (10 minutes).
+pub const DEFAULT_DEDUP_WINDOW_MS: u64 = 10 * 60 * 1_000;
+
 /// A validated Service Bus queue or topic path segment(s).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EntityName(String);
@@ -285,6 +288,8 @@ pub fn subscription_storage_path(topic: &EntityName, subscription: &EntityName) 
 pub struct TopicConfig {
     pub name: EntityName,
     pub default_ttl_ms: u64,
+    pub requires_duplicate_detection: bool,
+    pub dedup_window_ms: u64,
 }
 
 impl TopicConfig {
@@ -292,6 +297,8 @@ impl TopicConfig {
         Self {
             name,
             default_ttl_ms: DEFAULT_MESSAGE_TTL_MS,
+            requires_duplicate_detection: false,
+            dedup_window_ms: DEFAULT_DEDUP_WINDOW_MS,
         }
     }
 }
@@ -306,6 +313,7 @@ pub struct SubscriptionConfig {
     pub default_ttl_ms: u64,
     pub dead_letter_on_expiration: bool,
     pub dead_letter_on_filter_exception: bool,
+    pub requires_session: bool,
     pub forward_to: Option<EntityName>,
     pub forward_dead_lettered_messages_to: Option<EntityName>,
 }
@@ -320,6 +328,7 @@ impl SubscriptionConfig {
             default_ttl_ms: DEFAULT_MESSAGE_TTL_MS,
             dead_letter_on_expiration: false,
             dead_letter_on_filter_exception: true,
+            requires_session: false,
             forward_to: None,
             forward_dead_lettered_messages_to: None,
         }
@@ -382,6 +391,9 @@ pub struct QueueConfig {
     pub max_delivery_count: u32,
     pub default_ttl_ms: u64,
     pub dead_letter_on_expiration: bool,
+    pub requires_session: bool,
+    pub requires_duplicate_detection: bool,
+    pub dedup_window_ms: u64,
     pub forward_to: Option<EntityName>,
     pub forward_dead_lettered_messages_to: Option<EntityName>,
 }
@@ -395,6 +407,9 @@ impl QueueConfig {
             max_delivery_count: DEFAULT_MAX_DELIVERY_COUNT,
             default_ttl_ms: DEFAULT_MESSAGE_TTL_MS,
             dead_letter_on_expiration: false,
+            requires_session: false,
+            requires_duplicate_detection: false,
+            dedup_window_ms: DEFAULT_DEDUP_WINDOW_MS,
             forward_to: None,
             forward_dead_lettered_messages_to: None,
         }
@@ -465,6 +480,8 @@ pub enum ServiceBusError {
     EntityNotFound(String),
     MessageNotFound(SequenceNumber),
     MessageLockLost(String),
+    SessionCannotBeLocked(String),
+    SessionLockLost(String),
     Unauthorized(String),
     InvalidArgument(String),
     Storage(String),
@@ -478,6 +495,8 @@ impl ServiceBusError {
             Self::EntityNotFound(_) => "amqp:not-found",
             Self::MessageNotFound(_) => "com.microsoft:message-not-found",
             Self::MessageLockLost(_) => "com.microsoft:message-lock-lost",
+            Self::SessionCannotBeLocked(_) => "com.microsoft:session-cannot-be-locked",
+            Self::SessionLockLost(_) => "com.microsoft:session-lock-lost",
             Self::Unauthorized(_) => "amqp:unauthorized-access",
             Self::Storage(_) => "amqp:internal-error",
         }
@@ -493,6 +512,8 @@ impl fmt::Display for ServiceBusError {
                 write!(f, "message with sequence number {} was not found", seq.0)
             }
             Self::MessageLockLost(token) => write!(f, "lock lost for token `{token}`"),
+            Self::SessionCannotBeLocked(reason) => write!(f, "session cannot be locked: {reason}"),
+            Self::SessionLockLost(sid) => write!(f, "session lock lost for `{sid}`"),
             Self::Unauthorized(reason) => write!(f, "unauthorized: {reason}"),
             Self::InvalidArgument(reason) => write!(f, "invalid argument: {reason}"),
             Self::Storage(reason) => write!(f, "storage failure: {reason}"),

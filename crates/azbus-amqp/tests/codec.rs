@@ -79,6 +79,7 @@ fn all_transport_performatives_roundtrip() {
             target: Some(Terminus::with_address("orders")),
             initial_delivery_count: Some(0),
             max_message_size: Some(262_144),
+            properties: Vec::new(),
         }),
         Performative::Flow(Flow {
             next_incoming_id: Some(1),

@@ -19,12 +19,16 @@ impl BrokerStore {
         self.store
             .write(move |tx| -> Result<(), ServiceBusError> {
                 tx.execute(
-                    "INSERT OR IGNORE INTO topics (name, default_ttl_ms, created_at_ms)
-                     VALUES (?1, ?2, ?3)",
+                    "INSERT OR IGNORE INTO topics (
+                        name, default_ttl_ms, created_at_ms,
+                        requires_duplicate_detection, dedup_window_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![
                         config.name.as_str(),
                         i64::try_from(config.default_ttl_ms).unwrap_or(i64::MAX),
                         now_ms,
+                        i64::from(config.requires_duplicate_detection),
+                        i64::try_from(config.dedup_window_ms).unwrap_or(600_000),
                     ],
                 )
                 .map_err(sql_err)?;
@@ -87,8 +91,8 @@ impl BrokerStore {
                             entity_path, topic, name, lock_duration_ms, max_delivery_count,
                             default_ttl_ms, dead_letter_on_expiration,
                             dead_letter_on_filter_exception, next_sequence_number, created_at_ms,
-                            forward_to, forward_dead_lettered_messages_to
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11)",
+                            forward_to, forward_dead_lettered_messages_to, requires_session
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12)",
                         params![
                             entity_path.as_str(),
                             config.topic.as_str(),
@@ -104,6 +108,7 @@ impl BrokerStore {
                                 .forward_dead_lettered_messages_to
                                 .as_ref()
                                 .map(EntityName::as_str),
+                            i64::from(config.requires_session),
                         ],
                     )
                     .map_err(sql_err)?;
@@ -353,17 +358,38 @@ pub(crate) fn publish_to_topic_tx(
     now_ms: i64,
     hops_remaining: u8,
 ) -> Result<Vec<SequenceNumber>, ServiceBusError> {
-    let topic_ttl: Option<i64> = tx
+    let topic_meta: Option<(i64, bool, i64)> = tx
         .query_row(
-            "SELECT default_ttl_ms FROM topics WHERE name = ?1",
+            "SELECT default_ttl_ms, requires_duplicate_detection, dedup_window_ms
+             FROM topics WHERE name = ?1",
             params![topic],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
         )
         .optional()
         .map_err(sql_err)?;
-    let Some(topic_default_ttl) = topic_ttl else {
+    let Some((topic_default_ttl, requires_dedup, dedup_window_ms)) = topic_meta else {
         return Err(ServiceBusError::EntityNotFound(topic.to_owned()));
     };
+
+    let mut filtered_messages = Vec::with_capacity(messages.len());
+    for msg in messages {
+        if requires_dedup
+            && crate::store_sessions::is_duplicate_tx(
+                tx,
+                topic,
+                msg.message_id.as_deref(),
+                now_ms,
+                dedup_window_ms,
+            )?
+        {
+            continue;
+        }
+        filtered_messages.push(msg);
+    }
+    if filtered_messages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let messages = filtered_messages;
 
     let mut sub_stmt = tx
         .prepare(
@@ -425,7 +451,7 @@ pub(crate) fn publish_to_topic_tx(
         drop(rule_stmt);
 
         let effective_default_ttl = sub_ttl.min(topic_default_ttl);
-        for msg in messages {
+        for &msg in &messages {
             let mut delivered: Option<NewMessage> = None;
             let mut filter_error: Option<String> = None;
             for rule in &rules {

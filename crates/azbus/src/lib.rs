@@ -10,6 +10,7 @@ pub mod seed;
 pub mod sql_filter;
 pub mod store;
 pub mod store_forward;
+pub mod store_sessions;
 pub mod store_topics;
 pub mod wire;
 
