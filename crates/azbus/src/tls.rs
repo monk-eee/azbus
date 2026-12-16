@@ -47,7 +47,11 @@ pub fn prepare_tls(
         }
         None => {
             let tmp = TempDir::new().into_app_err("failed to create ephemeral TLS directory")?;
-            (tmp.path().to_path_buf(), Some(tmp))
+            // Canonicalize so OS temp roots behind a symlink (e.g. macOS `/var` -> `/private/var`)
+            // satisfy `azuniverse-tls`'s strict non-symlink directory check.
+            let canonical = std::fs::canonicalize(tmp.path())
+                .into_app_err("failed to canonicalize ephemeral TLS directory")?;
+            (canonical, Some(tmp))
         }
     };
 
