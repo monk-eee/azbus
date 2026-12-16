@@ -4,8 +4,8 @@ use ohno::{AppError, IntoAppError as _};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
-/// Embedded canonical conformance manifest (`specs/conformance/servicebus.json`).
-pub const CONFORMANCE_JSON: &str = include_str!("../../../specs/conformance/servicebus.json");
+/// Embedded canonical conformance manifest (`crates/azbus/conformance/servicebus.json`).
+pub const CONFORMANCE_JSON: &str = include_str!("../conformance/servicebus.json");
 
 /// Conformance classification defined in `docs/specs/azbus.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

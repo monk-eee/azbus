@@ -14,8 +14,8 @@ Number records consecutively from 0001, with no gaps or duplicate numbers. Keep 
 | [ADR-0002: Build Azbus as two crates (`azbus-amqp` and `azbus`) on Azuniverse](0002-two-crate-architecture.md) | Accepted |
 | [ADR-0003: Own a sans-I/O pure-Rust AMQP 1.0 codec and transport engine](0003-sans-io-amqp-engine.md) | Accepted |
 | [ADR-0004: Build Azbus on Microsoft Oxidizer and `arty` via `azuniverse-runtime`](0004-oxidizer-and-arty-runtime.md) | Accepted |
-| [ADR-0005: Dual authentication with SAS tokens, CBS, and Entra ID](0005-dual-auth-cbs-sas-entra.md) | Proposed |
+| [ADR-0005: Dual authentication with SAS tokens, CBS, and Entra ID](0005-dual-auth-cbs-sas-entra.md) | Accepted |
 | [ADR-0006: Reserve the 10040 port block and support `UseDevelopmentEmulator=true`](0006-port-block-and-sdk-modes.md) | Accepted |
-| [ADR-0007: SQLite WAL broker persistence, deterministic timers, sessions, and transactions](0007-sqlite-broker-persistence.md) | Proposed |
-| [ADR-0008: AtomPub Administration REST, SQL-92 filter engine, and operation-level conformance](0008-atompub-filters-and-conformance.md) | Proposed |
+| [ADR-0007: SQLite WAL broker persistence, deterministic timers, sessions, and transactions](0007-sqlite-broker-persistence.md) | Accepted |
+| [ADR-0008: AtomPub Administration REST, SQL-92 filter engine, and operation-level conformance](0008-atompub-filters-and-conformance.md) | Accepted |
 | [ADR-0009: Sanitized AMQP 1.0 wire cassettes and offline SDK replay](0009-amqp-wire-cassettes.md) | Accepted |
