@@ -20,6 +20,11 @@ pub const DESC_RELEASED: u64 = 0x26;
 pub const DESC_MODIFIED: u64 = 0x27;
 pub const DESC_SOURCE: u64 = 0x28;
 pub const DESC_TARGET: u64 = 0x29;
+pub const DESC_COORDINATOR: u64 = 0x30;
+pub const DESC_DECLARE: u64 = 0x31;
+pub const DESC_DISCHARGE: u64 = 0x32;
+pub const DESC_DECLARED: u64 = 0x33;
+pub const DESC_TRANSACTIONAL_STATE: u64 = 0x34;
 
 /// AMQP link role (false = sender, true = receiver).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +171,7 @@ impl Terminus {
     }
 }
 
-/// AMQP Part 3 delivery state / outcome.
+/// AMQP Part 3 & Part 4 delivery state / outcome.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DeliveryState {
     Accepted,
@@ -179,6 +184,52 @@ pub enum DeliveryState {
         undeliverable_here: bool,
         message_annotations: Vec<(Value, Value)>,
     },
+    /// AMQP Part 4 `declared` (`0x33`) outcome returning a newly allocated `txn-id`.
+    Declared {
+        txn_id: Vec<u8>,
+    },
+    /// AMQP Part 4 `transactional-state` (`0x34`) associating a delivery with `txn-id`.
+    Transactional {
+        txn_id: Vec<u8>,
+        outcome: Option<Box<DeliveryState>>,
+    },
+}
+
+/// Decoded AMQP Part 4 coordinator message command (`Declare` `0x31` or `Discharge` `0x32`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransactionCommand {
+    Declare,
+    Discharge { txn_id: Vec<u8>, fail: bool },
+}
+
+impl TransactionCommand {
+    /// Decodes a `Declare` or `Discharge` described value from a coordinator message body.
+    pub fn from_value(val: &Value) -> Option<Self> {
+        let Value::Described(desc, inner) = val else {
+            return None;
+        };
+        let fields = inner.as_list().unwrap_or(&[]);
+        match desc.as_ref() {
+            Descriptor::Code(DESC_DECLARE) => Some(Self::Declare),
+            Descriptor::Code(DESC_DISCHARGE) => {
+                let txn_id = fields.first()?.as_bytes()?.to_vec();
+                let fail = fields.get(1).and_then(Value::as_bool).unwrap_or(false);
+                Some(Self::Discharge { txn_id, fail })
+            }
+            _ => None,
+        }
+    }
+
+    /// Encodes the command as a described AMQP value for tests/clients.
+    pub fn to_value(&self) -> Value {
+        match self {
+            Self::Declare => Value::described_list(DESC_DECLARE, Vec::new()),
+            Self::Discharge { txn_id, fail } => Value::described_list(
+                DESC_DISCHARGE,
+                vec![Value::Binary(txn_id.clone()), Value::Bool(*fail)],
+            ),
+        }
+    }
 }
 
 impl DeliveryState {
@@ -204,6 +255,16 @@ impl DeliveryState {
                 }
                 Value::described_list(DESC_MODIFIED, fields)
             }
+            Self::Declared { txn_id } => {
+                Value::described_list(DESC_DECLARED, vec![Value::Binary(txn_id.clone())])
+            }
+            Self::Transactional { txn_id, outcome } => Value::described_list(
+                DESC_TRANSACTIONAL_STATE,
+                vec![
+                    Value::Binary(txn_id.clone()),
+                    outcome.as_ref().map_or(Value::Null, |o| o.to_value()),
+                ],
+            ),
         }
     }
 
@@ -226,6 +287,13 @@ impl DeliveryState {
                     .and_then(Value::as_map)
                     .map(<[(Value, Value)]>::to_vec)
                     .unwrap_or_default(),
+            }),
+            Descriptor::Code(DESC_DECLARED) => Some(Self::Declared {
+                txn_id: fields.first()?.as_bytes()?.to_vec(),
+            }),
+            Descriptor::Code(DESC_TRANSACTIONAL_STATE) => Some(Self::Transactional {
+                txn_id: fields.first()?.as_bytes()?.to_vec(),
+                outcome: fields.get(1).and_then(Self::from_value).map(Box::new),
             }),
             _ => None,
         }
@@ -273,6 +341,7 @@ pub struct Attach {
     pub rcv_settle_mode: Option<u8>,
     pub source: Option<Terminus>,
     pub target: Option<Terminus>,
+    pub is_coordinator: bool,
     pub initial_delivery_count: Option<u32>,
     pub max_message_size: Option<u64>,
     pub properties: Vec<(Value, Value)>,
@@ -300,6 +369,7 @@ pub struct Transfer {
     pub message_format: u32,
     pub settled: bool,
     pub more: bool,
+    pub state: Option<DeliveryState>,
     pub payload: Vec<u8>,
 }
 
@@ -363,10 +433,14 @@ impl Performative {
                         .source
                         .as_ref()
                         .map_or(Value::Null, |s| s.to_value(DESC_SOURCE)),
-                    attach
-                        .target
-                        .as_ref()
-                        .map_or(Value::Null, |t| t.to_value(DESC_TARGET)),
+                    if attach.is_coordinator {
+                        Value::described_list(DESC_COORDINATOR, Vec::new())
+                    } else {
+                        attach
+                            .target
+                            .as_ref()
+                            .map_or(Value::Null, |t| t.to_value(DESC_TARGET))
+                    },
                     Value::Null, // unsettled
                     Value::Null, // incomplete-unsettled
                     attach
@@ -401,19 +475,21 @@ impl Performative {
                 encode_value(&value, &mut out);
             }
             Self::Transfer(tx) => {
-                let value = Value::described_list(
-                    DESC_TRANSFER,
-                    vec![
-                        Value::Uint(tx.handle),
-                        tx.delivery_id.map_or(Value::Null, Value::Uint),
-                        tx.delivery_tag
-                            .as_ref()
-                            .map_or(Value::Null, |t| Value::Binary(t.clone())),
-                        Value::Uint(tx.message_format),
-                        Value::Bool(tx.settled),
-                        Value::Bool(tx.more),
-                    ],
-                );
+                let mut fields = vec![
+                    Value::Uint(tx.handle),
+                    tx.delivery_id.map_or(Value::Null, Value::Uint),
+                    tx.delivery_tag
+                        .as_ref()
+                        .map_or(Value::Null, |t| Value::Binary(t.clone())),
+                    Value::Uint(tx.message_format),
+                    Value::Bool(tx.settled),
+                    Value::Bool(tx.more),
+                ];
+                if let Some(state) = &tx.state {
+                    fields.push(Value::Null); // 6: rcv-settle-mode
+                    fields.push(state.to_value()); // 7: state
+                }
+                let value = Value::described_list(DESC_TRANSFER, fields);
                 encode_value(&value, &mut out);
                 out.extend_from_slice(&tx.payload);
             }
@@ -507,6 +583,10 @@ impl Performative {
                     Role::from_bool(fields.get(2).and_then(Value::as_bool).ok_or_else(|| {
                         AmqpError::InvalidPerformative("Attach missing role".to_owned())
                     })?);
+                let is_coordinator = matches!(
+                    fields.get(6),
+                    Some(Value::Described(d, _)) if matches!(d.as_ref(), Descriptor::Code(DESC_COORDINATOR))
+                );
                 Ok(Self::Attach(Attach {
                     name,
                     handle,
@@ -519,6 +599,7 @@ impl Performative {
                     target: fields
                         .get(6)
                         .and_then(|v| Terminus::from_value(v, DESC_TARGET)),
+                    is_coordinator,
                     initial_delivery_count: fields.get(9).and_then(Value::as_u32),
                     max_message_size: fields.get(10).and_then(Value::as_u64),
                     properties: fields
@@ -551,6 +632,7 @@ impl Performative {
                     message_format: fields.get(3).and_then(Value::as_u32).unwrap_or(0),
                     settled: fields.get(4).and_then(Value::as_bool).unwrap_or(false),
                     more: fields.get(5).and_then(Value::as_bool).unwrap_or(false),
+                    state: fields.get(7).and_then(DeliveryState::from_value),
                     payload: trailing.to_vec(),
                 }))
             }

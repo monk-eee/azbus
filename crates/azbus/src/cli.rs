@@ -53,7 +53,7 @@ struct ServeCmd {
     /// AMQP 1.0 TCP listener port (0 picks an ephemeral port).
     #[arg(long, default_value_t = DEFAULT_AMQP_PORT)]
     amqp_port: u16,
-    /// HTTP/AtomPub/WebSockets listener port (reserved for v0.4.0 AtomPub/WS).
+    /// HTTP/AtomPub Administration REST and HTTP Data Plane listener port (0 picks an ephemeral port).
     #[arg(long, default_value_t = DEFAULT_HTTP_PORT)]
     http_port: u16,
     /// Pre-create one or more queues at startup (repeatable).

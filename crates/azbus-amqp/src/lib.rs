@@ -15,7 +15,7 @@ pub use message::{
 };
 pub use performative::{
     Attach, Begin, DeliveryState, Detach, Disposition, ErrorCondition, Flow, Open, Performative,
-    Role, Terminus, Transfer,
+    Role, Terminus, TransactionCommand, Transfer,
 };
 pub use sasl::{SaslCode, SaslFrame};
 pub use types::{Descriptor, Value, decode_value, encode_value};

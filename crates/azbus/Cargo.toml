@@ -20,6 +20,7 @@ azuniverse-clock = { workspace = true }
 azuniverse-runtime = { workspace = true }
 azuniverse-seed = { workspace = true }
 azuniverse-store = { workspace = true }
+axum = { workspace = true }
 clap = { workspace = true }
 ohno = { workspace = true }
 serde = { workspace = true }
