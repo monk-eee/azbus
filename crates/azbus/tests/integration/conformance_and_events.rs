@@ -107,6 +107,8 @@ fn events_endpoint_receives_service_bus_event_grid_notifications() {
             auth: AuthOptions::default(),
             import_ms_config: None,
             events_endpoint: Some(format!("http://{webhook_addr}/events")),
+            host_admin_url: None,
+            shutdown_on_stdin_eof: false,
         };
         let server = start_server(&opts, Arc::new(SystemClock))
             .await

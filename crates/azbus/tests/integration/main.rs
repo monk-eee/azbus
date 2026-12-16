@@ -8,6 +8,7 @@ mod atompub_and_http;
 mod auth_and_ms_config;
 mod autoforward;
 mod conformance_and_events;
+mod host_registration;
 mod quotas_and_autodelete;
 mod sessions_and_dedup;
 mod store_lifecycle;

@@ -115,6 +115,9 @@ struct ServeCmd {
     /// Opt-in Event Grid HTTP/HTTPS webhook endpoint for Service Bus broker notifications.
     #[arg(long, value_name = "URL")]
     events_endpoint: Option<String>,
+    /// Gracefully stop when standard input closes (used by `azuniverse up --with azbus`).
+    #[arg(long)]
+    shutdown_on_stdin_eof: bool,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy)]
@@ -226,6 +229,10 @@ fn run() -> Result<(), AppError> {
                 extra_issuers: Vec::new(),
             };
 
+            let host_admin_url = std::env::var(crate::host_reg::ADMIN_URL_ENV)
+                .ok()
+                .filter(|v| !v.trim().is_empty());
+
             let boot =
                 BootOptions::new("azbus").with_seismograph_monitor(runtime_cfg.seismograph_monitor);
             let options = ServerOptions {
@@ -239,6 +246,8 @@ fn run() -> Result<(), AppError> {
                 auth,
                 import_ms_config: args.import_ms_config,
                 events_endpoint: args.events_endpoint,
+                host_admin_url,
+                shutdown_on_stdin_eof: args.shutdown_on_stdin_eof,
             };
             block_on_with(&boot, move |_| async move { run_serve(options).await })?
         }
