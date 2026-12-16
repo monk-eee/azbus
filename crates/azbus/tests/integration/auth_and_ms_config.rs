@@ -112,6 +112,8 @@ fn server_opts(auth: AuthOptions, queues: Vec<EntityName>) -> ServerOptions {
         auth,
         import_ms_config: None,
         events_endpoint: None,
+        host_admin_url: None,
+        shutdown_on_stdin_eof: false,
     }
 }
 

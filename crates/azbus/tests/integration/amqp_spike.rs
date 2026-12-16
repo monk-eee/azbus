@@ -67,6 +67,8 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             auth: azbus::auth::AuthOptions::default(),
             import_ms_config: None,
             events_endpoint: None,
+            host_admin_url: None,
+            shutdown_on_stdin_eof: false,
         };
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let server = start_server(&options, clock).await.expect("start server");

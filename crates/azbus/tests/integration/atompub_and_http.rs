@@ -90,6 +90,8 @@ fn test_server_options() -> ServerOptions {
         auth: azbus::auth::AuthOptions::default(),
         import_ms_config: None,
         events_endpoint: None,
+        host_admin_url: None,
+        shutdown_on_stdin_eof: false,
     }
 }
 

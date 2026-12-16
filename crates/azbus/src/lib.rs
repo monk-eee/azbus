@@ -10,6 +10,7 @@ pub mod cli;
 pub mod conformance;
 pub mod events;
 pub mod filter;
+pub mod host_reg;
 pub mod http_server;
 pub mod management;
 pub mod ms_config;
@@ -29,6 +30,7 @@ pub mod ws_amqp;
 use crate::amqp_conn::{BrokerState, serve_connection};
 use crate::auth::{AuthContext, AuthOptions};
 use crate::cassette::CassetteRecorder;
+use crate::host_reg::HostRegistration;
 use crate::http_server::{HttpState, build_http_router};
 use crate::store::BrokerStore;
 use crate::tls::{TlsBundle, TlsListener, accept_amqp_tls, prepare_tls};
@@ -65,6 +67,10 @@ pub struct ServerOptions {
     pub auth: AuthOptions,
     pub import_ms_config: Option<PathBuf>,
     pub events_endpoint: Option<String>,
+    /// Optional supervising `azuniverse` host admin URL (`AZUNIVERSE_ADMIN_URL`).
+    pub host_admin_url: Option<String>,
+    /// Shut down cleanly when standard input reaches EOF (used by `azuniverse up --with azbus`).
+    pub shutdown_on_stdin_eof: bool,
 }
 
 /// Running Azbus listeners (used by both `azbus serve` and integration tests).
@@ -78,6 +84,7 @@ pub struct RunningServer {
     pub auth: AuthContext,
     pub broker: BrokerState,
     pub shutdown: Shutdown,
+    host_reg: Option<HostRegistration>,
     amqp_task: exec::JoinHandle<()>,
     http_task: exec::JoinHandle<()>,
     admin_task: exec::JoinHandle<Result<(), std::io::Error>>,
@@ -85,8 +92,11 @@ pub struct RunningServer {
 }
 
 impl RunningServer {
-    /// Triggers graceful shutdown and awaits listener tasks.
+    /// Triggers graceful shutdown, deregisters from any supervising host, and awaits listener tasks.
     pub async fn stop(self) {
+        if let Some(reg) = &self.host_reg {
+            reg.deregister().await;
+        }
         self.shutdown.trigger();
         let _ = self.amqp_task.await;
         let _ = self.http_task.await;
@@ -315,6 +325,12 @@ pub async fn start_server(
     });
 
     readiness.set_ready(true);
+    let host_reg = match &options.host_admin_url {
+        Some(url) => {
+            HostRegistration::register(url, admin_addr, http_addr, amqp_addr, is_tls).await
+        }
+        None => None,
+    };
     info!(%amqp_addr, %http_addr, %admin_addr, is_tls, "Azbus listening");
 
     Ok(RunningServer {
@@ -327,6 +343,7 @@ pub async fn start_server(
         auth,
         broker,
         shutdown,
+        host_reg,
         amqp_task,
         http_task,
         admin_task,
@@ -334,12 +351,13 @@ pub async fn start_server(
     })
 }
 
-/// Runs `azbus serve` until SIGINT/SIGTERM triggers graceful shutdown.
+/// Runs `azbus serve` until SIGINT/SIGTERM (or stdin EOF when enabled) triggers graceful shutdown.
 ///
 /// # Errors
 ///
 /// Returns [`AppError`] on startup or runtime failure.
 pub async fn run_serve(options: ServerOptions) -> Result<(), AppError> {
+    let shutdown_on_stdin_eof = options.shutdown_on_stdin_eof;
     let clock: Arc<dyn Clock> = match options.runtime.test_clock.to_clock() {
         Some(test_clock) => Arc::new(test_clock),
         None => Arc::new(SystemClock),
@@ -365,7 +383,7 @@ pub async fn run_serve(options: ServerOptions) -> Result<(), AppError> {
         "Connection string: Endpoint=sb://{};SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;",
         server.amqp_addr
     );
-    let _ = shutdown_on_signal(server.shutdown.clone(), false).await;
+    let _ = shutdown_on_signal(server.shutdown.clone(), shutdown_on_stdin_eof).await;
     server.stop().await;
     Ok(())
 }
