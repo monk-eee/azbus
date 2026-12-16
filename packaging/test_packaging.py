@@ -78,6 +78,7 @@ class PackagingTests(unittest.TestCase):
             parsed = homebrew.parse_checksums(sums)
             formula = homebrew.render_formula(ver, parsed, "monk-eee/azbus")
             self.assertIn("class Azbus < Formula", formula)
+            self.assertNotIn("  version ", formula)
             self.assertIn('bin.install "azbus"', formula)
             self.assertIn('license any_of: ["MIT", "Apache-2.0"]', formula)
             self.assertIn(f"azbus-{ver}-aarch64-apple-darwin.tar.gz", formula)

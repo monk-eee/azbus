@@ -1,6 +1,6 @@
 [package]
 name = "azbus"
-description = "Local Azure Service Bus emulator CLI, broker store, filters, and AMQP 1.0 server built on Azuniverse and arty"
+description = "Local Azure Service Bus emulator (AMQP 1.0, AtomPub, SQL-92, sessions)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

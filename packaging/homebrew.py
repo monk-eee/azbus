@@ -121,6 +121,10 @@ def render_formula(
     ver = parse_version(release_version, root=root)
     repo = validate_repo(repository)
     description, license_expr = load_package_metadata(root=root)
+    if len(description) > 80:
+        raise ValueError(
+            f"Homebrew formula description exceeds 80 characters ({len(description)}): {description!r}"
+        )
     license_line = format_homebrew_license(license_expr)
 
     by_platform: dict[tuple[str, str], tuple[str, str]] = {}
@@ -143,7 +147,6 @@ def render_formula(
         "class Azbus < Formula",
         f"  desc {ruby_string(description)}",
         f"  homepage {ruby_string(f'https://github.com/{repo}')}",
-        f"  version {ruby_string(ver)}",
         f"  {license_line}",
         "",
     ]

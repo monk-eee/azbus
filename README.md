@@ -23,7 +23,14 @@ The two-crate Rust workspace (`azbus-amqp` and `azbus`) runs on published `azuni
 
 ## Quick start
 
-Run an in-memory Service Bus broker on the Azuniverse `10040` port block:
+Install via Homebrew (macOS & Linux):
+
+```sh
+brew install monk-eee/tap/azbus
+azbus serve --in-memory --queue orders
+```
+
+Or run from source on the Azuniverse `10040` port block:
 
 ```sh
 cargo run --locked -p azbus --bin azbus -- serve --in-memory --queue orders
