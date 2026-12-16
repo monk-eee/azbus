@@ -1,5 +1,6 @@
 //! `azbus` command-line interface built directly on `azuniverse-runtime`.
 
+use crate::auth::{AuthMode, AuthOptions, AuthzMode, SasRule};
 use crate::store::BROKER_SCHEMA;
 use crate::wire::EntityName;
 use crate::{DEFAULT_ADMIN_PORT, DEFAULT_AMQP_PORT, DEFAULT_HTTP_PORT, ServerOptions, run_serve};
@@ -8,7 +9,7 @@ use azuniverse_runtime::{
     RuntimeArgs, RuntimeDefaults, admin_get, init_logging, validate_bind_safety,
 };
 use azuniverse_store::{DiskLayout, inspect, require_directory};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use ohno::{AppError, IntoAppError as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -80,6 +81,64 @@ struct ServeCmd {
     /// Password for `--tls-pfx` (only valid with `--tls-pfx`).
     #[arg(long, value_name = "PASSWORD")]
     tls_pfx_password: Option<String>,
+    /// Authentication mode (`off`, `sas`, `basic`, or `jwks`).
+    #[arg(long, value_enum, default_value_t = CliAuthMode::Off)]
+    auth: CliAuthMode,
+    /// Role-based authorization mode (`off` or `roles`).
+    #[arg(long, value_enum, default_value_t = CliAuthzMode::Off)]
+    authz: CliAuthzMode,
+    /// Default SAS root-manage key name (`skn`).
+    #[arg(long, default_value = "RootManageSharedAccessKey")]
+    sas_key_name: String,
+    /// Default SAS root-manage signing key.
+    #[arg(long, default_value = "SAS_KEY_VALUE")]
+    sas_key: String,
+    /// Serve local OpenID/JWKS and experimental App Service Managed Identity endpoint on port 10041.
+    #[arg(long)]
+    managed_identity: bool,
+    /// Expected `X-IDENTITY-HEADER` secret for `--managed-identity`.
+    #[arg(long, value_name = "SECRET")]
+    managed_identity_secret: Option<String>,
+    /// Role(s) stamped onto local managed-identity tokens (repeatable).
+    #[arg(long = "managed-identity-role", value_name = "ROLE")]
+    managed_identity_roles: Vec<String>,
+    /// Import a Microsoft Azure Service Bus Emulator `Config.json` topology file at startup.
+    #[arg(long, value_name = "PATH")]
+    import_ms_config: Option<PathBuf>,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum CliAuthMode {
+    Off,
+    Sas,
+    Basic,
+    Jwks,
+}
+
+impl From<CliAuthMode> for AuthMode {
+    fn from(v: CliAuthMode) -> Self {
+        match v {
+            CliAuthMode::Off => Self::Off,
+            CliAuthMode::Sas => Self::Sas,
+            CliAuthMode::Basic => Self::Basic,
+            CliAuthMode::Jwks => Self::Jwks,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum CliAuthzMode {
+    Off,
+    Roles,
+}
+
+impl From<CliAuthzMode> for AuthzMode {
+    fn from(v: CliAuthzMode) -> Self {
+        match v {
+            CliAuthzMode::Off => Self::Off,
+            CliAuthzMode::Roles => Self::Roles,
+        }
+    }
 }
 
 #[derive(Args, Debug)]
@@ -142,6 +201,21 @@ fn run() -> Result<(), AppError> {
             )
             .into_app_err("invalid TLS configuration")?;
 
+            let mi_roles = if args.managed_identity_roles.is_empty() {
+                vec!["Azure Service Bus Data Owner".to_owned()]
+            } else {
+                args.managed_identity_roles
+            };
+            let auth = AuthOptions {
+                mode: args.auth.into(),
+                authz: args.authz.into(),
+                sas_rules: vec![SasRule::root_manage(args.sas_key_name, args.sas_key)],
+                managed_identity: args.managed_identity,
+                managed_identity_secret: args.managed_identity_secret,
+                managed_identity_roles: mi_roles,
+                extra_issuers: Vec::new(),
+            };
+
             let boot =
                 BootOptions::new("azbus").with_seismograph_monitor(runtime_cfg.seismograph_monitor);
             let options = ServerOptions {
@@ -152,6 +226,8 @@ fn run() -> Result<(), AppError> {
                 record_dir: args.record_dir,
                 record_sdk: args.record_sdk,
                 tls,
+                auth,
+                import_ms_config: args.import_ms_config,
             };
             block_on_with(&boot, move |_| async move { run_serve(options).await })?
         }

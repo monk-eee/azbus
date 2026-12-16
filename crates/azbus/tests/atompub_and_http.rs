@@ -89,6 +89,8 @@ fn test_server_options() -> ServerOptions {
         record_dir: None,
         record_sdk: None,
         tls: None,
+        auth: azbus::auth::AuthOptions::default(),
+        import_ms_config: None,
     }
 }
 

@@ -21,14 +21,17 @@ azbus-amqp = { version = "=0.1.0", path = "crates/azbus-amqp" }
 
 # Published Azuniverse platform crates (exact pins; never git dependencies).
 azuniverse-clock = { version = "=0.2.1", default-features = false }
+azuniverse-identity = { version = "=0.2.1" }
 azuniverse-runtime = { version = "=0.2.1" }
 azuniverse-seed = { version = "=0.2.1", default-features = false }
 azuniverse-store = { version = "=0.2.1" }
 azuniverse-tls = { version = "=0.2.1" }
 
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
+base64 = "0.23"
 clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 ohno = { version = "0.5", default-features = false, features = ["app-err"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

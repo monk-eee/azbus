@@ -17,13 +17,16 @@ path = "src/main.rs"
 [dependencies]
 azbus-amqp = { workspace = true }
 azuniverse-clock = { workspace = true }
+azuniverse-identity = { workspace = true }
 azuniverse-runtime = { workspace = true }
 azuniverse-seed = { workspace = true }
 azuniverse-store = { workspace = true }
 azuniverse-tls = { workspace = true }
 axum = { workspace = true }
+base64 = { workspace = true }
 clap = { workspace = true }
 ohno = { workspace = true }
+ring = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
