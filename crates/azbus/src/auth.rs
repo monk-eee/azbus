@@ -101,7 +101,12 @@ pub struct AuthOptions {
     pub managed_identity: bool,
     pub managed_identity_secret: Option<String>,
     pub managed_identity_roles: Vec<String>,
+    /// Additional trusted token issuers (`--jwks-issuer`), for example a local Azguard tenant.
     pub extra_issuers: Vec<String>,
+    /// JWKS document whose keys sign `extra_issuers` tokens (`--jwks-file`, `jwks` mode only).
+    pub extra_jwks: Option<Vec<u8>>,
+    /// Additional accepted `aud` values (`--jwks-audience`), e.g. a seeded Azguard app ID.
+    pub extra_audiences: Vec<String>,
 }
 
 impl Default for AuthOptions {
@@ -117,6 +122,8 @@ impl Default for AuthOptions {
             managed_identity_secret: None,
             managed_identity_roles: vec!["Azure Service Bus Data Owner".to_owned()],
             extra_issuers: Vec::new(),
+            extra_jwks: None,
+            extra_audiences: Vec::new(),
         }
     }
 }
@@ -189,6 +196,23 @@ impl AuthContext {
         is_loopback: bool,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, AppError> {
+        if options.extra_jwks.is_some() && options.mode != AuthMode::Jwks {
+            return Err(ohno::app_err!("--jwks-file requires --auth jwks"));
+        }
+        if matches!(options.mode, AuthMode::Off | AuthMode::Sas)
+            && (!options.extra_issuers.is_empty() || !options.extra_audiences.is_empty())
+        {
+            return Err(ohno::app_err!(
+                "--jwks-issuer and --jwks-audience require --auth jwks or --auth basic"
+            ));
+        }
+        if options.mode == AuthMode::Jwks
+            && options.extra_jwks.is_none() != options.extra_issuers.is_empty()
+        {
+            return Err(ohno::app_err!(
+                "--auth jwks needs --jwks-file and --jwks-issuer together"
+            ));
+        }
         let mut local_issuer = None;
         let mut managed_identity_header = None;
         let mut issuers = options.extra_issuers.clone();
@@ -224,7 +248,10 @@ impl AuthContext {
                 Arc::clone(&clock),
             ));
             issuers.push(issuer.issuer());
-            key_set = issuer.key_set();
+            key_set = match &options.extra_jwks {
+                Some(external) => merged_key_set(&issuer.jwks(), external)?,
+                None => issuer.key_set(),
+            };
             local_issuer = Some(issuer);
         }
 
@@ -233,15 +260,17 @@ impl AuthContext {
             AuthMode::Basic => ValidationMode::Basic,
             AuthMode::Jwks => ValidationMode::Jwks,
         };
+        let mut audiences = vec![
+            "https://servicebus.azure.net".to_owned(),
+            "https://servicebus.azure.net/".to_owned(),
+            "https://servicebus.windows.net".to_owned(),
+            "https://servicebus.windows.net/".to_owned(),
+        ];
+        audiences.extend(options.extra_audiences.iter().cloned());
         let v_cfg = ValidatorConfig {
             mode: validation_mode,
             issuers,
-            audiences: vec![
-                "https://servicebus.azure.net".to_owned(),
-                "https://servicebus.azure.net/".to_owned(),
-                "https://servicebus.windows.net".to_owned(),
-                "https://servicebus.windows.net/".to_owned(),
-            ],
+            audiences,
             ..ValidatorConfig::default()
         };
         v_cfg
@@ -462,6 +491,24 @@ impl AuthContext {
     }
 }
 
+/// Combines the local issuer's keys with an external JWKS document into one verification set.
+fn merged_key_set(local: &serde_json::Value, external: &[u8]) -> Result<KeySet, AppError> {
+    let external: serde_json::Value =
+        serde_json::from_slice(external).into_app_err("--jwks-file is not valid JSON")?;
+    let keys_of = |document: &serde_json::Value| {
+        document
+            .get("keys")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut keys = keys_of(local);
+    keys.extend(keys_of(&external));
+    let merged = serde_json::json!({ "keys": keys });
+    KeySet::from_jwks(merged.to_string().as_bytes())
+        .map_err(|reason| ohno::app_err!("invalid --jwks-file: {reason}"))
+}
+
 fn percent_encode_sas(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for byte in input.bytes() {
@@ -557,5 +604,146 @@ mod tests {
             ctx.authorize_http(Some(&token), Operation::Send),
             Err(AuthFailure::Unauthorized(_))
         ));
+    }
+
+    fn external_issuer(clock: &Arc<TestClock>, base_url: &str) -> LocalIssuer {
+        let (key, _) = SigningKey::generate().expect("signing key");
+        LocalIssuer::new(
+            key,
+            IssuerConfig {
+                base_url: base_url.to_owned(),
+                tenant: "6f1c2a7e-0d5b-4c1e-9a3f-2b8d4e6f7a10".to_owned(),
+                token_ttl: Duration::from_secs(3_600),
+                clients: ClientPolicy::AnyClient,
+                managed_identity: None,
+            },
+            clock.clone(),
+        )
+    }
+
+    fn bearer_for(issuer: &LocalIssuer, audience: &str, roles: &[&str]) -> String {
+        let token = issuer
+            .mint(&azuniverse_identity::MintRequest {
+                audience: audience.to_owned(),
+                object_id: "00000000-0000-0000-0000-0000000000aa".to_owned(),
+                app_id: None,
+                roles: roles.iter().map(|role| (*role).to_owned()).collect(),
+                extra: serde_json::Map::new(),
+            })
+            .expect("mint");
+        format!("Bearer {}", token.access_token)
+    }
+
+    #[test]
+    fn jwks_mode_trusts_an_external_issuer_audience_and_roles() {
+        let clock = Arc::new(TestClock::frozen(
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        ));
+        let azguard = external_issuer(&clock, "http://127.0.0.1:10050");
+        let stranger = external_issuer(&clock, "http://127.0.0.1:19999");
+        let sb_app_id = "2b8f5c7a-1d4e-4b3a-9c6f-0a1b2c3d4e5f";
+        let opts = AuthOptions {
+            mode: AuthMode::Jwks,
+            authz: AuthzMode::Roles,
+            extra_issuers: vec![azguard.issuer()],
+            extra_jwks: Some(azguard.jwks().to_string().into_bytes()),
+            extra_audiences: vec![sb_app_id.to_owned()],
+            ..AuthOptions::default()
+        };
+        let ctx = AuthContext::build(&opts, "http://127.0.0.1:10041", true, clock.clone())
+            .expect("build auth ctx");
+
+        let sender = bearer_for(
+            &azguard,
+            "https://servicebus.azure.net",
+            &["Azure Service Bus Data Sender"],
+        );
+        assert!(ctx.authorize_http(Some(&sender), Operation::Send).is_ok());
+        assert!(matches!(
+            ctx.authorize_http(Some(&sender), Operation::Listen),
+            Err(AuthFailure::Forbidden(_))
+        ));
+
+        let app_owner = bearer_for(&azguard, sb_app_id, &["Azure Service Bus Data Owner"]);
+        assert!(
+            ctx.authorize_http(Some(&app_owner), Operation::Listen)
+                .is_ok()
+        );
+
+        let wrong_aud = bearer_for(
+            &azguard,
+            "https://vault.azure.net",
+            &["Azure Service Bus Data Owner"],
+        );
+        assert!(matches!(
+            ctx.authorize_http(Some(&wrong_aud), Operation::Send),
+            Err(AuthFailure::Unauthorized(_))
+        ));
+
+        assert!(matches!(
+            ctx.authorize_http(
+                Some(&bearer_for(
+                    &stranger,
+                    "https://servicebus.azure.net",
+                    &["Azure Service Bus Data Owner"]
+                )),
+                Operation::Send
+            ),
+            Err(AuthFailure::Unauthorized(_))
+        ));
+    }
+
+    #[test]
+    fn external_jwks_flags_must_be_complete_and_need_jwks_mode() {
+        let clock = Arc::new(TestClock::frozen(
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        ));
+        let azguard = external_issuer(&clock, "http://127.0.0.1:10050");
+        let jwks = Some(azguard.jwks().to_string().into_bytes());
+        let build = |mode,
+                     extra_issuers: Vec<String>,
+                     extra_jwks: Option<Vec<u8>>,
+                     extra_audiences: Vec<String>| {
+            let opts = AuthOptions {
+                mode,
+                extra_issuers,
+                extra_jwks,
+                extra_audiences,
+                ..AuthOptions::default()
+            };
+            AuthContext::build(&opts, "http://127.0.0.1:10041", true, clock.clone()).is_ok()
+        };
+        assert!(!build(
+            AuthMode::Sas,
+            vec![azguard.issuer()],
+            jwks.clone(),
+            Vec::new()
+        ));
+        assert!(!build(
+            AuthMode::Off,
+            vec![azguard.issuer()],
+            None,
+            Vec::new()
+        ));
+        assert!(!build(
+            AuthMode::Sas,
+            Vec::new(),
+            None,
+            vec!["app-id".to_owned()]
+        ));
+        assert!(!build(AuthMode::Jwks, Vec::new(), jwks.clone(), Vec::new()));
+        assert!(!build(
+            AuthMode::Jwks,
+            vec![azguard.issuer()],
+            None,
+            Vec::new()
+        ));
+        assert!(!build(
+            AuthMode::Jwks,
+            vec![azguard.issuer()],
+            Some(b"not json".to_vec()),
+            Vec::new()
+        ));
+        assert!(build(AuthMode::Jwks, Vec::new(), None, Vec::new()));
     }
 }

@@ -109,6 +109,15 @@ struct ServeCmd {
     /// Role(s) stamped onto local managed-identity tokens (repeatable).
     #[arg(long = "managed-identity-role", value_name = "ROLE")]
     managed_identity_roles: Vec<String>,
+    /// JWKS document that signs tokens from `--jwks-issuer` (`--auth jwks`), e.g. Azguard's keys.
+    #[arg(long, value_name = "PATH")]
+    jwks_file: Option<PathBuf>,
+    /// Additional accepted token issuer (`--auth jwks` or `basic`); repeatable.
+    #[arg(long = "jwks-issuer", value_name = "URL")]
+    jwks_issuers: Vec<String>,
+    /// Additional accepted token audience (`--auth jwks` or `basic`), e.g. a seeded Azguard app ID; repeatable.
+    #[arg(long = "jwks-audience", value_name = "AUD")]
+    jwks_audiences: Vec<String>,
     /// Import a Microsoft Azure Service Bus Emulator `Config.json` topology file at startup.
     #[arg(long, value_name = "PATH")]
     import_ms_config: Option<PathBuf>,
@@ -226,7 +235,9 @@ fn run() -> Result<(), AppError> {
                 managed_identity: args.managed_identity,
                 managed_identity_secret: args.managed_identity_secret,
                 managed_identity_roles: mi_roles,
-                extra_issuers: Vec::new(),
+                extra_issuers: args.jwks_issuers,
+                extra_jwks: args.jwks_file.as_deref().map(read_jwks_file).transpose()?,
+                extra_audiences: args.jwks_audiences,
             };
 
             let host_admin_url = std::env::var(crate::host_reg::ADMIN_URL_ENV)
@@ -323,4 +334,21 @@ fn run() -> Result<(), AppError> {
             Ok(())
         }
     }
+}
+
+/// Largest JWKS document read from `--jwks-file`.
+const MAX_JWKS_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Reads the `--jwks-file` document (at most 1 MiB) at startup.
+fn read_jwks_file(path: &std::path::Path) -> Result<Vec<u8>, AppError> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).into_app_err("could not open --jwks-file")?;
+    let mut document = Vec::new();
+    file.take(MAX_JWKS_FILE_BYTES + 1)
+        .read_to_end(&mut document)
+        .into_app_err("could not read --jwks-file")?;
+    if document.len() as u64 > MAX_JWKS_FILE_BYTES {
+        return Err(ohno::app_err!("--jwks-file is larger than 1 MiB"));
+    }
+    Ok(document)
 }
