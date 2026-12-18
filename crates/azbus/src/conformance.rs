@@ -118,8 +118,12 @@ mod tests {
             manifest
                 .operations
                 .iter()
-                .all(|op| op.state != ConformanceState::Exact),
-            "never mark operations exact without recorded live Azure differential evidence"
+                .filter(|op| op.state == ConformanceState::Exact)
+                .all(|op| op
+                    .evidence
+                    .iter()
+                    .any(|e| e == "tests/differential/evidence/differential-report.json")),
+            "every exact claim must cite archived live Azure differential evidence"
         );
         let md = export_markdown().expect("markdown export");
         assert!(md.contains("| Plane | Operation | State | Evidence |"));

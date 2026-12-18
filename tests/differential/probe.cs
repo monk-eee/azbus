@@ -263,7 +263,7 @@ await using var receiver = client.CreateReceiver("orders");
     await using var xClient = new ServiceBusClient(conn, new ServiceBusClientOptions { EnableCrossEntityTransactions = true });
     await using var xRecv = xClient.CreateReceiver("orders");
     await using var xSend = xClient.CreateSender("orders-out");
-    await using var outRecv = xClient.CreateReceiver("orders-out");
+    await using var outRecv = client.CreateReceiver("orders-out");
     var incoming = await xRecv.ReceiveMessageAsync(TimeSpan.FromSeconds(10))
         ?? throw new InvalidOperationException("missing x-in");
     using (var ts = new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))

@@ -206,3 +206,167 @@ lock_duration = "PT30S"
     )
     .expect("arty block_on");
 }
+
+#[test]
+fn same_connection_contending_session_link_rejected_with_session_cannot_be_locked() {
+    use azbus::amqp_conn::{BrokerState, serve_connection};
+    use azbus_amqp::{
+        Attach, Begin, Detach, Frame, Open, PROTOCOL_AMQP, Performative, ProtocolHeader, Role,
+        Terminus, Value,
+    };
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+
+    async fn read_frame(stream: &mut DuplexStream) -> Frame {
+        let mut header = [0u8; 8];
+        stream.read_exact(&mut header).await.expect("frame header");
+        let size = Frame::validate_header_size(header, 262_144).expect("frame size");
+        let mut payload = vec![0u8; size - 8];
+        stream.read_exact(&mut payload).await.expect("frame body");
+        Frame::decode_parts(header, &payload, 262_144).expect("decode frame")
+    }
+
+    async fn write_frame(stream: &mut DuplexStream, frame: &Frame) {
+        let bytes = frame.encode().expect("encode frame");
+        stream.write_all(&bytes).await.expect("write frame");
+        stream.flush().await.expect("flush frame");
+    }
+
+    let seed = r#"
+[[queues]]
+name = "session-orders"
+requires_session = true
+lock_duration = "PT1M"
+"#;
+
+    block_on_with(
+        &BootOptions::new("azbus-session-link-contention"),
+        move |_| async move {
+            let clock: Arc<dyn Clock> = Arc::new(TestClock::frozen(
+                parse_instant("2026-07-01T00:00:00Z").expect("instant"),
+            ));
+            let store = BrokerStore::open(Location::Memory, clock, exec::spawner())
+                .await
+                .expect("open store");
+            apply_seed_str(&store, seed).await.expect("apply seed");
+
+            let broker = BrokerState::new(store, "azbus-test");
+            let (mut client, server) = tokio::io::duplex(64 * 1024);
+            let server_task = exec::spawn(async move {
+                let _ = serve_connection(server, broker).await;
+            });
+
+            // AMQP 1.0 header + Open + Begin on ONE connection.
+            client
+                .write_all(&ProtocolHeader::Amqp.as_bytes())
+                .await
+                .expect("amqp header");
+            let mut hdr = [0u8; 8];
+            client.read_exact(&mut hdr).await.expect("server header");
+            assert_eq!(hdr, PROTOCOL_AMQP);
+
+            write_frame(
+                &mut client,
+                &Frame::amqp(
+                    0,
+                    Performative::Open(Open {
+                        container_id: "test-client".to_owned(),
+                        hostname: None,
+                        max_frame_size: 65_536,
+                        channel_max: 255,
+                        idle_timeout_ms: None,
+                    })
+                    .encode(),
+                ),
+            )
+            .await;
+            let _ = read_frame(&mut client).await;
+
+            write_frame(
+                &mut client,
+                &Frame::amqp(
+                    0,
+                    Performative::Begin(Begin {
+                        remote_channel: None,
+                        next_outgoing_id: 0,
+                        incoming_window: 100,
+                        outgoing_window: 100,
+                        handle_max: 64,
+                    })
+                    .encode(),
+                ),
+            )
+            .await;
+            let _ = read_frame(&mut client).await;
+
+            let attach_session = |name: &str, handle: u32| {
+                Frame::amqp(
+                    0,
+                    Performative::Attach(Attach {
+                        name: name.to_owned(),
+                        handle,
+                        role: Role::Receiver,
+                        snd_settle_mode: None,
+                        rcv_settle_mode: None,
+                        source: Some(Terminus {
+                            address: Some("session-orders".to_owned()),
+                            filter: vec![(
+                                Value::Symbol("com.microsoft:session-filter".to_owned()),
+                                Value::String("sess-1".to_owned()),
+                            )],
+                            ..Terminus::default()
+                        }),
+                        target: Some(Terminus::default()),
+                        initial_delivery_count: None,
+                        max_message_size: None,
+                        properties: Vec::new(),
+                        is_coordinator: false,
+                    })
+                    .encode(),
+                )
+            };
+
+            // Link 1 locks `sess-1` cleanly.
+            write_frame(&mut client, &attach_session("rx-link-1", 0)).await;
+            let reply1 = Performative::decode(&read_frame(&mut client).await.body).expect("p1");
+            assert!(matches!(reply1, Performative::Attach(_)));
+
+            // Link 2 on the SAME connection contending for `sess-1` must receive SessionCannotBeLocked.
+            write_frame(&mut client, &attach_session("rx-link-2", 1)).await;
+            let reply2a = Performative::decode(&read_frame(&mut client).await.body).expect("p2a");
+            assert!(matches!(reply2a, Performative::Attach(_)));
+            let reply2b = Performative::decode(&read_frame(&mut client).await.body).expect("p2b");
+            match reply2b {
+                Performative::Detach(Detach {
+                    error: Some(err), ..
+                }) => {
+                    assert_eq!(err.condition, "com.microsoft:session-cannot-be-locked");
+                }
+                other => panic!("expected Detach(SessionCannotBeLocked), got {other:?}"),
+            }
+
+            // Detaching link 1 releases `sess-1`, so link 3 on the same connection can now lock it.
+            write_frame(
+                &mut client,
+                &Frame::amqp(
+                    0,
+                    Performative::Detach(Detach {
+                        handle: 0,
+                        closed: true,
+                        error: None,
+                    })
+                    .encode(),
+                ),
+            )
+            .await;
+            let _ = read_frame(&mut client).await;
+
+            write_frame(&mut client, &attach_session("rx-link-3", 2)).await;
+            let reply3 = Performative::decode(&read_frame(&mut client).await.body).expect("p3");
+            assert!(matches!(reply3, Performative::Attach(_)));
+
+            drop(client);
+            let _ = server_task.await;
+        },
+    )
+    .expect("arty block_on");
+}

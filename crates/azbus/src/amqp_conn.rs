@@ -198,6 +198,7 @@ pub(crate) enum LinkKind {
         sub_queue: SubQueue,
         mode: ReceiveMode,
         session_id: Option<String>,
+        session_owner: Option<String>,
     },
 }
 
@@ -263,13 +264,10 @@ where
         .as_ref()
         .map(|recorder| recorder.open_connection());
     let mut io = ConnIo { stream, rec };
-    let mut held_sessions: Vec<(EntityName, String)> = Vec::new();
+    let mut held_sessions: Vec<(EntityName, String, String)> = Vec::new();
     let result = serve_connection_inner(&mut io, &broker, &conn_owner, &mut held_sessions).await;
-    for (entity, sid) in held_sessions {
-        let _ = broker
-            .store
-            .release_session_lock(entity, sid, conn_owner.clone())
-            .await;
+    for (entity, sid, owner) in held_sessions {
+        let _ = broker.store.release_session_lock(entity, sid, owner).await;
     }
     if let Some(recorder) = &broker.recorder {
         let _ = recorder.flush();
@@ -281,7 +279,7 @@ async fn serve_connection_inner<S>(
     io: &mut ConnIo<S>,
     broker: &BrokerState,
     conn_owner: &str,
-    held_sessions: &mut Vec<(EntityName, String)>,
+    held_sessions: &mut Vec<(EntityName, String, String)>,
 ) -> Result<(), AmqpError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -452,14 +450,15 @@ where
                     if let LinkKind::QueueOutbound {
                         queue,
                         session_id: Some(sid),
+                        session_owner: Some(owner),
                         ..
                     } = &link.kind
                     {
                         let _ = broker
                             .store
-                            .release_session_lock(queue.clone(), sid.clone(), conn_owner.to_owned())
+                            .release_session_lock(queue.clone(), sid.clone(), owner.clone())
                             .await;
-                        held_sessions.retain(|(q, s)| !(q == queue && s == sid));
+                        held_sessions.retain(|(q, s, o)| !(q == queue && s == sid && o == owner));
                     }
                     let reply = Performative::Detach(Detach {
                         handle: link.local_handle,
@@ -491,7 +490,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
     session: &mut SessionState,
     mut client_attach: Attach,
     conn_owner: &str,
-    held_sessions: &mut Vec<(EntityName, String)>,
+    held_sessions: &mut Vec<(EntityName, String, String)>,
     conn_granted: &GrantedAccess,
 ) -> Result<(), AmqpError> {
     let local_handle = session.next_local_handle;
@@ -824,7 +823,7 @@ async fn attach_outbound_entity(
     mode: ReceiveMode,
     client_attach: &mut Attach,
     conn_owner: &str,
-    held_sessions: &mut Vec<(EntityName, String)>,
+    held_sessions: &mut Vec<(EntityName, String, String)>,
 ) -> Result<LinkKind, ServiceBusError> {
     let requires_session = if sub_queue == SubQueue::Main {
         broker
@@ -841,6 +840,7 @@ async fn attach_outbound_entity(
             sub_queue,
             mode,
             session_id: None,
+            session_owner: None,
         });
     }
 
@@ -864,11 +864,12 @@ async fn attach_outbound_entity(
             ));
         }
     };
+    let link_owner = format!("{conn_owner}:{}", client_attach.name);
     let (locked_sid, until_ms) = broker
         .store
-        .acquire_session_lock(entity.clone(), requested, conn_owner.to_owned())
+        .acquire_session_lock(entity.clone(), requested, link_owner.clone())
         .await?;
-    held_sessions.push((entity.clone(), locked_sid.clone()));
+    held_sessions.push((entity.clone(), locked_sid.clone(), link_owner.clone()));
 
     // Echo resolved session_id in Attach.source.filter and locked-until ticks in Attach.properties.
     let dotnet_ticks = until_ms
@@ -898,6 +899,7 @@ async fn attach_outbound_entity(
         sub_queue,
         mode,
         session_id: Some(locked_sid),
+        session_owner: Some(link_owner),
     })
 }
 

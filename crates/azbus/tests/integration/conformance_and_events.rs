@@ -25,8 +25,12 @@ fn conformance_export_produces_valid_honest_json_and_markdown() {
         manifest
             .operations
             .iter()
-            .all(|entry| entry.state != ConformanceState::Exact),
-        "manifest must not claim exact without live Azure differential evidence"
+            .filter(|entry| entry.state == ConformanceState::Exact)
+            .all(|entry| entry
+                .evidence
+                .iter()
+                .any(|e| e == "tests/differential/evidence/differential-report.json")),
+        "every exact operation must cite archived live Azure differential evidence"
     );
 
     let md = export_markdown().expect("export markdown");

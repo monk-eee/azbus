@@ -1,0 +1,58 @@
+{
+  "scenarios": {
+    "dedup_silent_drop": {
+      "diffs": [],
+      "verdict": "exact"
+    },
+    "error_entity_not_found": {
+      "diffs": [],
+      "verdict": "exact"
+    },
+    "queue_abandon_and_deadletter": {
+      "diffs": [],
+      "verdict": "exact"
+    },
+    "queue_batch_0x80013700": {
+      "diffs": [],
+      "verdict": "exact"
+    },
+    "queue_defer_and_receive_deferred": {
+      "diffs": [],
+      "verdict": "exact"
+    },
+    "queue_peek_and_renew_lock": {
+      "diffs": [],
+      "verdict": "exact"
+    },
+    "queue_schedule_and_cancel": {
+      "diffs": [],
+      "verdict": "exact"
+    },
+    "queue_send_receive_complete": {
+      "diffs": [],
+      "verdict": "exact"
+    },
+    "session_lock_state_and_contention": {
+      "diffs": [],
+      "verdict": "exact"
+    },
+    "topic_sql92_filter_and_action": {
+      "diffs": [],
+      "verdict": "exact"
+    },
+    "tx_cross_entity_send_via": {
+      "diffs": [],
+      "verdict": "exact"
+    },
+    "tx_rollback_and_commit": {
+      "diffs": [],
+      "verdict": "exact"
+    }
+  },
+  "schema_version": "1.0",
+  "summary": {
+    "exact": 12,
+    "mismatch": 0,
+    "total": 12
+  }
+}

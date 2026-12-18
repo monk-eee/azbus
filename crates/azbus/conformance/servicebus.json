@@ -3,7 +3,7 @@
   "product": "azbus",
   "service": "Azure Service Bus",
   "atompub_api_versions": ["2021-05", "2017-04"],
-  "note": "Honest compatibility classification grounded in automated Rust tests, offline wire cassettes, and the 5-SDK CI matrix. No entry is marked 'exact' without live Azure Service Bus differential recordings.",
+  "note": "Honest compatibility classification grounded in automated Rust tests, offline wire cassettes, the 5-SDK CI matrix, and sanitized live Azure Service Bus Standard differential recordings (`tests/differential/evidence/differential-report.json`, 12/12 exact). Only operations directly verified by the archived live differential report are marked 'exact'.",
   "operations": [
     {
       "plane": "amqp-transport",
@@ -20,38 +20,39 @@
     {
       "plane": "amqp-data-plane",
       "operation": "Queue send (single and 0x80013700 Service Bus batch)",
-      "state": "compatible",
-      "evidence": ["tests/sdk/run_sdk.py", "tests/cassettes/dotnet-v010.json", "crates/azbus/tests/integration/amqp_spike.rs"]
+      "state": "exact",
+      "evidence": ["tests/differential/evidence/differential-report.json", "tests/sdk/run_sdk.py", "tests/cassettes/dotnet-v010.json", "crates/azbus/tests/integration/amqp_spike.rs"]
     },
     {
       "plane": "amqp-data-plane",
       "operation": "Queue receive (PeekLock, ReceiveAndDelete, $deadletterqueue)",
-      "state": "compatible",
-      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/integration/store_lifecycle.rs"]
+      "state": "exact",
+      "evidence": ["tests/differential/evidence/differential-report.json", "tests/sdk/run_sdk.py", "crates/azbus/tests/integration/store_lifecycle.rs"]
     },
     {
       "plane": "amqp-data-plane",
       "operation": "Link settlement (Accepted, Released, Rejected/DLQ, Modified/defer)",
-      "state": "compatible",
-      "evidence": ["tests/sdk/run_sdk.py", "tests/cassettes/python-v010.json"]
+      "state": "exact",
+      "evidence": ["tests/differential/evidence/differential-report.json", "tests/sdk/run_sdk.py", "tests/cassettes/python-v010.json"]
     },
     {
       "plane": "amqp-management",
       "operation": "com.microsoft:peek-message, renew-lock, update-disposition, receive-by-sequence-number",
-      "state": "compatible",
-      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/integration/store_lifecycle.rs"]
+      "state": "exact",
+      "evidence": ["tests/differential/evidence/differential-report.json", "tests/sdk/run_sdk.py", "crates/azbus/tests/integration/store_lifecycle.rs"]
     },
     {
       "plane": "amqp-management",
       "operation": "com.microsoft:schedule-message and cancel-scheduled-message",
-      "state": "compatible",
-      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/integration/store_lifecycle.rs"]
+      "state": "exact",
+      "evidence": ["tests/differential/evidence/differential-report.json", "tests/sdk/run_sdk.py", "crates/azbus/tests/integration/store_lifecycle.rs"]
     },
     {
       "plane": "amqp-topics",
       "operation": "Topic fan-out, subscriptions, SQL-92 filter/action engine, correlation filters, rule CRUD",
       "state": "compatible",
-      "evidence": ["tests/sdk/run_sdk.py", "crates/azbus/tests/integration/topics_and_rules.rs"]
+      "notes": "Topic fan-out and SQL-92 filter/action verified exact in differential-report.json; correlation filter and rule CRUD live differential scenarios remain pending.",
+      "evidence": ["tests/differential/evidence/differential-report.json", "tests/sdk/run_sdk.py", "crates/azbus/tests/integration/topics_and_rules.rs"]
     },
     {
       "plane": "amqp-topics",
@@ -62,32 +63,33 @@
     {
       "plane": "amqp-sessions",
       "operation": "Message sessions (session-filter, locked-until-utc, get/set-session-state, renew-session-lock, get-message-sessions)",
-      "state": "compatible",
-      "evidence": ["tests/sdk/dotnet_spike.cs", "crates/azbus/tests/integration/sessions_and_dedup.rs"]
+      "state": "exact",
+      "evidence": ["tests/differential/evidence/differential-report.json", "tests/sdk/dotnet_spike.cs", "crates/azbus/tests/integration/sessions_and_dedup.rs"]
     },
     {
       "plane": "amqp-dedup",
       "operation": "Duplicate detection window driven by injectable clock",
-      "state": "compatible",
-      "evidence": ["tests/sdk/dotnet_spike.cs", "crates/azbus/tests/integration/sessions_and_dedup.rs"]
+      "state": "exact",
+      "evidence": ["tests/differential/evidence/differential-report.json", "tests/sdk/dotnet_spike.cs", "crates/azbus/tests/integration/sessions_and_dedup.rs"]
     },
     {
       "plane": "amqp-transactions",
       "operation": "AMQP 1.0 Part 4 local and cross-entity send-via transactions ($coordinator Declare, Discharge, TransactionalState, com.microsoft:transfer-destination-address)",
-      "state": "compatible",
-      "evidence": ["tests/sdk/dotnet_spike.cs", "crates/azbus/tests/integration/transactions.rs"]
+      "state": "exact",
+      "evidence": ["tests/differential/evidence/differential-report.json", "tests/sdk/dotnet_spike.cs", "crates/azbus/tests/integration/transactions.rs"]
     },
     {
       "plane": "atompub-admin",
       "operation": "AtomPub XML CRUD (/$namespaceinfo, /$Resources/Queues, /$Resources/Topics, queues, topics, subscriptions, rules, CountDetails)",
       "state": "compatible",
-      "evidence": ["tests/sdk/dotnet_spike.cs", "crates/azbus/tests/integration/atompub_and_http.rs"]
+      "notes": "Live Azure Service Bus wire shapes archived in azure-atompub-http.json; live Azure returns HTTP 200 with an empty Publicly Listed Services Atom feed for missing single-entity GETs while Azbus returns HTTP 404.",
+      "evidence": ["tests/differential/evidence/azure-atompub-http.json", "tests/sdk/dotnet_spike.cs", "crates/azbus/tests/integration/atompub_and_http.rs"]
     },
     {
       "plane": "http-data-plane",
       "operation": "HTTP Data Plane REST (POST /messages, POST|DELETE /messages/head, POST|PUT|DELETE /messages/{seq}/{lock})",
       "state": "compatible",
-      "evidence": ["crates/azbus/tests/integration/atompub_and_http.rs"]
+      "evidence": ["tests/differential/evidence/azure-atompub-http.json", "crates/azbus/tests/integration/atompub_and_http.rs"]
     },
     {
       "plane": "transport-websockets",
