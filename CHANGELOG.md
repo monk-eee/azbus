@@ -4,6 +4,11 @@ All notable changes to Azbus will be documented in this file.
 
 ## Unreleased
 
+- **Live-refreshing external JWKS auth (`#22`, `#24`):** Added `--jwks-file`, `--jwks-url`, `--jwks-issuer`, and `--jwks-audience` backed by `azuniverse-identity::RemoteJwksValidator` so Azbus enforces Entra ID / Azguard RS256 tokens and roles and picks up live key rotations automatically without restart.
+- **Per-link AMQP session locks & 12/12 live Azure differential parity (`#23`):** Fixed same-connection `AcceptSessionAsync` contention by scoping session lock ownership to each AMQP receiver link (`{conn}:{link}`), archived sanitized live Azure Service Bus Standard differential and AtomPub/HTTP captures (`tests/differential/evidence/`), and promoted 8 directly verified operations to `exact` in `crates/azbus/conformance/servicebus.json`.
+- **Live HTTP `BrokerProperties` parity & offline evidence replay (`#26`):** Added `"State": "Active"`, `"TimeToLive"` (seconds), and auto-assigned 32-hex UUID v4 `MessageId` on HTTP `POST /<entity>/messages`, plus an offline integration test replaying all 7 archived live HTTP/AtomPub captures.
+- **Azuniverse `=0.3.0` & Oxidizer lockstep (`#25`):** Upgraded all workspace `azuniverse-*` pins to `=0.3.0` (`arty 0.8`, `anyspawn 0.13`, `bytesbuf 0.16`, `fetch 0.23`, `tick 0.11`).
+
 ## [0.1.1] - 2026-12-16
 
 - Opt-in deterministic fault injection (`--fault-injection` / `--fault-seed`) built directly on `azuniverse-faults` (`=0.2.1`): mounts `/faults` and `/faults/{id}` on the loopback admin server (port `10042`) and evaluates rules on HTTP/AtomPub (`10041`, including `Retry-After`) and AMQP queue/topic sends (`10040`, mapping to `com.microsoft:server-busy`, `amqp:resource-limit-exceeded`, or connection reset).
