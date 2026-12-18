@@ -153,7 +153,9 @@ pub(crate) async fn handle_transfer<S: AsyncWrite + Unpin>(
                         }
                         _ => String::new(),
                     };
-                    match auth.authenticate_cbs(req.token_type.as_deref().unwrap_or(""), &token_str)
+                    match auth
+                        .authenticate_cbs(req.token_type.as_deref().unwrap_or(""), &token_str)
+                        .await
                     {
                         Ok(grant) => {
                             conn_granted.merge(&grant);

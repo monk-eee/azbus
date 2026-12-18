@@ -19,6 +19,7 @@ azbus-amqp = { workspace = true }
 azuniverse-clock = { workspace = true }
 azuniverse-events = { workspace = true }
 azuniverse-faults = { workspace = true }
+azuniverse-http = { workspace = true }
 azuniverse-identity = { workspace = true }
 azuniverse-runtime = { workspace = true }
 azuniverse-seed = { workspace = true }
@@ -33,6 +34,7 @@ rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+tick = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tracing = { workspace = true }

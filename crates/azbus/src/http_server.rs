@@ -81,7 +81,7 @@ async fn handle_http_request(State(state): State<HttpState>, req: Request<Body>)
         let auth_hdr = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
-        if let Err(err) = auth.authorize_http(auth_hdr, required_op) {
+        if let Err(err) = auth.authorize_http(auth_hdr, required_op).await {
             return auth_error_response(err, &base_url);
         }
     }
