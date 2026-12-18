@@ -20,16 +20,16 @@ publish = ["crates-io"]
 azbus-amqp = { version = "=0.1.1", path = "crates/azbus-amqp" }
 
 # Published Azuniverse platform crates (exact pins; never git dependencies).
-azuniverse-bench = { version = "=0.2.1" }
-azuniverse-clock = { version = "=0.2.1", default-features = false }
-azuniverse-events = { version = "=0.2.1" }
-azuniverse-faults = { version = "=0.2.1" }
-azuniverse-http = { version = "=0.2.1" }
-azuniverse-identity = { version = "=0.2.1" }
-azuniverse-runtime = { version = "=0.2.1" }
-azuniverse-seed = { version = "=0.2.1", default-features = false }
-azuniverse-store = { version = "=0.2.1" }
-azuniverse-tls = { version = "=0.2.1" }
+azuniverse-bench = { version = "=0.3.0" }
+azuniverse-clock = { version = "=0.3.0", default-features = false }
+azuniverse-events = { version = "=0.3.0" }
+azuniverse-faults = { version = "=0.3.0" }
+azuniverse-http = { version = "=0.3.0" }
+azuniverse-identity = { version = "=0.3.0" }
+azuniverse-runtime = { version = "=0.3.0" }
+azuniverse-seed = { version = "=0.3.0", default-features = false }
+azuniverse-store = { version = "=0.3.0" }
+azuniverse-tls = { version = "=0.3.0" }
 
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
 base64 = "0.23"
