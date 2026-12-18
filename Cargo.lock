@@ -134,7 +134,7 @@ dependencies = [
  "nonempty",
  "observed",
  "ohno",
- "performables 0.6.0",
+ "performables",
  "pin-project",
  "plurality",
  "scopeguard",
@@ -143,7 +143,7 @@ dependencies = [
  "smallvec",
  "thread_aware",
  "thread_aware_core",
- "tick 0.11.0",
+ "tick",
 ]
 
 [[package]]
@@ -155,13 +155,13 @@ dependencies = [
  "derive_more",
  "nm",
  "ohno",
- "performables 0.6.0",
+ "performables",
  "pin-project",
  "plurality",
  "seismograph 0.7.0",
  "seismograph_runtime",
  "thread_aware_core",
- "tick 0.11.0",
+ "tick",
 ]
 
 [[package]]
@@ -216,7 +216,7 @@ checksum = "85101a7a271c7da01bf64a98f14d7cac2ce1019af1f17532730d026c57c8232d"
 dependencies = [
  "arty",
  "derive_more",
- "performables 0.6.0",
+ "performables",
  "thread_aware",
  "tokio",
 ]
@@ -354,7 +354,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tick 0.10.0",
+ "tick",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -382,7 +382,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06e7de0f4a8fff6823c643f75248ef974c259e874738e81caec96cccf4d7d376"
 dependencies = [
- "tick 0.11.0",
+ "tick",
 ]
 
 [[package]]
@@ -436,7 +436,7 @@ dependencies = [
  "seatbelt",
  "seatbelt_http",
  "templated_uri",
- "tick 0.11.0",
+ "tick",
  "tokio",
  "tracing",
  "uniflight",
@@ -455,7 +455,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "tick 0.11.0",
+ "tick",
 ]
 
 [[package]]
@@ -617,7 +617,7 @@ checksum = "15abe1bc0c7ffac2991ecfbee16f58d44bae04303371361345eecb2b66020a6e"
 dependencies = [
  "bytes",
  "nm",
- "performables 0.6.0",
+ "performables",
  "plurality",
  "smallvec",
  "thread_aware",
@@ -1154,12 +1154,12 @@ dependencies = [
  "layered",
  "observed",
  "ohno",
- "performables 0.6.0",
+ "performables",
  "seatbelt",
  "seatbelt_http",
  "templated_uri",
  "thread_aware",
- "tick 0.11.0",
+ "tick",
 ]
 
 [[package]]
@@ -1186,7 +1186,7 @@ dependencies = [
  "rustls",
  "seatbelt",
  "templated_uri",
- "tick 0.11.0",
+ "tick",
  "tower",
 ]
 
@@ -1567,7 +1567,7 @@ dependencies = [
  "recoverable",
  "templated_uri",
  "thread_aware",
- "tick 0.11.0",
+ "tick",
 ]
 
 [[package]]
@@ -1617,7 +1617,7 @@ dependencies = [
  "routerama",
  "smallvec",
  "templated_uri",
- "tick 0.11.0",
+ "tick",
 ]
 
 [[package]]
@@ -2185,12 +2185,12 @@ dependencies = [
  "data_privacy",
  "observed_macros",
  "ohno",
- "performables 0.6.0",
+ "performables",
  "pin-project",
  "smallvec",
  "thread_aware",
  "thread_local",
- "tick 0.11.0",
+ "tick",
 ]
 
 [[package]]
@@ -2357,17 +2357,6 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
-
-[[package]]
-name = "performables"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a42eeacbfc4bf19d4d9e3e9e1a817f66ba1322e17bea38c169d73d0d14db19dc"
-dependencies = [
- "libc",
- "thread_aware_core",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "performables"
@@ -2915,7 +2904,7 @@ dependencies = [
  "observed",
  "recoverable",
  "thread_aware",
- "tick 0.11.0",
+ "tick",
 ]
 
 [[package]]
@@ -2928,7 +2917,7 @@ dependencies = [
  "http_extensions",
  "seatbelt",
  "templated_uri",
- "tick 0.11.0",
+ "tick",
 ]
 
 [[package]]
@@ -3395,24 +3384,12 @@ dependencies = [
 
 [[package]]
 name = "tick"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25234d7f32fa76908a120b09710ebbdb376d20b60faead98ebc2480387066c53"
-dependencies = [
- "performables 0.5.0",
- "pin-project-lite",
- "thread_aware",
- "tokio",
-]
-
-[[package]]
-name = "tick"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b2d5360816b4842558e66d928a8802933209a2204400a4321aae7576a42114b"
 dependencies = [
  "libc",
- "performables 0.6.0",
+ "performables",
  "pin-project-lite",
  "thread_aware",
  "tokio",
@@ -3735,7 +3712,7 @@ dependencies = [
  "async-once-cell",
  "dashmap",
  "futures-util",
- "performables 0.6.0",
+ "performables",
  "thread_aware",
 ]
 
