@@ -4,6 +4,11 @@ All notable changes to Azbus will be documented in this file.
 
 ## Unreleased
 
+## [0.1.3] - 2026-12-19
+
+- **Read-only non-destructive `/admin/peek/{*entity}` endpoint (`#30`):** Added loopback `GET /admin/peek/{*entity}?subqueue=active|deadletter|transfer_dlq&count=32` on the admin listener (port `10042`) supporting queues and topic subscriptions (`<topic>/Subscriptions/<sub>`) without locking messages or incrementing `delivery_count`, backing the Azuniverse Workbench UI Service Bus Queue Explorer (ADR-0013).
+- **Documentation (`#29`):** Refreshed `README.md` with standalone Homebrew/crates.io/GHCR usage, Azuniverse interoperability (Azguard JWKS + host supervision + family table), and copy-pasteable GitHub Actions + Azure DevOps Pipelines CI recipes.
+
 ## [0.1.2] - 2026-12-18
 
 - **Live-refreshing external JWKS auth (`#22`, `#24`):** Added `--jwks-file`, `--jwks-url`, `--jwks-issuer`, and `--jwks-audience` backed by `azuniverse-identity::RemoteJwksValidator` so Azbus enforces Entra ID / Azguard RS256 tokens and roles and picks up live key rotations automatically without restart.
