@@ -341,3 +341,226 @@ fn atompub_admin_crud_and_http_data_plane_roundtrip_on_arty() {
     })
     .expect("arty boot");
 }
+
+const LIVE_ATOMPUB_HTTP_EVIDENCE: &str =
+    include_str!("../../../../tests/differential/evidence/azure-atompub-http.json");
+
+#[test]
+fn replays_archived_live_azure_atompub_and_http_evidence() {
+    let evidence: JsonValue =
+        serde_json::from_str(LIVE_ATOMPUB_HTTP_EVIDENCE).expect("parse archived evidence JSON");
+    let captures = evidence["captures"].as_array().expect("captures array");
+    let capture = |name: &str| -> &JsonValue {
+        captures
+            .iter()
+            .find(|c| c["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing capture `{name}`"))
+    };
+
+    let boot = BootOptions::new("azbus-live-atompub-replay");
+    block_on_with(&boot, |_| async {
+        let clock = Arc::new(TestClock::frozen(
+            UNIX_EPOCH + Duration::from_millis(1_700_000_000_000),
+        ));
+        let server = start_server(&test_server_options(), clock)
+            .await
+            .expect("start server");
+        let addr = server.http_addr;
+
+        // Provision the exact queue, topic, subscription, and SQL rule from the live Azure run.
+        assert_eq!(
+            http_call(addr, "PUT", "/orders?api-version=2021-05", &[], "<QueueDescription/>")
+                .await
+                .status,
+            201
+        );
+        assert_eq!(
+            http_call(addr, "PUT", "/events?api-version=2021-05", &[], "<TopicDescription/>")
+                .await
+                .status,
+            201
+        );
+        assert_eq!(
+            http_call(
+                addr,
+                "PUT",
+                "/events/subscriptions/urgent?api-version=2021-05",
+                &[],
+                "<SubscriptionDescription/>",
+            )
+            .await
+            .status,
+            201
+        );
+        assert_eq!(
+            http_call(
+                addr,
+                "DELETE",
+                "/events/subscriptions/urgent/rules/$Default?api-version=2021-05",
+                &[],
+                "",
+            )
+            .await
+            .status,
+            200
+        );
+        let rule_xml = r#"<RuleDescription xmlns:i="http://www.w3.org/2001/XMLSchema-instance">
+            <Filter i:type="SqlFilter"><SqlExpression>priority &gt;= 3 AND user.region = 'apac'</SqlExpression></Filter>
+            <Action i:type="SqlRuleAction"><SqlExpression>SET processed_by = 'urgent-sub'</SqlExpression></Action>
+        </RuleDescription>"#;
+        assert_eq!(
+            http_call(
+                addr,
+                "PUT",
+                "/events/subscriptions/urgent/rules/urgent-apac?api-version=2021-05",
+                &[],
+                rule_xml,
+            )
+            .await
+            .status,
+            201
+        );
+
+        // 1. GET /$namespaceinfo?api-version=2021-05
+        let cap = capture("atompub_namespaceinfo");
+        let ns = http_call(addr, "GET", cap["path"].as_str().expect("path"), &[], "").await;
+        assert_eq!(u64::from(ns.status), cap["status"].as_u64().expect("status"));
+        assert_eq!(
+            ns.headers.get("content-type").map(String::as_str),
+            cap["headers"]["content-type"].as_str()
+        );
+        assert!(ns.body.contains("<MessagingSKU>Standard</MessagingSKU>"));
+        assert!(ns.body.contains("<NamespaceType>Messaging</NamespaceType>"));
+
+        // 2. GET /orders?api-version=2021-05
+        let cap = capture("atompub_get_queue");
+        let q = http_call(addr, "GET", cap["path"].as_str().expect("path"), &[], "").await;
+        assert_eq!(u64::from(q.status), cap["status"].as_u64().expect("status"));
+        assert_eq!(
+            q.headers.get("content-type").map(String::as_str),
+            cap["headers"]["content-type"].as_str()
+        );
+        for expected_tag in [
+            "<LockDuration>PT1M</LockDuration>",
+            "<DefaultMessageTimeToLive>P14D</DefaultMessageTimeToLive>",
+            "<MaxDeliveryCount>10</MaxDeliveryCount>",
+            "<d2p1:ActiveMessageCount>0</d2p1:ActiveMessageCount>",
+        ] {
+            assert!(
+                q.body.contains(expected_tag),
+                "queue XML missing `{expected_tag}`: {}",
+                q.body
+            );
+        }
+
+        // 3. GET /does-not-exist-xyz?api-version=2021-05 (documented known difference: Azure 200 empty feed vs Azbus 404).
+        let cap = capture("atompub_get_missing_queue");
+        assert_eq!(cap["status"].as_u64(), Some(200));
+        let missing = http_call(addr, "GET", cap["path"].as_str().expect("path"), &[], "").await;
+        assert_eq!(missing.status, 404);
+
+        // 4. GET /events/subscriptions/urgent/rules?api-version=2021-05
+        let cap = capture("atompub_list_rules");
+        let rules = http_call(addr, "GET", cap["path"].as_str().expect("path"), &[], "").await;
+        assert_eq!(
+            u64::from(rules.status),
+            cap["status"].as_u64().expect("status")
+        );
+        assert_eq!(
+            rules.headers.get("content-type").map(String::as_str),
+            cap["headers"]["content-type"].as_str()
+        );
+        assert!(rules.body.contains("urgent-apac"));
+        assert!(rules.body.contains("priority &gt;= 3 AND user.region = &apos;apac&apos;")
+            || rules.body.contains("priority &gt;= 3 AND user.region = 'apac'"));
+        assert!(rules.body.contains("SET processed_by = &apos;urgent-sub&apos;")
+            || rules.body.contains("SET processed_by = 'urgent-sub'"));
+
+        // 5. POST /orders/messages?api-version=2021-05 (no explicit MessageId — server auto-assigns).
+        let send_cap = capture("http_send_message");
+        let recv_cap = capture("http_receive_delete");
+        let sent = http_call(
+            addr,
+            "POST",
+            send_cap["path"].as_str().expect("path"),
+            &[("Content-Type", "application/json")],
+            recv_cap["body"].as_str().expect("body"),
+        )
+        .await;
+        assert_eq!(
+            u64::from(sent.status),
+            send_cap["status"].as_u64().expect("status")
+        );
+
+        // 6. DELETE /orders/messages/head?timeout=5&api-version=2021-05
+        let got = http_call(
+            addr,
+            "DELETE",
+            recv_cap["path"].as_str().expect("path"),
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(
+            u64::from(got.status),
+            recv_cap["status"].as_u64().expect("status")
+        );
+        assert_eq!(
+            got.headers.get("content-type").map(String::as_str),
+            recv_cap["headers"]["content-type"].as_str()
+        );
+        assert_eq!(got.body, recv_cap["body"].as_str().expect("body"));
+
+        let live_bp: JsonValue = serde_json::from_str(
+            recv_cap["headers"]["brokerproperties"]
+                .as_str()
+                .expect("live brokerproperties"),
+        )
+        .expect("parse live brokerproperties");
+        let got_bp: JsonValue = serde_json::from_str(
+            got.headers
+                .get("brokerproperties")
+                .expect("azbus brokerproperties"),
+        )
+        .expect("parse azbus brokerproperties");
+        for key in [
+            "DeliveryCount",
+            "EnqueuedTimeUtc",
+            "MessageId",
+            "SequenceNumber",
+            "State",
+            "TimeToLive",
+        ] {
+            assert!(
+                got_bp.get(key).is_some(),
+                "BrokerProperties missing live-Azure key `{key}`: {got_bp}"
+            );
+        }
+        assert_eq!(got_bp["DeliveryCount"], live_bp["DeliveryCount"]);
+        assert_eq!(got_bp["State"], live_bp["State"]);
+        assert_eq!(got_bp["TimeToLive"], live_bp["TimeToLive"]);
+        assert!(
+            !got_bp["MessageId"].as_str().unwrap_or_default().is_empty(),
+            "auto-assigned MessageId must be non-empty"
+        );
+
+        // 7. DELETE /orders/messages/head?timeout=1&api-version=2021-05 -> 204 No Content
+        let empty_cap = capture("http_receive_empty");
+        let empty = http_call(
+            addr,
+            "DELETE",
+            empty_cap["path"].as_str().expect("path"),
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(
+            u64::from(empty.status),
+            empty_cap["status"].as_u64().expect("status")
+        );
+        assert!(empty.body.is_empty());
+
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
