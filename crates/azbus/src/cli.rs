@@ -110,8 +110,11 @@ struct ServeCmd {
     #[arg(long = "managed-identity-role", value_name = "ROLE")]
     managed_identity_roles: Vec<String>,
     /// JWKS document that signs tokens from `--jwks-issuer` (`--auth jwks`), e.g. Azguard's keys.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", conflicts_with = "jwks_url")]
     jwks_file: Option<PathBuf>,
+    /// Live JWKS URL that auto-refreshes on startup and key rotation (`--auth jwks`; HTTPS or loopback HTTP).
+    #[arg(long, value_name = "URL", conflicts_with = "jwks_file")]
+    jwks_url: Option<String>,
     /// Additional accepted token issuer (`--auth jwks` or `basic`); repeatable.
     #[arg(long = "jwks-issuer", value_name = "URL")]
     jwks_issuers: Vec<String>,
@@ -237,6 +240,7 @@ fn run() -> Result<(), AppError> {
                 managed_identity_roles: mi_roles,
                 extra_issuers: args.jwks_issuers,
                 extra_jwks: args.jwks_file.as_deref().map(read_jwks_file).transpose()?,
+                extra_jwks_url: args.jwks_url.as_deref().map(parse_jwks_url).transpose()?,
                 extra_audiences: args.jwks_audiences,
             };
 
@@ -351,4 +355,29 @@ fn read_jwks_file(path: &std::path::Path) -> Result<Vec<u8>, AppError> {
         return Err(ohno::app_err!("--jwks-file is larger than 1 MiB"));
     }
     Ok(document)
+}
+
+/// Validates `--jwks-url`: requires `https://` unless pointing at loopback (`localhost`, `127.0.0.1`, `[::1]`).
+fn parse_jwks_url(raw: &str) -> Result<azuniverse_http::Uri, AppError> {
+    let parsed = raw
+        .parse::<axum::http::Uri>()
+        .into_app_err("--jwks-url is not a valid URL")?;
+    let scheme = parsed
+        .scheme_str()
+        .ok_or_else(|| ohno::app_err!("--jwks-url must include http:// or https://"))?;
+    let host = parsed
+        .host()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| ohno::app_err!("--jwks-url must include a host"))?;
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !scheme.eq_ignore_ascii_case("https") && !(scheme.eq_ignore_ascii_case("http") && loopback) {
+        return Err(ohno::app_err!(
+            "--jwks-url must use https:// unless it points at loopback"
+        ));
+    }
+    azuniverse_http::Uri::try_from(raw).into_app_err("--jwks-url is not a valid URL")
 }

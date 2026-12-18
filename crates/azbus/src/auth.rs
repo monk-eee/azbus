@@ -1,9 +1,11 @@
 //! Dual SAS HMAC-SHA256 and Entra ID (`azuniverse-identity`) authentication & RBAC.
 
 use azuniverse_clock::Clock;
+use azuniverse_http::Uri;
 use azuniverse_identity::{
-    ANY_OPERATION, ClientPolicy, IssuerConfig, KeySet, LocalIssuer, ManagedIdentityConfig, Rbac,
-    Secret, SigningKey, ValidationMode, Validator, ValidatorConfig, bearer,
+    ANY_OPERATION, ClientPolicy, IssuerConfig, JwksCache, KeySet, LocalIssuer,
+    ManagedIdentityConfig, Rbac, RemoteJwksOptions, RemoteJwksValidator, Secret, SigningKey,
+    ValidationMode, Validator, ValidatorConfig, bearer,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -105,6 +107,8 @@ pub struct AuthOptions {
     pub extra_issuers: Vec<String>,
     /// JWKS document whose keys sign `extra_issuers` tokens (`--jwks-file`, `jwks` mode only).
     pub extra_jwks: Option<Vec<u8>>,
+    /// Remote JWKS endpoint whose keys auto-refresh on startup and key rotation (`--jwks-url`, `jwks` mode only).
+    pub extra_jwks_url: Option<Uri>,
     /// Additional accepted `aud` values (`--jwks-audience`), e.g. a seeded Azguard app ID.
     pub extra_audiences: Vec<String>,
 }
@@ -123,6 +127,7 @@ impl Default for AuthOptions {
             managed_identity_roles: vec!["Azure Service Bus Data Owner".to_owned()],
             extra_issuers: Vec::new(),
             extra_jwks: None,
+            extra_jwks_url: None,
             extra_audiences: Vec::new(),
         }
     }
@@ -179,13 +184,14 @@ pub struct AuthContext {
     rbac: Rbac,
     sas_rules: Arc<BTreeMap<String, SasRule>>,
     validator: Arc<Validator>,
+    remote_validator: Option<Arc<RemoteJwksValidator>>,
     clock: Arc<dyn Clock>,
     local_issuer: Option<Arc<LocalIssuer>>,
     managed_identity_header: Option<String>,
 }
 
 impl AuthContext {
-    /// Builds an [`AuthContext`] directly on `azuniverse-identity` (`Validator`, `Rbac`, `LocalIssuer`).
+    /// Builds an [`AuthContext`] directly on `azuniverse-identity` (`Validator`, `RemoteJwksValidator`, `Rbac`, `LocalIssuer`).
     ///
     /// # Errors
     ///
@@ -196,8 +202,38 @@ impl AuthContext {
         is_loopback: bool,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, AppError> {
-        if options.extra_jwks.is_some() && options.mode != AuthMode::Jwks {
-            return Err(ohno::app_err!("--jwks-file requires --auth jwks"));
+        Self::build_with_remote_options(
+            options,
+            issuer_base_url,
+            is_loopback,
+            clock,
+            RemoteJwksOptions::default(),
+        )
+    }
+
+    /// Builds an [`AuthContext`] with explicit [`RemoteJwksOptions`] (used by tests to avoid wall-clock waits).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError`] if the chosen mode violates loopback or JWKS requirements.
+    pub fn build_with_remote_options(
+        options: &AuthOptions,
+        issuer_base_url: &str,
+        is_loopback: bool,
+        clock: Arc<dyn Clock>,
+        remote_options: RemoteJwksOptions,
+    ) -> Result<Self, AppError> {
+        if options.extra_jwks.is_some() && options.extra_jwks_url.is_some() {
+            return Err(ohno::app_err!(
+                "--jwks-file and --jwks-url cannot be used together"
+            ));
+        }
+        if (options.extra_jwks.is_some() || options.extra_jwks_url.is_some())
+            && options.mode != AuthMode::Jwks
+        {
+            return Err(ohno::app_err!(
+                "--jwks-file and --jwks-url require --auth jwks"
+            ));
         }
         if matches!(options.mode, AuthMode::Off | AuthMode::Sas)
             && (!options.extra_issuers.is_empty() || !options.extra_audiences.is_empty())
@@ -206,16 +242,20 @@ impl AuthContext {
                 "--jwks-issuer and --jwks-audience require --auth jwks or --auth basic"
             ));
         }
-        if options.mode == AuthMode::Jwks
-            && options.extra_jwks.is_none() != options.extra_issuers.is_empty()
+        let has_external_keys = options.extra_jwks.is_some() || options.extra_jwks_url.is_some();
+        if options.mode == AuthMode::Jwks && has_external_keys != !options.extra_issuers.is_empty()
         {
             return Err(ohno::app_err!(
-                "--auth jwks needs --jwks-file and --jwks-issuer together"
+                "--auth jwks needs --jwks-file or --jwks-url together with --jwks-issuer"
             ));
         }
         let mut local_issuer = None;
         let mut managed_identity_header = None;
-        let mut issuers = options.extra_issuers.clone();
+        let mut issuers = if options.extra_jwks_url.is_some() {
+            Vec::new()
+        } else {
+            options.extra_issuers.clone()
+        };
         let mut key_set = KeySet::default();
 
         if options.managed_identity || options.mode == AuthMode::Jwks {
@@ -270,7 +310,7 @@ impl AuthContext {
         let v_cfg = ValidatorConfig {
             mode: validation_mode,
             issuers,
-            audiences,
+            audiences: audiences.clone(),
             ..ValidatorConfig::default()
         };
         v_cfg
@@ -278,6 +318,29 @@ impl AuthContext {
             .into_app_err("invalid --auth configuration")?;
         let validator = Validator::new(v_cfg, key_set, Arc::clone(&clock))
             .into_app_err("failed to build Entra ID token validator")?;
+
+        let remote_validator = match &options.extra_jwks_url {
+            Some(uri) => {
+                let http_clock = tick::Clock::new_tokio();
+                let client = azuniverse_http::client(&http_clock, remote_options.attempt_timeout)
+                    .into_app_err("failed to build outbound HTTP client for --jwks-url")?;
+                let cache = Arc::new(
+                    JwksCache::new(client, uri.clone(), http_clock, remote_options)
+                        .into_app_err("failed to configure --jwks-url cache")?,
+                );
+                let remote_cfg = ValidatorConfig {
+                    mode: ValidationMode::Jwks,
+                    issuers: options.extra_issuers.clone(),
+                    audiences,
+                    ..ValidatorConfig::default()
+                };
+                Some(Arc::new(
+                    RemoteJwksValidator::new(remote_cfg, cache, Arc::clone(&clock))
+                        .into_app_err("failed to build remote JWKS validator")?,
+                ))
+            }
+            None => None,
+        };
 
         let rbac = match options.authz {
             AuthzMode::Off => Rbac::off(),
@@ -304,6 +367,7 @@ impl AuthContext {
             rbac,
             sas_rules: Arc::new(rules),
             validator: Arc::new(validator),
+            remote_validator,
             clock,
             local_issuer,
             managed_identity_header,
@@ -330,7 +394,7 @@ impl AuthContext {
     /// # Errors
     ///
     /// Returns [`AuthFailure::Unauthorized`] if the token is missing, invalid, or expired.
-    pub fn authenticate_cbs(
+    pub async fn authenticate_cbs(
         &self,
         token_type: &str,
         token: &str,
@@ -349,7 +413,7 @@ impl AuthContext {
                     "JWT tokens are not accepted in --auth sas mode",
                 ));
             }
-            return self.verify_jwt_token(token.trim());
+            return self.verify_jwt_token(token.trim()).await;
         }
         Err(AuthFailure::Unauthorized("unsupported CBS token type"))
     }
@@ -359,7 +423,7 @@ impl AuthContext {
     /// # Errors
     ///
     /// Returns [`AuthFailure::Unauthorized`] (`401`) or [`AuthFailure::Forbidden`] (`403`).
-    pub fn authorize_http(
+    pub async fn authorize_http(
         &self,
         auth_header: Option<&str>,
         operation: Operation,
@@ -378,7 +442,7 @@ impl AuthContext {
                     "Bearer tokens are not accepted in --auth sas mode",
                 ));
             }
-            self.verify_jwt_token(jwt)?
+            self.verify_jwt_token(jwt).await?
         } else {
             return Err(AuthFailure::Unauthorized(
                 "unsupported Authorization scheme",
@@ -459,11 +523,20 @@ impl AuthContext {
         })
     }
 
-    fn verify_jwt_token(&self, token: &str) -> Result<GrantedAccess, AuthFailure> {
-        let principal = self
-            .validator
-            .validate(token)
-            .map_err(|rejected| AuthFailure::Unauthorized(rejected.reason()))?;
+    async fn verify_jwt_token(&self, token: &str) -> Result<GrantedAccess, AuthFailure> {
+        let principal = match &self.remote_validator {
+            Some(remote) => match remote.validate(token).await {
+                Ok(principal) => principal,
+                Err(remote_err) => self
+                    .validator
+                    .validate(token)
+                    .map_err(|_| AuthFailure::Unauthorized(remote_err.reason()))?,
+            },
+            None => self
+                .validator
+                .validate(token)
+                .map_err(|rejected| AuthFailure::Unauthorized(rejected.reason()))?,
+        };
         if !self.rbac.is_enforced() {
             return Ok(GrantedAccess::full());
         }
@@ -561,8 +634,8 @@ mod tests {
     use super::*;
     use azuniverse_clock::TestClock;
 
-    #[test]
-    fn verifies_hmac_sha256_sas_and_clock_driven_expiry() {
+    #[tokio::test]
+    async fn verifies_hmac_sha256_sas_and_clock_driven_expiry() {
         let clock = Arc::new(TestClock::frozen(
             UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         ));
@@ -581,27 +654,31 @@ mod tests {
             .expect("build auth ctx");
 
         let token = rule.sign("http://127.0.0.1:10041/orders", 1_700_000_060);
-        assert!(ctx.authorize_http(Some(&token), Operation::Send).is_ok());
+        assert!(
+            ctx.authorize_http(Some(&token), Operation::Send)
+                .await
+                .is_ok()
+        );
         assert!(matches!(
-            ctx.authorize_http(Some(&token), Operation::Listen),
+            ctx.authorize_http(Some(&token), Operation::Listen).await,
             Err(AuthFailure::Forbidden(_))
         ));
         assert!(matches!(
-            ctx.authorize_http(None, Operation::Send),
+            ctx.authorize_http(None, Operation::Send).await,
             Err(AuthFailure::Unauthorized(_))
         ));
 
         // Tampered signature must fail.
         let tampered = token.replace("skn=SendOnly", "skn=WrongKey");
         assert!(matches!(
-            ctx.authorize_http(Some(&tampered), Operation::Send),
+            ctx.authorize_http(Some(&tampered), Operation::Send).await,
             Err(AuthFailure::Unauthorized(_))
         ));
 
         // Advance TestClock past expiry -> must fail deterministically without sleep().
         clock.advance(Duration::from_secs(61));
         assert!(matches!(
-            ctx.authorize_http(Some(&token), Operation::Send),
+            ctx.authorize_http(Some(&token), Operation::Send).await,
             Err(AuthFailure::Unauthorized(_))
         ));
     }
@@ -634,8 +711,8 @@ mod tests {
         format!("Bearer {}", token.access_token)
     }
 
-    #[test]
-    fn jwks_mode_trusts_an_external_issuer_audience_and_roles() {
+    #[tokio::test]
+    async fn jwks_mode_trusts_an_external_issuer_audience_and_roles() {
         let clock = Arc::new(TestClock::frozen(
             UNIX_EPOCH + Duration::from_secs(1_700_000_000),
         ));
@@ -658,15 +735,20 @@ mod tests {
             "https://servicebus.azure.net",
             &["Azure Service Bus Data Sender"],
         );
-        assert!(ctx.authorize_http(Some(&sender), Operation::Send).is_ok());
+        assert!(
+            ctx.authorize_http(Some(&sender), Operation::Send)
+                .await
+                .is_ok()
+        );
         assert!(matches!(
-            ctx.authorize_http(Some(&sender), Operation::Listen),
+            ctx.authorize_http(Some(&sender), Operation::Listen).await,
             Err(AuthFailure::Forbidden(_))
         ));
 
         let app_owner = bearer_for(&azguard, sb_app_id, &["Azure Service Bus Data Owner"]);
         assert!(
             ctx.authorize_http(Some(&app_owner), Operation::Listen)
+                .await
                 .is_ok()
         );
 
@@ -676,7 +758,7 @@ mod tests {
             &["Azure Service Bus Data Owner"],
         );
         assert!(matches!(
-            ctx.authorize_http(Some(&wrong_aud), Operation::Send),
+            ctx.authorize_http(Some(&wrong_aud), Operation::Send).await,
             Err(AuthFailure::Unauthorized(_))
         ));
 
@@ -688,9 +770,109 @@ mod tests {
                     &["Azure Service Bus Data Owner"]
                 )),
                 Operation::Send
-            ),
+            )
+            .await,
             Err(AuthFailure::Unauthorized(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn jwks_url_auto_refreshes_across_key_rotation_without_restart() {
+        use axum::{Router, routing::get};
+        use std::sync::RwLock;
+
+        let clock = Arc::new(TestClock::frozen(
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        ));
+        let key1 = external_issuer(&clock, "http://127.0.0.1:10050");
+        let key2 = external_issuer(&clock, "http://127.0.0.1:10050");
+        let stranger = external_issuer(&clock, "http://127.0.0.1:10050");
+
+        let active_jwks = Arc::new(RwLock::new(key1.jwks().to_string()));
+        let app = Router::new().route(
+            "/keys",
+            get({
+                let active_jwks = Arc::clone(&active_jwks);
+                move || {
+                    let body = active_jwks.read().expect("jwks read").clone();
+                    async move { body }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let jwks_url = Uri::try_from(format!("http://{addr}/keys").as_str()).expect("jwks uri");
+        let opts = AuthOptions {
+            mode: AuthMode::Jwks,
+            authz: AuthzMode::Roles,
+            extra_issuers: vec![key1.issuer()],
+            extra_jwks_url: Some(jwks_url),
+            ..AuthOptions::default()
+        };
+        let remote_opts = RemoteJwksOptions {
+            miss_interval: Duration::ZERO,
+            retry_delay: Duration::ZERO,
+            retry_max_delay: Duration::ZERO,
+            ..RemoteJwksOptions::default()
+        };
+        let ctx = AuthContext::build_with_remote_options(
+            &opts,
+            "http://127.0.0.1:10041",
+            true,
+            clock.clone(),
+            remote_opts,
+        )
+        .expect("build remote auth ctx");
+
+        // 1. Key 1 triggers initial remote JWKS fetch and passes.
+        let tok1 = bearer_for(
+            &key1,
+            "https://servicebus.azure.net",
+            &["Azure Service Bus Data Owner"],
+        );
+        assert!(
+            ctx.authorize_http(Some(&tok1), Operation::Send)
+                .await
+                .is_ok()
+        );
+
+        // 2. Rotate upstream JWKS to Key 2 (simulating Azguard restart / key rotation).
+        *active_jwks.write().expect("jwks write") = key2.jwks().to_string();
+
+        // 3. Key 2 automatically refreshes the JWKS cache on unknown `kid` and passes without restart.
+        let tok2 = bearer_for(
+            &key2,
+            "https://servicebus.azure.net",
+            &["Azure Service Bus Data Sender"],
+        );
+        assert!(
+            ctx.authorize_http(Some(&tok2), Operation::Send)
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            ctx.authorize_http(Some(&tok2), Operation::Listen).await,
+            Err(AuthFailure::Forbidden(_))
+        ));
+
+        // 4. Unlisted stranger key is still rejected with 401.
+        let bad = bearer_for(
+            &stranger,
+            "https://servicebus.azure.net",
+            &["Azure Service Bus Data Owner"],
+        );
+        assert!(matches!(
+            ctx.authorize_http(Some(&bad), Operation::Send).await,
+            Err(AuthFailure::Unauthorized(_))
+        ));
+
+        server.abort();
     }
 
     #[test]
