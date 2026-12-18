@@ -20,16 +20,16 @@ publish = ["crates-io"]
 azbus-amqp = { version = "=0.1.1", path = "crates/azbus-amqp" }
 
 # Published Azuniverse platform crates (exact pins; never git dependencies).
-azuniverse-bench = { version = "=0.2.1" }
-azuniverse-clock = { version = "=0.2.1", default-features = false }
-azuniverse-events = { version = "=0.2.1" }
-azuniverse-faults = { version = "=0.2.1" }
-azuniverse-http = { version = "=0.2.1" }
-azuniverse-identity = { version = "=0.2.1" }
-azuniverse-runtime = { version = "=0.2.1" }
-azuniverse-seed = { version = "=0.2.1", default-features = false }
-azuniverse-store = { version = "=0.2.1" }
-azuniverse-tls = { version = "=0.2.1" }
+azuniverse-bench = { version = "=0.3.0" }
+azuniverse-clock = { version = "=0.3.0", default-features = false }
+azuniverse-events = { version = "=0.3.0" }
+azuniverse-faults = { version = "=0.3.0" }
+azuniverse-http = { version = "=0.3.0" }
+azuniverse-identity = { version = "=0.3.0" }
+azuniverse-runtime = { version = "=0.3.0" }
+azuniverse-seed = { version = "=0.3.0", default-features = false }
+azuniverse-store = { version = "=0.3.0" }
+azuniverse-tls = { version = "=0.3.0" }
 
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
 base64 = "0.23"
@@ -40,7 +40,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-tick = { version = "0.10", default-features = false, features = ["tokio"] }
+tick = { version = "0.11", default-features = false, features = ["tokio"] }
 # Socket/timer I/O seam for `azbus` only (ADR-0002, ADR-0004).
 tokio = { version = "1", default-features = false, features = ["io-util", "net", "rt", "rt-multi-thread", "signal", "sync", "time", "macros"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
