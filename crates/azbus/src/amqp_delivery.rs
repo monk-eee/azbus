@@ -587,6 +587,7 @@ pub(crate) async fn pump_deliveries<S: AsyncWrite + Unpin>(
                         sub_queue,
                         mode,
                         session_id,
+                        ..
                     } = &link.kind
                     {
                         Some((

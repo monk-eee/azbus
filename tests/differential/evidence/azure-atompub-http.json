@@ -1,0 +1,88 @@
+{
+  "api_version": "2021-05",
+  "captures": [
+    {
+      "body": "<entry xmlns=\"http://www.w3.org/2005/Atom\"><id>https://<namespace>.servicebus.windows.net/$namespaceinfo?api-version=2021-05</id><title type=\"text\"><namespace></title><updated><timestamp></updated><author><name><namespace></name></author><link rel=\"self\" href=\"https://<namespace>.servicebus.windows.net/$namespaceinfo?api-version=2021-05\"></link><content type=\"application/xml\"><NamespaceInfo xmlns=\"http://schemas.microsoft.com/netservices/2010/10/servicebus/connect\" xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\"><CreatedTime><timestamp></CreatedTime><MessagingSKU>Standard</MessagingSKU><ModifiedTime><timestamp></ModifiedTime><Name><namespace></Name><NamespaceType>Messaging</NamespaceType></NamespaceInfo></content></entry>",
+      "headers": {
+        "content-type": "application/atom+xml;type=entry;charset=utf-8"
+      },
+      "method": "GET",
+      "name": "atompub_namespaceinfo",
+      "path": "/$namespaceinfo?api-version=2021-05",
+      "status": 200
+    },
+    {
+      "body": "<entry xmlns=\"http://www.w3.org/2005/Atom\"><id>https://<namespace>.servicebus.windows.net/orders?api-version=2021-05</id><title type=\"text\">orders</title><published><timestamp></published><updated><timestamp></updated><author><name><namespace></name></author><link rel=\"self\" href=\"https://<namespace>.servicebus.windows.net/orders?api-version=2021-05\"/><content type=\"application/xml\"><QueueDescription xmlns=\"http://schemas.microsoft.com/netservices/2010/10/servicebus/connect\" xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\"><LockDuration>PT1M</LockDuration><MaxSizeInMegabytes>1024</MaxSizeInMegabytes><RequiresDuplicateDetection>false</RequiresDuplicateDetection><RequiresSession>false</RequiresSession><DefaultMessageTimeToLive>P14D</DefaultMessageTimeToLive><DeadLetteringOnMessageExpiration>true</DeadLetteringOnMessageExpiration><DuplicateDetectionHistoryTimeWindow>PT10M</DuplicateDetectionHistoryTimeWindow><MaxDeliveryCount>10</MaxDeliveryCount><EnableBatchedOperations>true</EnableBatchedOperations><SizeInBytes>0</SizeInBytes><MessageCount>0</MessageCount><IsAnonymousAccessible>false</IsAnonymousAccessible><AuthorizationRules></AuthorizationRules><Status>Active</Status><CreatedAt><timestamp></CreatedAt><UpdatedAt><timestamp></UpdatedAt><AccessedAt><timestamp></AccessedAt><SupportOrdering>true</SupportOrdering><CountDetails xmlns:d2p1=\"http://schemas.microsoft.com/netservices/2011/06/servicebus\"><d2p1:ActiveMessageCount>0</d2p1:ActiveMessageCount><d2p1:DeadLetterMessageCount>0</d2p1:DeadLetterMessageCount><d2p1:ScheduledMessageCount>0</d2p1:ScheduledMessageCount><d2p1:TransferMessageCount>0</d2p1:TransferMessageCount><d2p1:TransferDeadLetterMessageCount>0</d2p1:TransferDeadLetterMessageCount></CountDetails><AutoDeleteOnIdle>P10675199DT2H48M5.4775807S</AutoDeleteOnIdle><EnablePartitioning>false</EnablePartitioning><EntityAvailabilityStatus>Available</EntityAvailabilityStatus><EnableExpress>false</EnableExpress><MaxMessageSizeInKilobytes>256</MaxMessageSizeInKilobytes></QueueDescription></content></entry>",
+      "headers": {
+        "content-type": "application/atom+xml;type=entry;charset=utf-8",
+        "etag": "639331529857000000",
+        "strict-transport-security": "max-age=31536000"
+      },
+      "method": "GET",
+      "name": "atompub_get_queue",
+      "path": "/orders?api-version=2021-05",
+      "status": 200
+    },
+    {
+      "body": "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title type=\"text\">Publicly Listed Services</title><subtitle type=\"text\">This is the list of publicly-listed services currently available.</subtitle><id>uuid:<uuid>;id=1001852</id><updated><timestamp></updated><generator>Service Bus 1.1</generator></feed>",
+      "headers": {
+        "content-type": "application/atom+xml;type=feed;charset=utf-8",
+        "strict-transport-security": "max-age=31536000"
+      },
+      "method": "GET",
+      "name": "atompub_get_missing_queue",
+      "path": "/does-not-exist-xyz?api-version=2021-05",
+      "status": 200
+    },
+    {
+      "body": "<feed xmlns=\"http://www.w3.org/2005/Atom\"><title type=\"text\">Rules</title><id>https://<namespace>.servicebus.windows.net/events/subscriptions/urgent/rules?api-version=2021-05</id><updated><timestamp></updated><link rel=\"self\" href=\"https://<namespace>.servicebus.windows.net/events/subscriptions/urgent/rules?api-version=2021-05\"/><entry xml:base=\"https://<namespace>.servicebus.windows.net/events/subscriptions/urgent/rules?api-version=2021-05\"><id>https://<namespace>.servicebus.windows.net/events/subscriptions/urgent/rules/urgent-apac?api-version=2021-05</id><title type=\"text\">urgent-apac</title><published><timestamp></published><updated><timestamp></updated><link rel=\"self\" href=\"rules/urgent-apac?api-version=2021-05\"/><content type=\"application/xml\"><RuleDescription xmlns=\"http://schemas.microsoft.com/netservices/2010/10/servicebus/connect\" xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\"><Filter i:type=\"SqlFilter\"><SqlExpression>priority &gt;= 3 AND user.region = 'apac'</SqlExpression><CompatibilityLevel>20</CompatibilityLevel><Parameters/></Filter><Action i:type=\"SqlRuleAction\"><SqlExpression>SET processed_by = 'urgent-sub'</SqlExpression><CompatibilityLevel>20</CompatibilityLevel><Parameters/></Action><CreatedAt><timestamp></CreatedAt><Name>urgent-apac</Name></RuleDescription></content></entry></feed>",
+      "headers": {
+        "content-type": "application/atom+xml;type=feed;charset=utf-8",
+        "etag": "639331530373830000",
+        "strict-transport-security": "max-age=31536000"
+      },
+      "method": "GET",
+      "name": "atompub_list_rules",
+      "path": "/events/subscriptions/urgent/rules?api-version=2021-05",
+      "status": 200
+    },
+    {
+      "body": "",
+      "headers": {
+        "content-type": "application/xml; charset=utf-8",
+        "etag": "639331529857000000",
+        "strict-transport-security": "max-age=31536000"
+      },
+      "method": "POST",
+      "name": "http_send_message",
+      "path": "/orders/messages?api-version=2021-05",
+      "status": 201
+    },
+    {
+      "body": "{\"item\":\"live-rec\"}",
+      "headers": {
+        "brokerproperties": "{\"DeliveryCount\":1,\"EnqueuedTimeUtc\":\"Fri, 18 Dec 2026 01:14:27 GMT\",\"MessageId\":\"baa769bbd71c47e7b8df6f2f478f5600\",\"SequenceNumber\":12,\"State\":\"Active\",\"TimeToLive\":1209600}",
+        "content-type": "application/json",
+        "etag": "639331529857000000",
+        "strict-transport-security": "max-age=31536000"
+      },
+      "method": "DELETE",
+      "name": "http_receive_delete",
+      "path": "/orders/messages/head?timeout=5&api-version=2021-05",
+      "status": 200
+    },
+    {
+      "body": "",
+      "headers": {
+        "content-type": "application/xml; charset=utf-8",
+        "etag": "639331529857000000",
+        "strict-transport-security": "max-age=31536000"
+      },
+      "method": "DELETE",
+      "name": "http_receive_empty",
+      "path": "/orders/messages/head?timeout=1&api-version=2021-05",
+      "status": 204
+    }
+  ],
+  "service": "Azure Service Bus"
+}

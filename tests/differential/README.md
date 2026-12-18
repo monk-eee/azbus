@@ -30,6 +30,18 @@ uv run tests/differential/run_diff.py --mode compare --azbus target/debug/azbus 
 timestamps, and volatile sequence numbers before any report file is written and
 aborts if any forbidden pattern survives.
 
+## Archived live Azure evidence
+
+Sanitized live Azure Service Bus Standard recordings are archived under
+[`evidence/`](evidence/):
+
+- [`evidence/differential-report.json`](evidence/differential-report.json) and
+  [`evidence/differential-report.md`](evidence/differential-report.md) — **12/12 `exact`, 0 mismatch**
+  captured against a disposable Azure Service Bus Standard namespace using `probe.cs`.
+- [`evidence/azure-atompub-http.json`](evidence/azure-atompub-http.json) — sanitized live Azure
+  AtomPub XML (`/$namespaceinfo`, `GET /orders`, missing-entity `GET`, subscription rules) and
+  HTTP Data Plane (`POST /messages`, `DELETE /messages/head` `200`/`204`) wire shapes.
+
 ## Promoting entries to `exact`
 
 Only promote an operation in
