@@ -2,6 +2,7 @@
 
 #![allow(clippy::expect_used)] // Test assertions may panic on unexpected fixture failure.
 
+mod admin_peek;
 mod amqp_cassettes;
 mod amqp_spike;
 mod atompub_and_http;

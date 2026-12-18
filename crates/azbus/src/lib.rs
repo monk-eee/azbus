@@ -1,5 +1,6 @@
 //! Azbus server runtime, AMQP 1.0 accept loop, and CLI entrypoints.
 
+pub mod admin_peek;
 pub mod amqp_conn;
 pub mod amqp_convert;
 mod amqp_delivery;
@@ -282,14 +283,16 @@ pub async fn start_server(
         None => exec::spawn(serve_arty(http_listener, http_router, http_shutdown)),
     };
 
-    // Bind Azuniverse admin server (`/healthz`, `/readyz`, `/status`, optional `/faults`).
+    // Bind Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/admin/peek/{*entity}`, optional `/faults`).
     let admin_listener = bind_admin(options.runtime.admin_addr)
         .await
         .into_app_err("failed to bind Azuniverse admin listener")?;
     let admin_addr = admin_listener
         .local_addr()
         .into_app_err("failed to inspect Azuniverse admin listener address")?;
-    let mut admin = Admin::new("azbus", env!("CARGO_PKG_VERSION")).with_clock(clock);
+    let mut admin = Admin::new("azbus", env!("CARGO_PKG_VERSION"))
+        .with_clock(clock)
+        .with_routes(crate::admin_peek::admin_peek_router(store.clone()));
     if let Some(f) = &faults {
         admin = admin.with_routes(crate::faults::faults_admin_router(Arc::clone(f)));
     }

@@ -1025,7 +1025,7 @@ fn parse_paging(query: &BTreeMap<String, String>) -> (usize, usize) {
     (skip, top)
 }
 
-fn parse_query(raw: &str) -> BTreeMap<String, String> {
+pub(crate) fn parse_query(raw: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for pair in raw.split('&') {
         if pair.is_empty() {
@@ -1065,7 +1065,10 @@ const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn split_once_ignore_case<'a>(value: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
+pub(crate) fn split_once_ignore_case<'a>(
+    value: &'a str,
+    needle: &str,
+) -> Option<(&'a str, &'a str)> {
     let lower = value.to_ascii_lowercase();
     let needle_lower = needle.to_ascii_lowercase();
     let idx = lower.find(&needle_lower)?;
