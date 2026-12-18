@@ -22,8 +22,11 @@ use axum::http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header,
 };
 use axum::routing::get;
+use ring::rand::{SecureRandom as _, SystemRandom};
 use serde_json::{Map, Value as JsonValue};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Upper bound on inbound HTTP request bodies (4 MiB).
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -818,7 +821,28 @@ fn build_new_message_from_http(
         }
     }
 
+    if msg.message_id.is_none() {
+        msg.message_id = Some(generate_http_message_id());
+    }
+
     Ok(msg)
+}
+
+fn generate_http_message_id() -> String {
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    if SystemRandom::new().fill(&mut bytes).is_err() {
+        let n = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        bytes[..8].copy_from_slice(&n.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+        bytes[8..].copy_from_slice(&n.wrapping_mul(0xBF58_476D_1CE4_E5B9).to_be_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
 }
 
 fn build_http_message_response(
@@ -840,6 +864,9 @@ fn build_http_message_response(
         "EnqueuedTimeUtc".to_owned(),
         JsonValue::String(format_iso8601_utc(msg.enqueued_at_ms)),
     );
+    bp.insert("State".to_owned(), JsonValue::String("Active".to_owned()));
+    let ttl_secs = msg.expires_at_ms.saturating_sub(msg.enqueued_at_ms).max(0) / 1_000;
+    bp.insert("TimeToLive".to_owned(), JsonValue::Number(ttl_secs.into()));
     if let Some(token) = msg.lock_token {
         bp.insert(
             "LockToken".to_owned(),
