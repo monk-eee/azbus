@@ -22,6 +22,10 @@ ROOT = Path(__file__).resolve().parents[2]
 SDK_DIR = ROOT / "tests" / "sdk"
 # On both sides of a 64 KB frame, several frames, and just under the 256 KB message limit.
 SIZES = "65000,66000,200000,261000"
+# The Java SDK (7.17.12) reports success for 260,000 bytes without sending anything.
+JAVA_SIZES = "65000,66000,200000,255000"
+
+PROBE_TIMEOUT_S = 300
 
 
 def free_port() -> int:
@@ -48,7 +52,7 @@ def wait_ready(admin_port: int, proc: subprocess.Popen[str], timeout_s: float = 
 
 def large_probe(sdk: str, python_exe: str | None, ca: Path | None, env: dict[str, str]) -> tuple[list[str], Path]:
     """Command and directory for the large-message probe. With a CA it uses WebSockets and TLS."""
-    env["AZBUS_SIZES"] = SIZES
+    env["AZBUS_SIZES"] = JAVA_SIZES if sdk == "java" else SIZES
     env["AZBUS_TRANSPORT"] = "websocket" if ca else "amqp"
     if ca:
         env["AZBUS_CA"] = env["NODE_EXTRA_CA_CERTS"] = env["SSL_CERT_FILE"] = str(ca)
@@ -154,22 +158,26 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Pat
         else:
             raise ValueError(f"unknown sdk: {sdk}")
 
-        result = subprocess.run(probe_cmd, cwd=str(cwd), env=env, check=False)
-        if result.returncode != 0:
+        try:
+            returncode = subprocess.run(probe_cmd, cwd=str(cwd), env=env, check=False, timeout=PROBE_TIMEOUT_S).returncode
+        except subprocess.TimeoutExpired:
+            print(f"{sdk} probe did not finish within {PROBE_TIMEOUT_S}s", file=sys.stderr)
+            returncode = 1
+        if returncode != 0:
             proc.terminate()
             out, err = proc.communicate(timeout=5)
             print("--- azbus stdout ---", file=sys.stderr)
             print(out, file=sys.stderr)
             print("--- azbus stderr ---", file=sys.stderr)
             print(err, file=sys.stderr)
-        if result.returncode == 0 and record_out is not None and record_dir is not None:
+        if returncode == 0 and record_out is not None and record_dir is not None:
             # Give server connection teardown a brief moment to flush final Close frame.
             time.sleep(0.2)
             recorded = record_dir / "cassette.json"
             if recorded.is_file():
                 record_out.parent.mkdir(parents=True, exist_ok=True)
                 record_out.write_bytes(recorded.read_bytes())
-        return result.returncode
+        return returncode
     finally:
         if proc.poll() is None:
             proc.terminate()

@@ -74,9 +74,12 @@ impl ErrorCondition {
                 .as_ref()
                 .map_or(Value::Null, |d| Value::String(d.clone())),
         );
-        if !self.info.is_empty() {
-            fields.push(Value::Map(self.info.clone()));
-        }
+        // Always present: the Python SDK reads this field and waits forever without it.
+        fields.push(if self.info.is_empty() {
+            Value::Null
+        } else {
+            Value::Map(self.info.clone())
+        });
         Value::described_list(DESC_ERROR, fields)
     }
 

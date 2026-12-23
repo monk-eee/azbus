@@ -15,7 +15,7 @@ connection string and `--seed` startup configuration.
 ## Large messages and WebSockets (every SDK row)
 
 `--large amqp` and `--large websocket` send, receive and compare messages of 65,000, 66,000, 200,000 and 261,000
-bytes, and check that a message above 256 KB is refused with the SDK's own size error. The .NET row also sends on two
+bytes (255,000 for Java, which doesn't send larger ones), and check that a message above 256 KB is refused with the SDK's own size error. The .NET row also sends on two
 links of one session at once. `--large websocket` starts Azbus with `--tls-generate` and passes the generated CA through
 `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `connection_verify` (Python) or a Java trust store (needs `JAVA_HOME`). .NET and
 Go read `SSL_CERT_FILE` on Linux only.
