@@ -37,7 +37,7 @@ use crate::host_reg::HostRegistration;
 use crate::http_guard::HttpAccess;
 use crate::http_server::{HttpState, build_http_router};
 use crate::store::BrokerStore;
-use crate::tls::{TlsBundle, TlsListener, accept_amqp_tls, prepare_tls};
+use crate::tls::{TlsBundle, TlsConnection, TlsListener, accept_amqp_tls, prepare_tls};
 use crate::wire::{EntityName, QueueConfig};
 use axum::serve::ListenerExt as _;
 use azuniverse_clock::{Clock, SystemClock};
@@ -335,7 +335,8 @@ pub async fn start_server(
                                 match acceptor {
                                     Some(tls) => match accept_amqp_tls(&tls, stream).await {
                                         Ok(tls_stream) => {
-                                            if let Err(err) = serve_connection(tls_stream, conn_broker).await {
+                                            let stream = TlsConnection(tls_stream);
+                                            if let Err(err) = serve_connection(stream, conn_broker).await {
                                                 warn!(%peer, error = %err, "AMQPS connection closed with error");
                                             }
                                         }

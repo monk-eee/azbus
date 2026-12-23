@@ -6,9 +6,12 @@ use ohno::{AppError, IntoAppError as _};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
@@ -103,6 +106,69 @@ pub async fn accept_amqp_tls(
     }
 }
 
+/// A TLS connection that tells the client when it ends.
+///
+/// Without `close_notify` a client can't tell a finished connection from a cut one. A WebSocket
+/// is dropped without being shut down, so this happens on drop, and never waits.
+pub struct TlsConnection(pub(crate) TlsStream<TcpStream>);
+
+impl Drop for TlsConnection {
+    fn drop(&mut self) {
+        struct WithoutWaiting<'a>(&'a TcpStream);
+        impl io::Write for WithoutWaiting<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.try_write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (tcp, tls) = self.0.get_mut();
+        tls.send_close_notify();
+        while tls.wants_write() && matches!(tls.write_tls(&mut WithoutWaiting(tcp)), Ok(1..)) {}
+    }
+}
+
+impl AsyncRead for TlsConnection {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TlsConnection {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, bytes)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        slices: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, slices)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 /// [`axum::serve::Listener`] wrapper over [`TcpListener`] + [`TlsAcceptor`] for `serve_arty`.
 pub struct TlsListener {
     tcp: TcpListener,
@@ -117,7 +183,7 @@ impl TlsListener {
 }
 
 impl Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
+    type Io = TlsConnection;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
@@ -134,7 +200,7 @@ impl Listener for TlsListener {
                 }
             };
             match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)).await {
-                Ok(Ok(tls_stream)) => return (tls_stream, peer),
+                Ok(Ok(stream)) => return (TlsConnection(stream), peer),
                 Ok(Err(err)) => {
                     warn!(%peer, error = %err, "HTTPS TLS handshake rejected");
                 }

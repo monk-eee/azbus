@@ -12,6 +12,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use azuniverse_runtime::exec;
 use futures_util::{SinkExt as _, StreamExt as _};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tracing::warn;
 
@@ -21,6 +22,10 @@ const SUBPROTOCOLS: [&str; 2] = ["amqp", "AMQPWSB10"];
 const WS_DUPLEX_CAPACITY: usize = 64 * 1024;
 /// Maximum outbound binary WebSocket frame chunk size (32 KiB).
 const WS_FRAME_CHUNK: usize = 32 * 1024;
+
+/// How long a client that has closed AMQP gets to close the WebSocket itself. The Java SDK
+/// (7.17.12) uses a full CPU core for good if it receives a close first.
+const CLIENT_LEAVES_FIRST: Duration = Duration::from_secs(10);
 
 /// Axum handler for `GET /$servicebus/websocket` negotiating one of [`SUBPROTOCOLS`].
 pub async fn ws_amqp_handler(
@@ -38,9 +43,11 @@ pub async fn ws_amqp_handler(
 async fn pump_ws_amqp(socket: WebSocket, broker: BrokerState) {
     let (amqp_io, bridge_io) = tokio::io::duplex(WS_DUPLEX_CAPACITY);
     let amqp_task = exec::spawn_balanced(async move {
-        if let Err(err) = serve_connection(amqp_io, broker).await {
+        let result = serve_connection(amqp_io, broker).await;
+        if let Err(err) = &result {
             warn!(error = %err, "AMQP-over-WebSockets connection closed with error");
         }
+        result.is_ok()
     });
     let (mut to_client, mut from_client) = socket.split();
     let (mut from_broker, mut to_broker) = tokio::io::split(bridge_io);
@@ -69,12 +76,18 @@ async fn pump_ws_amqp(socket: WebSocket, broker: BrokerState) {
                     .await
                     .is_ok();
         }
-        let _ = to_client.send(Message::Close(None)).await;
+        (to_client, amqp_task.await.unwrap_or(false))
     };
-    tokio::pin!(outbound);
-    tokio::select! {
-        () = &mut outbound => {}
-        () = inbound => outbound.await,
-    }
-    let _ = amqp_task.await;
+    tokio::pin!(inbound, outbound);
+    let mut to_client = tokio::select! {
+        (to_client, ended_normally) = &mut outbound => {
+            if ended_normally {
+                let _ = tokio::time::timeout(CLIENT_LEAVES_FIRST, inbound).await;
+            }
+            to_client
+        }
+        () = &mut inbound => outbound.await.0,
+    };
+    // Sends a close, or the reply to the client's close.
+    let _ = to_client.close().await;
 }

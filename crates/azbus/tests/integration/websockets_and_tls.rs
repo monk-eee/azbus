@@ -708,6 +708,103 @@ fn websocket_carries_large_messages_both_ways_at_once() {
 }
 
 #[test]
+fn a_client_that_closes_the_websocket_gets_a_close_back() {
+    block_on_with(&BootOptions::new("azbus-ws-close-test"), |_| async {
+        let options = base_options(None, vec![]);
+        let server = start_server(&options, Arc::new(SystemClock))
+            .await
+            .expect("start");
+        let mut stream = open_websocket(server.http_addr).await;
+        // A masked close frame with code 1000.
+        stream
+            .write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8])
+            .await
+            .expect("close");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.expect("clean end");
+        assert_eq!(reply, [0x88, 0x02, 0x03, 0xe8]);
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
+/// The Java SDK never stops if Azbus closes the WebSocket first.
+#[test]
+fn a_client_that_closes_amqp_closes_the_websocket_first() {
+    block_on_with(&BootOptions::new("azbus-ws-leave-test"), |_| async {
+        let options = base_options(None, vec![]);
+        let server = start_server(&options, Arc::new(SystemClock))
+            .await
+            .expect("start");
+        let mut stream = open_websocket(server.http_addr).await;
+        let session = encode_ws_client_binary(&open_and_close());
+        stream.write_all(&session).await.expect("session");
+        let mut replies = Vec::new();
+        let closed = amqp_bytes(&Performative::Close { error: None });
+        while !replies.ends_with(&closed) {
+            replies.extend(read_ws_server_binary(&mut stream).await);
+        }
+        stream
+            .write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8])
+            .await
+            .expect("close");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.expect("clean end");
+        // The code shows that this answers the client. Azbus's own close has none.
+        assert_eq!(reply, [0x88, 0x02, 0x03, 0xe8]);
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
+fn open_and_close() -> Vec<u8> {
+    let open = Performative::Open(Open {
+        container_id: "close".to_owned(),
+        hostname: None,
+        max_frame_size: 65_536,
+        channel_max: 0,
+        idle_timeout_ms: None,
+    });
+    let mut session = PROTOCOL_AMQP.to_vec();
+    session.extend(amqp_bytes(&open));
+    session.extend(amqp_bytes(&Performative::Close { error: None }));
+    session
+}
+
+/// A TLS client reports an error, or keeps waiting, if the server leaves without saying so.
+#[test]
+fn tls_connections_end_with_close_notify() {
+    block_on_with(&BootOptions::new("azbus-tls-close-test"), |_| async {
+        let options = base_options(Some(azuniverse_tls::Settings::Generate), vec![]);
+        let server = start_server(&options, Arc::new(SystemClock))
+            .await
+            .expect("start");
+        let connector = build_client_tls(server.ca_certificate_pem.as_deref().expect("CA"));
+        let session = open_and_close();
+        let upgrade = format!(
+            "GET /$servicebus/websocket HTTP/1.1\r\nHost: localhost:{}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: amqp\r\n\r\n",
+            server.http_addr.port()
+        );
+        let mut websocket = upgrade.into_bytes();
+        websocket.extend(encode_ws_client_binary(&session));
+        websocket.extend([0x88, 0x80, 0, 0, 0, 0]);
+        for (addr, request) in [(server.amqp_addr, session), (server.http_addr, websocket)] {
+            let tcp = TcpStream::connect(addr).await.expect("connect");
+            let name = ServerName::try_from("localhost").expect("name");
+            let mut tls = connector.connect(name, tcp).await.expect("handshake");
+            tls.write_all(&request).await.expect("request");
+            // Fails with `UnexpectedEof` if the connection ends without `close_notify`.
+            let end = tls.read_to_end(&mut Vec::new()).await;
+            assert!(end.is_ok(), "{addr}: {end:?}");
+        }
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
+#[test]
 fn tls_generate_serves_amqps_and_https_atompub_with_local_ca() {
     let boot = BootOptions::new("azbus-tls-test");
     block_on_with(&boot, |_| async {
