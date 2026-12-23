@@ -34,6 +34,6 @@ python tests/sdk/run_sdk.py --azbus target/debug/azbus --sdk java
 python tests/sdk/run_sdk.py --azbus target/debug/azbus --sdk js --large websocket
 ```
 
-For JavaScript, run `npm install` inside `tests/sdk/js` first. For Python, install `azure-servicebus>=7.14.0` and `websocket-client` inside a virtualenv.
+For JavaScript, run `npm install` inside `tests/sdk/js` first. For Python, install `azure-servicebus>=7.14.0` (the first version that knows `UseDevelopmentEmulator=true`) and `websocket-client` inside a virtualenv.
 
 CI runs all five rows automatically in [sdk-matrix.yml](../../.github/workflows/sdk-matrix.yml).

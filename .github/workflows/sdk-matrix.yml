@@ -47,14 +47,18 @@ jobs:
           if-no-files-found: error
 
   sdk:
-    name: SDK (${{ matrix.sdk }})
+    name: SDK (${{ matrix.sdk }}${{ matrix.python-sdk }})
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        sdk: [dotnet, python, js, java, go]
+        sdk: [dotnet, js, java, go]
+        include:
+          # Before 7.15.0 the Python SDK decodes frames more strictly.
+          - {sdk: python, python-sdk: '==7.14.0'}
+          - {sdk: python, python-sdk: '>=7.15.0'}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -92,7 +96,7 @@ jobs:
         if: matrix.sdk == 'python'
         run: |
           python -m venv "$RUNNER_TEMP/sdk-venv"
-          "$RUNNER_TEMP/sdk-venv/bin/pip" install --quiet "azure-servicebus>=7.14.0" websocket-client
+          "$RUNNER_TEMP/sdk-venv/bin/pip" install --quiet "azure-servicebus${{ matrix.python-sdk }}" websocket-client
       - name: Install JavaScript SDK dependencies
         if: matrix.sdk == 'js'
         working-directory: tests/sdk/js

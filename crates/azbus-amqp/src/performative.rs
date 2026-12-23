@@ -303,6 +303,22 @@ impl DeliveryState {
     }
 }
 
+/// A performative with all its fields. AMQP allows leaving out empty ones at the end, but the
+/// Python SDK before 7.15.0 reads them by position and fails if they are missing.
+fn complete(descriptor: u64, mut fields: Vec<Value>) -> Value {
+    let count = match descriptor {
+        DESC_OPEN => 10,
+        DESC_BEGIN => 8,
+        DESC_ATTACH => 14,
+        DESC_FLOW | DESC_TRANSFER => 11,
+        DESC_DISPOSITION => 6,
+        DESC_DETACH => 3,
+        _ => 1,
+    };
+    fields.resize(count, Value::Null);
+    Value::described_list(descriptor, fields)
+}
+
 /// Decoded AMQP 1.0 transport performative (plus trailing payload for `Transfer`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Performative {
@@ -400,7 +416,7 @@ impl Performative {
         let mut out = Vec::new();
         match self {
             Self::Open(open) => {
-                let value = Value::described_list(
+                let value = complete(
                     DESC_OPEN,
                     vec![
                         Value::String(open.container_id.clone()),
@@ -415,7 +431,7 @@ impl Performative {
                 encode_value(&value, &mut out);
             }
             Self::Begin(begin) => {
-                let value = Value::described_list(
+                let value = complete(
                     DESC_BEGIN,
                     vec![
                         begin.remote_channel.map_or(Value::Null, Value::Ushort),
@@ -458,11 +474,11 @@ impl Performative {
                     fields.push(Value::Null); // desired-capabilities
                     fields.push(Value::Map(attach.properties.clone())); // properties
                 }
-                let value = Value::described_list(DESC_ATTACH, fields);
+                let value = complete(DESC_ATTACH, fields);
                 encode_value(&value, &mut out);
             }
             Self::Flow(flow) => {
-                let value = Value::described_list(
+                let value = complete(
                     DESC_FLOW,
                     vec![
                         flow.next_incoming_id.map_or(Value::Null, Value::Uint),
@@ -502,12 +518,12 @@ impl Performative {
                     fields.push(Value::Null); // 8: resume
                     fields.push(Value::Bool(true)); // 9: aborted
                 }
-                let value = Value::described_list(DESC_TRANSFER, fields);
+                let value = complete(DESC_TRANSFER, fields);
                 encode_value(&value, &mut out);
                 out.extend_from_slice(&tx.payload);
             }
             Self::Disposition(disp) => {
-                let value = Value::described_list(
+                let value = complete(
                     DESC_DISPOSITION,
                     vec![
                         Value::Bool(disp.role.as_bool()),
@@ -522,7 +538,7 @@ impl Performative {
                 encode_value(&value, &mut out);
             }
             Self::Detach(detach) => {
-                let value = Value::described_list(
+                let value = complete(
                     DESC_DETACH,
                     vec![
                         Value::Uint(detach.handle),
@@ -537,11 +553,11 @@ impl Performative {
             }
             Self::End { error } => {
                 let fields = error.as_ref().map_or_else(Vec::new, |e| vec![e.to_value()]);
-                encode_value(&Value::described_list(DESC_END, fields), &mut out);
+                encode_value(&complete(DESC_END, fields), &mut out);
             }
             Self::Close { error } => {
                 let fields = error.as_ref().map_or_else(Vec::new, |e| vec![e.to_value()]);
-                encode_value(&Value::described_list(DESC_CLOSE, fields), &mut out);
+                encode_value(&complete(DESC_CLOSE, fields), &mut out);
             }
         }
         out
