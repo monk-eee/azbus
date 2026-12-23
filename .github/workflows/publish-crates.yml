@@ -40,12 +40,57 @@ jobs:
       - run: python -m unittest discover -s scripts -p "test_*.py"
       - run: python -m unittest discover -s packaging -p "test_*.py"
 
+  # A dry run can start from any branch, so it runs the full checks.
   verify:
     needs: [audits]
+    if: ${{ inputs.dry_run }}
     uses: ./.github/workflows/rust.yml
 
+  # A real publish relies on the checks that the tag's own release passed.
+  released:
+    needs: [audits]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a finished release of this tag and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            echo "::error::Start a real publish from the version tag, not from $GITHUB_REF_NAME"
+            exit 1
+          fi
+          python3 packaging/release.py version --tag "$GITHUB_REF_NAME"
+          # A branch can be named like a tag and edit release.yml. Main can't skip its checks.
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_SHA is not on main"
+            exit 1
+          fi
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=push&status=success&head_sha=$GITHUB_SHA" \
+            --jq '[.workflow_runs[] | select(.path == ".github/workflows/release.yml" and .event == "push" and .status == "completed" and .conclusion == "success" and .head_branch == env.GITHUB_REF_NAME and .head_sha == env.GITHUB_SHA)][0].html_url // empty')
+          if [[ -z "$run" ]]; then
+            echo "::error::No successful Release run was started by pushing $GITHUB_REF_NAME at $GITHUB_SHA. Finish that release first"
+            exit 1
+          fi
+          echo "Released and checked by $run" | tee -a "$GITHUB_STEP_SUMMARY"
+
   publish:
-    needs: [verify]
+    needs: [audits, verify, released]
+    # One of the two checks is always skipped. The one for this kind of run must pass.
+    if: >-
+      ${{ !cancelled() && needs.audits.result == 'success' &&
+      ((inputs.dry_run && needs.verify.result == 'success') ||
+      (!inputs.dry_run && needs.released.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: release
@@ -55,6 +100,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - run: rustup show
       - name: Authenticate with crates.io via GitHub OIDC

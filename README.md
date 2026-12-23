@@ -18,7 +18,7 @@ Run official Azure Service Bus SDKs (.NET, Python, JavaScript, Java, and Go) loc
 
 ## Status
 
-**[`v0.1.2`](https://github.com/monk-eee/azbus/releases/tag/v0.1.2) published (`azbus-amqp` and `azbus` on [crates.io](https://crates.io/crates/azbus), Homebrew `monk-eee/tap/azbus`, multi-arch `ghcr.io/monk-eee/azbus:0.1.2`, and 6 signed native binaries on GitHub Releases).**
+**[`v0.1.2`](https://github.com/monk-eee/azbus/releases/tag/v0.1.2) published (`azbus-amqp` and `azbus` on [crates.io](https://crates.io/crates/azbus), Homebrew `monk-eee/tap/azbus`, and 6 signed native binaries on GitHub Releases).**
 The two-crate Rust workspace (`azbus-amqp` and `azbus`) runs on published `azuniverse-*` `=0.3.0` crates and the Microsoft Oxidizer/`arty` runtime. All five official Azure Service Bus SDKs (`.NET`, `Python`, `JavaScript`, `Java`, and `Go`) pass CI (`sdk-matrix.yml`) over `127.0.0.1:10040` (`UseDevelopmentEmulator=true`):
 
 - **Queues & `$management`**: SASL (`MSSBCBS`, `PLAIN`, `ANONYMOUS`), `$cbs` `put-token`, single & `0x80013700` batch send, `PeekLock`/`ReceiveAndDelete`, `Complete`/`Abandon`/`DeadLetter`, `$deadletterqueue`, `peek-message`, `renew-lock`, `update-disposition`, `defer` + `receive-by-sequence-number`, `schedule-message`/`cancel-scheduled-message`, SQLite WAL persistence with `TestClock`, idempotent `--seed azbus.toml`, sanitized AMQP wire cassettes (`--record-dir`), and `status`/`doctor`/`reset --yes`/`env` CLI commands.
@@ -42,12 +42,13 @@ cargo install azbus --locked
 azbus serve --in-memory --queue orders
 ```
 
-Or run the multi-arch distroless container from GHCR (no Rust toolchain required):
+There is no published container image yet. To use a container, build it from a checkout:
 
 ```sh
+docker build -t azbus:local .
 docker run --rm \
   -p 127.0.0.1:10040:10040 -p 127.0.0.1:10041:10041 -p 127.0.0.1:10042:10042 \
-  ghcr.io/monk-eee/azbus:0.1.2 \
+  azbus:local \
   serve --bind 0.0.0.0 --in-memory --queue orders
 ```
 
@@ -106,23 +107,19 @@ azbus serve --in-memory --queue orders \
 
 ### GitHub Actions
 
-Run Azbus as a `services:` container (no SQL Server sidecar required):
+Download the release binary and run it next to your tests:
 
 ```yaml
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      azbus:
-        image: ghcr.io/monk-eee/azbus:0.1.2
-        ports:
-          - 10040:10040
-          - 10041:10041
-          - 10042:10042
     steps:
       - uses: actions/checkout@v4
-      - name: Wait for Azbus
-        run: curl --noproxy 127.0.0.1 --fail --retry 15 --retry-connrefused http://127.0.0.1:10042/readyz
+      - name: Start Azbus
+        run: |
+          curl -fsSL https://github.com/monk-eee/azbus/releases/download/v0.1.3/azbus-0.1.3-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$RUNNER_TEMP" azbus
+          "$RUNNER_TEMP/azbus" serve --in-memory --queue orders &
+          curl --noproxy 127.0.0.1 --fail --retry 15 --retry-connrefused http://127.0.0.1:10042/readyz
       - name: Run integration tests
         env:
           SERVICEBUS_CONNECTION_STRING: "Endpoint=sb://127.0.0.1:10040;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;"
@@ -131,7 +128,7 @@ jobs:
 
 ### Azure DevOps Pipelines
 
-Run Azbus as a sidecar service container on Microsoft-hosted Ubuntu agents (`azure-pipelines.yml`):
+Do the same on Microsoft-hosted Ubuntu agents (`azure-pipelines.yml`). Azbus and the tests share one step, so Azbus runs for as long as the tests do:
 
 ```yaml
 trigger:
@@ -140,23 +137,14 @@ trigger:
 pool:
   vmImage: ubuntu-latest
 
-resources:
-  containers:
-    - container: azbus
-      image: ghcr.io/monk-eee/azbus:0.1.2
-      ports:
-        - 10040:10040
-        - 10041:10041
-        - 10042:10042
-
-services:
-  azbus: azbus
-
 steps:
   - script: |
+      set -e
+      curl -fsSL https://github.com/monk-eee/azbus/releases/download/v0.1.3/azbus-0.1.3-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$(Agent.TempDirectory)" azbus
+      "$(Agent.TempDirectory)/azbus" serve --in-memory --queue orders &
+      trap 'kill %1' EXIT
       curl --noproxy 127.0.0.1 --fail --retry 15 --retry-connrefused http://127.0.0.1:10042/readyz
-    displayName: Wait for Azbus
-  - script: dotnet test
+      dotnet test
     displayName: Run Service Bus integration tests
     env:
       SERVICEBUS_CONNECTION_STRING: "Endpoint=sb://127.0.0.1:10040;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;"

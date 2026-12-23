@@ -8,6 +8,7 @@ All notable changes to Azbus will be documented in this file.
 - **WebSockets work with the official .NET, Python, JavaScript and Java SDKs.** Azbus now accepts the trailing slash that .NET adds to the path and the `AMQPWSB10` protocol name that the others ask for. Before this, WebSocket connections from .NET, Python and JavaScript failed. CI now tests all five SDKs over WebSocket and TLS. Large messages in both directions at once no longer hang the connection.
 - `ServerOptions` and `HttpState` have a new field for these settings. This only affects Rust code that builds them directly.
 - **Large sends no longer break the connection.** Activity on any queue could interrupt Azbus while it was reading a large message. The connection then dropped and the message wasn't stored. SDKs saw an error and could retry, but a fire-and-forget send was lost without one. In rare cases, content that contained AMQP frames could be stored as a separate message.
+- **Container image:** releases now publish `ghcr.io/monk-eee/azbus` for amd64 and arm64. The README sent people to this image before it existed. Linux binaries now run on systems with glibc 2.36 or later.
 
 ## [0.1.3] - 2026-12-19
 

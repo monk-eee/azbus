@@ -4,9 +4,17 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      image_only:
+        description: Build and test only the container image, from the Linux archives
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+env:
+  IMAGE: ghcr.io/monk-eee/azbus
 
 concurrency:
   group: release-${{ github.ref }}
@@ -50,62 +58,144 @@ jobs:
 
   verify:
     needs: [metadata, audits]
+    if: ${{ !inputs.image_only }}
     uses: ./.github/workflows/rust.yml
+
+  # Separate from the other archives and checks so that the image never waits for a Mac.
+  # Nothing is published before `verify` passes.
+  linux:
+    needs: [metadata, audits]
+    uses: ./.github/workflows/archive.yml
+    with:
+      version: ${{ needs.metadata.outputs.version }}
+      targets: |
+        [{"runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu"},
+         {"runner": "ubuntu-24.04-arm", "target": "aarch64-unknown-linux-gnu"}]
 
   archives:
     needs: [metadata, verify]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - runner: macos-15
-            target: aarch64-apple-darwin
-          - runner: windows-2025
-            target: x86_64-pc-windows-msvc
-          - runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-    runs-on: ${{ matrix.runner }}
+    uses: ./.github/workflows/archive.yml
+    with:
+      version: ${{ needs.metadata.outputs.version }}
+      targets: |
+        [{"runner": "macos-15-intel", "target": "x86_64-apple-darwin"},
+         {"runner": "macos-15", "target": "aarch64-apple-darwin"},
+         {"runner": "windows-2025", "target": "x86_64-pc-windows-msvc"},
+         {"runner": "windows-11-arm", "target": "aarch64-pc-windows-msvc"}]
+
+  image:
+    needs: [metadata, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     env:
       RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
-      RELEASE_TARGET: ${{ matrix.target }}
-      RELEASE_BINARY: ${{ format('target/{0}/release/azbus{1}', matrix.target, endsWith(matrix.target, '-windows-msvc') && '.exe' || '') }}
-      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          python-version: '3.12'
-      - run: rustup target add ${{ matrix.target }}
-      - run: cargo build --locked --release -p azbus --bin azbus --target ${{ matrix.target }}
-      - name: Smoke-test the native binary
-        shell: bash
+          pattern: native-*-unknown-linux-gnu
+          path: dist
+          merge-multiple: true
+      - name: Stage the archived binaries, not a second build
         run: |
           set -euo pipefail
-          actual=$("$RELEASE_BINARY" --version | tr -d '\r')
-          expected="azbus ${RELEASE_VERSION}"
-          if [[ "$actual" != "$expected" ]]; then
-            echo "expected '$expected', got '$actual'" >&2
-            exit 1
-          fi
-          echo "verified: $actual"
-      - name: Package native binary archive with license texts
-        run: python packaging/release.py archive --target "${{ env.RELEASE_TARGET }}" --binary "${{ env.RELEASE_BINARY }}" --output dist
+          install -d prebuilt/data
+          for pair in amd64:x86_64 arm64:aarch64; do
+            dest="prebuilt/linux/${pair%:*}"
+            mkdir -p "$dest"
+            tar -xzf "dist/azbus-${RELEASE_VERSION}-${pair#*:}-unknown-linux-gnu.tar.gz" -C "$dest" azbus
+          done
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          context: .
+          target: prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: false
+          outputs: type=oci,dest=azbus.oci.tar
+          tags: ${{ env.IMAGE }}:${{ env.RELEASE_VERSION }}
+          labels: |
+            org.opencontainers.image.version=${{ env.RELEASE_VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          sbom: true
+          provenance: mode=max
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: native-${{ matrix.target }}
-          path: dist/*
+          name: image-candidate
+          path: azbus.oci.tar
           if-no-files-found: error
+          compression-level: 0
+
+  image-smoke:
+    needs: [metadata, image]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, arch: amd64}
+          - {runner: ubuntu-24.04-arm, arch: arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: image-candidate
+      - name: Load the image for this architecture
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq skopeo
+          skopeo --override-arch "$ARCH" copy oci-archive:azbus.oci.tar docker-daemon:azbus:smoke
+      - name: Send and receive as a non-root user on a read-only filesystem
+        run: python3 packaging/smoke_image.py --image azbus:smoke --arch "${{ matrix.arch }}" --version "${{ needs.metadata.outputs.version }}"
+
+  image-publish:
+    needs: [metadata, verify, image-smoke]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: image-candidate
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: push
+        name: Publish the tested image under its version
+        env:
+          RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq skopeo
+          skopeo copy --all --preserve-digests --digestfile digest.txt \
+            oci-archive:azbus.oci.tar "docker://$IMAGE:$RELEASE_VERSION"
+          echo "digest=$(cat digest.txt)" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
   bundle:
-    needs: [metadata, archives]
+    needs: [metadata, verify, linux, archives]
     runs-on: ubuntu-24.04
     env:
       RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
@@ -198,3 +288,20 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --notes "$notes" --generate-notes \
             --title "Azbus $RELEASE_VERSION" "${flags[@]}" dist/*
+
+  image-latest:
+    needs: [metadata, image-publish, publish]
+    if: ${{ !contains(needs.metadata.outputs.version, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Point latest at the released image
+        run: |
+          docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE@${{ needs.image-publish.outputs.digest }}"
