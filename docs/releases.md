@@ -31,7 +31,7 @@ gh attestation verify azbus-<version>-x86_64-unknown-linux-gnu.tar.gz --repo mon
 
 ## Container image
 
-Releases up to v0.1.3 have no container image. From the next release, the
+From v0.1.4, the
 [release workflow](../.github/workflows/release.yml) publishes
 `ghcr.io/monk-eee/azbus` for amd64 and arm64. It uses the binaries from the
 Linux archives, runs as user `65532`, and is

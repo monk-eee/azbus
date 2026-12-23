@@ -256,3 +256,57 @@ fn an_error_always_has_its_three_fields() {
     };
     assert_eq!(fields.as_list().map(<[Value]>::len), Some(3));
 }
+
+/// The Python SDK before 7.15.0 reads the fields of a frame by position, also empty ones.
+#[test]
+fn frames_have_all_their_fields() {
+    let count = |performative: &Performative| {
+        let (value, _) = decode_value(&performative.encode()).expect("value");
+        let Value::Described(_, fields) = value else {
+            panic!("expected a described list");
+        };
+        fields.as_list().map_or(0, <[Value]>::len)
+    };
+    let open = Performative::Open(Open {
+        container_id: "azbus".to_owned(),
+        hostname: None,
+        max_frame_size: 65_536,
+        channel_max: 255,
+        idle_timeout_ms: None,
+    });
+    let begin = Performative::Begin(Begin {
+        remote_channel: None,
+        next_outgoing_id: 1,
+        incoming_window: 1,
+        outgoing_window: 1,
+        handle_max: 1,
+    });
+    let attach = Performative::Attach(Attach {
+        name: "link".to_owned(),
+        handle: 0,
+        role: Role::Sender,
+        snd_settle_mode: None,
+        rcv_settle_mode: None,
+        source: None,
+        target: None,
+        is_coordinator: false,
+        initial_delivery_count: None,
+        max_message_size: None,
+        properties: Vec::new(),
+    });
+    let transfer = Performative::Transfer(Transfer {
+        handle: 0,
+        delivery_id: None,
+        delivery_tag: None,
+        message_format: 0,
+        settled: true,
+        more: false,
+        state: None,
+        aborted: false,
+        payload: Vec::new(),
+    });
+    assert_eq!(
+        [&open, &begin, &attach, &transfer].map(count),
+        [10, 8, 14, 11]
+    );
+}

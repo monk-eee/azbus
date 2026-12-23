@@ -1,0 +1,67 @@
+name: Mac alert
+
+# Pull requests skip the Mac checks, so a Mac failure first shows up on main.
+on:
+  workflow_run:
+    workflows: [Repository checks]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  checks: read
+  issues: write
+
+jobs:
+  report:
+    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      COMMIT: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Open or update an issue if a Mac job didn't pass on main
+        run: |
+          set -euo pipefail
+          jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | contains("(macos-")) | [.id, .conclusion, .html_url, .name] | @tsv')
+          if [[ -z "$jobs" ]]; then
+            echo "::error::Run $RUN_ID has no Mac job. Was it renamed?"
+            exit 1
+          fi
+          failed=""
+          missing=""
+          while IFS=$'\t' read -r id result url name; do
+            case "$result" in
+              success) ;;
+              cancelled)
+                # GitHub also records a hang and a missing Mac as cancelled. Only the annotation differs.
+                why=$(gh api "repos/$GH_REPO/check-runs/$id/annotations" --jq '.[].message' </dev/null)
+                case "$why" in
+                  *"run was canceled by"*) echo "$name was cancelled by hand" ;;
+                  *"exceeded the maximum execution time"*) failed+="- $name ran over its time limit, so something probably hung. $url"$'\n' ;;
+                  *"not acquired by Runner"*) missing+="- $name never started, because GitHub had no Mac free. $url"$'\n' ;;
+                  *) failed+="- $name was cancelled, and GitHub doesn't say why. $url"$'\n' ;;
+                esac ;;
+              *) failed+="- $name ended with: $result. $url"$'\n' ;;
+            esac
+          done <<< "$jobs"
+
+          report() {
+            local title=$1 body="On main at $COMMIT:"$'\n\n'"$2" issue
+            issue=$(gh issue list --state open --author "app/github-actions" --limit 100 --json number,title |
+              jq --arg title "$title" '[.[] | select(.title == $title)][0].number // empty')
+            if [[ -n "$issue" ]]; then
+              gh issue comment "$issue" --body "$body"
+            else
+              gh issue create --title "$title" --assignee "$GITHUB_REPOSITORY_OWNER" --body "$body
+          Pull requests skip the Mac checks, so main is where problems show up. A release can't be published until they pass on its commit. Close this issue once they pass on main again."
+            fi
+          }
+          if [[ -n "$failed" ]]; then report "Mac checks failed on main" "$failed"; fi
+          if [[ -n "$missing" ]]; then
+            report "Mac checks didn't run on main" "$missing"$'\n'"To try again: \`gh run rerun $RUN_ID --failed\`"$'\n'
+          fi

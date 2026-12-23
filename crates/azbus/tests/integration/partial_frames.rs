@@ -490,3 +490,209 @@ fn a_client_that_asks_for_a_flow_gets_one() {
     })
     .expect("arty boot");
 }
+
+fn body_of(payload: &[u8]) -> Vec<u8> {
+    match AmqpMessage::decode(payload).expect("message").body {
+        MessageBody::Data(data) => data.concat(),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// A flow from a client that has seen `seen` transfer frames and takes `window` more.
+fn client_flow(seen: u32, window: u32, link: Option<(u32, u32)>) -> Flow {
+    Flow {
+        next_incoming_id: Some(1 + seen),
+        incoming_window: window,
+        next_outgoing_id: 1,
+        outgoing_window: 2048,
+        handle: link.map(|(handle, _)| handle),
+        delivery_count: link.map(|_| 0),
+        link_credit: link.map(|(_, credit)| credit),
+        available: None,
+        drain: false,
+        echo: false,
+    }
+}
+
+impl Client {
+    /// Stores one message in `orders` for each body, and attaches a receiver with handle 2.
+    async fn receive_later(&mut self, bodies: &[Vec<u8>]) {
+        for (id, body) in (1..).zip(bodies) {
+            self.write_interrupted(&send(id, body)).await;
+            assert_eq!(self.accepted().await, id);
+        }
+        self.write(&attach(2, Role::Receiver, "orders")).await;
+        self.read().await.expect("attached");
+    }
+
+    async fn transfer(&mut self) -> Transfer {
+        match self.read().await {
+            Some(Performative::Transfer(transfer)) => transfer,
+            other => panic!("expected a transfer, got {other:?}"),
+        }
+    }
+
+    /// Asks for a flow, which would come after any transfer that was already sent.
+    async fn expect_nothing_more(&mut self, seen: u32) {
+        let mut ask = client_flow(seen, 0, None);
+        ask.echo = true;
+        self.write(&Performative::Flow(ask)).await;
+        let reply = self.read().await;
+        assert!(matches!(reply, Some(Performative::Flow(_))), "{reply:?}");
+    }
+}
+
+#[test]
+fn deliveries_wait_for_the_window_of_the_client() {
+    block_on_with(&BootOptions::new("azbus-client-window"), |_| async {
+        let mut client = Client::connect().await;
+        let bodies: Vec<_> = (0..10).map(|n| vec![n; 20]).collect();
+        client.receive_later(&bodies).await;
+        let mut received = Vec::new();
+        for window in [3, 1, 6] {
+            let seen = u32::try_from(received.len()).expect("fits");
+            let link = (seen == 0).then_some((2, 10));
+            client
+                .write(&Performative::Flow(client_flow(seen, window, link)))
+                .await;
+            for _ in 0..window {
+                received.push(body_of(&client.transfer().await.payload));
+            }
+            client.expect_nothing_more(seen + window).await;
+        }
+        assert_eq!(received, bodies);
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn a_large_delivery_continues_after_the_next_flow() {
+    block_on_with(&BootOptions::new("azbus-client-window-large"), |_| async {
+        let mut client = Client::connect().await;
+        client.receive_later(&[vec![b'x'; LARGE]]).await;
+        client
+            .write(&Performative::Flow(client_flow(0, 1, Some((2, 5)))))
+            .await;
+        let first = client.transfer().await;
+        assert!(first.more);
+        client.expect_nothing_more(1).await;
+
+        // The answer to a drain counts the message, so it comes after the rest of it.
+        let mut drain = client_flow(1, 1, Some((2, 5)));
+        drain.drain = true;
+        client.write(&Performative::Flow(drain)).await;
+        let second = client.transfer().await;
+        assert!(!second.more);
+        let whole = [first.payload, second.payload].concat();
+        assert_eq!(body_of(&whole), vec![b'x'; LARGE]);
+        let Some(Performative::Flow(drained)) = client.read().await else {
+            panic!("expected the link to be drained");
+        };
+        assert_eq!(
+            (drained.link_credit, drained.delivery_count),
+            (Some(0), Some(5))
+        );
+        assert_eq!(drained.next_outgoing_id, 3, "after both transfers");
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn a_link_that_closes_takes_its_waiting_delivery_with_it() {
+    block_on_with(&BootOptions::new("azbus-client-window-detach"), |_| async {
+        let mut client = Client::connect().await;
+        client.receive_later(&[vec![b'x'; LARGE]]).await;
+        client
+            .write_interrupted(&frames(1, 2, b"small").concat())
+            .await;
+        assert_eq!(client.accepted().await, 2);
+        client
+            .write(&Performative::Flow(client_flow(0, 1, Some((2, 5)))))
+            .await;
+        assert!(client.transfer().await.more);
+        client
+            .write(&Performative::Detach(Detach {
+                handle: 2,
+                closed: true,
+                error: None,
+            }))
+            .await;
+        let reply = client.read().await;
+        assert!(matches!(reply, Some(Performative::Detach(_))), "{reply:?}");
+
+        client.write(&attach(3, Role::Receiver, "other")).await;
+        client.read().await.expect("attached");
+        client
+            .write(&Performative::Flow(client_flow(1, 5, Some((3, 5)))))
+            .await;
+        assert_eq!(body_of(&client.transfer().await.payload), b"small");
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn two_busy_links_take_turns_when_the_window_opens_one_frame_at_a_time() {
+    block_on_with(&BootOptions::new("azbus-client-window-turns"), |_| async {
+        let mut client = Client::connect().await;
+        client.receive_later(&vec![b"orders".to_vec(); 5]).await;
+        for id in 6..=10 {
+            let wire = frames(1, id, b"other").concat();
+            client.write_interrupted(&wire).await;
+            assert_eq!(client.accepted().await, id);
+        }
+        client.write(&attach(3, Role::Receiver, "other")).await;
+        client.read().await.expect("attached");
+        for handle in [2, 3] {
+            let credit = client_flow(0, 0, Some((handle, 5)));
+            client.write(&Performative::Flow(credit)).await;
+        }
+        let mut received = Vec::new();
+        for seen in 0..6 {
+            let flow = client_flow(seen, 1, None);
+            client.write(&Performative::Flow(flow)).await;
+            received.push(body_of(&client.transfer().await.payload));
+        }
+        let from_orders = received.iter().filter(|body| *body == b"orders").count();
+        assert_eq!(from_orders, 3, "{received:?}");
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn a_client_can_lower_its_credit_below_what_is_on_the_way() {
+    block_on_with(&BootOptions::new("azbus-lower-credit"), |_| async {
+        let mut client = Client::connect().await;
+        client.receive_later(&vec![b"x".to_vec(); 10]).await;
+        let credit = client_flow(0, 100, Some((2, 5)));
+        client.write(&Performative::Flow(credit)).await;
+        for _ in 0..5 {
+            client.transfer().await;
+        }
+        // The client has seen two messages and wants one more, but five were sent.
+        let mut lower = client_flow(2, 100, Some((2, 1)));
+        lower.delivery_count = Some(2);
+        lower.echo = true;
+        for flow in [
+            lower,
+            Flow {
+                echo: true,
+                ..client_flow(5, 100, None)
+            },
+        ] {
+            client.write(&Performative::Flow(flow)).await;
+            let reply = client.read().await;
+            let Some(Performative::Flow(answer)) = reply else {
+                panic!("expected no message, got {reply:?}");
+            };
+            assert!(answer.link_credit.is_none_or(|credit| credit == 0));
+        }
+        // Without a limit, the rest arrives.
+        let mut more = client_flow(5, 100, Some((2, u32::MAX)));
+        more.delivery_count = Some(5);
+        client.write(&Performative::Flow(more)).await;
+        for _ in 0..5 {
+            client.transfer().await;
+        }
+    })
+    .expect("arty boot");
+}
