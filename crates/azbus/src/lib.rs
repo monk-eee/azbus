@@ -6,8 +6,10 @@ pub mod amqp_convert;
 mod amqp_delivery;
 pub mod atompub_xml;
 pub mod auth;
+mod broker_properties;
 pub mod cassette;
 pub mod cli;
+mod clock_admin;
 pub mod conformance;
 pub mod events;
 pub mod faults;
@@ -40,7 +42,7 @@ use crate::http_server::{HttpState, build_http_router};
 use crate::store::BrokerStore;
 use crate::tls::{TlsBundle, prepare_tls};
 use crate::wire::{EntityName, QueueConfig};
-use azuniverse_clock::{Clock, SystemClock};
+use azuniverse_clock::{Clock, SystemClock, TestClock};
 use azuniverse_runtime::{
     Admin, AdminAccess, RuntimeConfig, Shutdown, TlsListener, bind_admin, exec, serve_admin,
     serve_arty, shutdown_on_signal,
@@ -142,6 +144,15 @@ where
 pub async fn start_server(
     options: &ServerOptions,
     clock: Arc<dyn Clock>,
+) -> Result<RunningServer, AppError> {
+    start(options, clock, None).await
+}
+
+/// `test_clock` is the controllable part of `clock`, which the admin server then exposes.
+async fn start(
+    options: &ServerOptions,
+    clock: Arc<dyn Clock>,
+    test_clock: Option<TestClock>,
 ) -> Result<RunningServer, AppError> {
     let location = match &options.runtime.location {
         Some(dir) => Location::Disk(DiskLayout {
@@ -309,7 +320,7 @@ pub async fn start_server(
         None => exec::spawn(serve_arty(http_listener, http_router, http_shutdown)),
     };
 
-    // Bind Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/admin/peek/{*entity}`, optional `/faults`).
+    // Bind Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/admin/peek/{*entity}`, optional `/faults` and `/clock`).
     let admin_listener = bind_admin(options.runtime.admin_addr)
         .await
         .into_app_err("failed to bind Azuniverse admin listener")?;
@@ -322,6 +333,9 @@ pub async fn start_server(
         .with_routes(crate::admin_peek::admin_peek_router(store.clone()));
     if let Some(f) = &faults {
         admin = admin.with_routes(crate::faults::faults_admin_router(Arc::clone(f)));
+    }
+    if let Some(test_clock) = test_clock {
+        admin = admin.with_routes(crate::clock_admin::clock_admin_router(test_clock));
     }
     let readiness = admin.readiness();
     let admin_shutdown = shutdown.clone();
@@ -400,11 +414,12 @@ pub async fn start_server(
 /// Returns [`AppError`] on startup or runtime failure.
 pub async fn run_serve(options: ServerOptions) -> Result<(), AppError> {
     let shutdown_on_stdin_eof = options.shutdown_on_stdin_eof;
-    let clock: Arc<dyn Clock> = match options.runtime.test_clock.to_clock() {
-        Some(test_clock) => Arc::new(test_clock),
+    let test_clock = options.runtime.test_clock.to_clock();
+    let clock: Arc<dyn Clock> = match &test_clock {
+        Some(test_clock) => Arc::new(test_clock.clone()),
         None => Arc::new(SystemClock),
     };
-    let server = start_server(&options, clock).await?;
+    let server = start(&options, clock, test_clock).await?;
     let http_scheme = if server.is_tls { "https" } else { "http" };
     let amqp_proto = if server.is_tls { "AMQPS" } else { "AMQP 1.0" };
     println!(

@@ -181,7 +181,7 @@ fn fault_http_response(spec: &FaultSpec) -> Response<Body> {
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
-fn json_response(status: StatusCode, payload: &serde_json::Value) -> Response<Body> {
+pub(crate) fn json_response(status: StatusCode, payload: &serde_json::Value) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, CONTENT_TYPE_JSON)

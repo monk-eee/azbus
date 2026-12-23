@@ -72,7 +72,7 @@ curl --noproxy 127.0.0.1 --fail http://127.0.0.1:10042/readyz
 curl --noproxy 127.0.0.1 --fail 'http://127.0.0.1:10041/orders?api-version=2021-05'
 ```
 
-For durable state, pass `--location ./data`. Copy that directory before you upgrade to a new version: 0.2.0 changes its format, and older versions can't open it afterwards. To seed queues, topics, subscriptions, and SQL-92 rules declaratively, pass `--seed azbus.toml` (or `--import-ms-config Config.json` to reuse an existing Microsoft Service Bus emulator config).
+For durable state, pass `--location ./data`. Stop Azbus and copy that directory before you upgrade to a new version: 0.2.0 changes its format, and older versions can't open it afterwards. To seed queues, topics, subscriptions, and SQL-92 rules declaratively, pass `--seed azbus.toml` (or `--import-ms-config Config.json` to reuse an existing Microsoft Service Bus emulator config).
 
 ## Interoperability with Azuniverse
 
@@ -95,12 +95,13 @@ azbus serve --in-memory --queue orders \
 
 | Product | Azure service | Default ports | Latest |
 | --- | --- | --- | --- |
-| **[Azuniverse](https://github.com/monk-eee/azuniverse)** | Optional shared host, local CA, `TestClock` fan-out & Workbench `/ui` | `10010` admin/UI, `10011` identity | `v0.3.0` |
-| **[Azuifer](https://github.com/monk-eee/azuifer)** | Azure Storage (Blob, Queue, Table, DFS, Files) | `10000`–`10004` data, `10005` admin | `v0.5.2` |
-| **[Azcipher](https://github.com/monk-eee/azcipher)** | Azure Key Vault (Secrets, Keys, Certificates) | `10020` HTTPS, `10021` admin | `v0.2.0` |
+| **[Azuniverse](https://github.com/monk-eee/azuniverse)** | Optional shared host, local CA, `TestClock` fan-out & Workbench `/ui` | `10010` admin/UI, `10011` identity | `v0.3.7` |
+| **[Azuifer](https://github.com/monk-eee/azuifer)** | Azure Storage (Blob, Queue, Table, DFS, Files) | `10000`–`10004` data, `10005` admin | `v0.5.3` |
+| **[Azcipher](https://github.com/monk-eee/azcipher)** | Azure Key Vault (Secrets, Keys, Certificates) | `10020` HTTPS, `10021` admin | `v0.2.4` |
 | **Azbus** *(this repo)* | Azure Service Bus (AMQP 1.0, AtomPub, WebSockets) | `10040` AMQP, `10041` HTTP, `10042` admin | `v0.2.0` |
-| **[Azguard](https://github.com/monk-eee/azguard)** | Microsoft Entra ID (OIDC, OAuth 2.0, Managed Identity, MISE) | `10050` OIDC, `10051` admin | `v0.1.3` |
-| **[Azcrate](https://github.com/monk-eee/azcrate)** | Azure Container Registry (OCI v2 & `/acr/v1/*`) | `10060` HTTPS, `10061` admin | `v0.1.2` |
+| **[Azguard](https://github.com/monk-eee/azguard)** | Microsoft Entra ID (OIDC, OAuth 2.0, Managed Identity, MISE) | `10050` OIDC, `10051` admin | `v0.3.0` |
+| **[Azcrate](https://github.com/monk-eee/azcrate)** | Azure Container Registry (OCI v2 & `/acr/v1/*`) | `10060` HTTPS, `10061` admin | `v0.1.4` |
+| **[Azforge](https://github.com/monk-eee/azforge)** | GitHub and Azure Repos (Git and REST) | `10070` HTTP, `10071` admin | `v0.1.2` |
 
 ## Use in CI (GitHub Actions & Azure DevOps)
 
@@ -157,7 +158,7 @@ Every port can be overridden via CLI flags (`--amqp-port`, `--http-port`, `--adm
 | --- | --- |
 | `10040` | AMQP 1.0 TCP listener (plaintext for `UseDevelopmentEmulator=true`, AMQPS when TLS is enabled) |
 | `10041` | HTTP/HTTPS listener (AtomPub Administration REST, HTTP Data Plane, AMQP-over-WebSockets) |
-| `10042` | Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/metrics`) |
+| `10042` | Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/metrics`, `/admin/peek/<entity>`, `/clock` with `--test-clock`, `/faults` with `--fault-injection`) |
 
 ## Host names and web apps
 
@@ -180,6 +181,32 @@ Only add names and web apps you trust. They get the same access as any local pro
 Every official SDK can use `AmqpWebSockets` (or its equivalent) on port `10041`. The SDKs use `wss://`, so start Azbus with `--tls-generate` and trust the CA file it prints. The JavaScript SDK takes the port from `Endpoint`, Go connects in your `NewWebSocketConn` function, and the others take a custom endpoint address such as `https://localhost:10041`. See the [SDK probes](tests/sdk) for a working example in each language.
 
 In a browser, the JavaScript SDK always uses WebSockets, and the browser adds the page's own `Origin`. Allow that page, for example with `--allow-origin http://localhost:3000`, and trust the CA in the browser or operating system. The Python SDK sends the Azbus address as its `Origin`, so it needs no setting. Neither do the other SDKs outside a browser.
+
+## Moving time in tests
+
+With `--test-clock` you can test scheduled messages, expiry and locks without waiting. The clock starts at the current time, or stands still at a time you give, such as `--test-clock=2030-01-01T00:00:00Z`. Azbus then has to listen on a loopback address.
+
+```sh
+azbus serve --in-memory --queue orders --test-clock
+curl -X POST 'http://127.0.0.1:10042/clock/advance?by=PT1H'
+```
+
+| Request to the admin port | Effect |
+| --- | --- |
+| `GET /clock` | Shows the time |
+| `POST /clock/advance?by=PT1H` | Moves it forward. Also takes days (`P1D`), minutes (`PT5M`) and seconds (`PT30S`). |
+| `POST /clock/set?at=2030-01-01T00:00:00Z` | Sets it |
+| `POST /clock/freeze`, `POST /clock/resume` | Stops it, or lets it run again |
+
+A waiting receiver gets a message that has become due within about a quarter of a second. If sign-in is on, tokens are checked against this clock too, so they can expire when you move it. An `azuniverse` host that Azbus is registered with passes on changes of its own clock.
+
+## Message properties over HTTP
+
+A send to `POST /<entity>/messages` takes these names in the `BrokerProperties` header: `MessageId`, `CorrelationId`, `SessionId`, `PartitionKey`, `Label`, `To`, `ReplyTo`, `ReplyToSessionId`, `ContentType`, `TimeToLive` (in seconds) and `ScheduledEnqueueTimeUtc`, for example `"Sun, 06 Nov 2033 08:49:37 GMT"` or `"2033-11-06T08:49:37Z"`. They work as over AMQP. Azbus answers `400` to a value it can't use and names the property.
+
+- **Other names have no effect,** as in Azure. That includes the ones only the server sets, such as `SequenceNumber`, and also misspelled ones. `ViaPartitionKey` and `ForcePersistence` have no effect in Azbus either.
+- **Custom headers are always stored as text.** Azure turns unquoted numbers, `true` and `false` into typed values.
+- **Batches over HTTP aren't supported.** Azbus answers `400` to `Content-Type: application/vnd.microsoft.servicebus.json`. Send one message per request, or use an SDK.
 
 ## Many unsettled messages
 

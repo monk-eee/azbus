@@ -9,6 +9,7 @@ use crate::atompub_xml::{
     render_topic_feed,
 };
 use crate::auth::{AuthContext, AuthFailure, Operation};
+use crate::broker_properties;
 use crate::http_guard::{Guard, HttpAccess, guard};
 use crate::store::BrokerStore;
 use crate::wire::{
@@ -32,6 +33,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Upper bound on inbound HTTP request bodies (4 MiB).
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Azure takes this exact type, without parameters, for a JSON array of messages.
+const CONTENT_TYPE_BATCH: &str = "application/vnd.microsoft.servicebus.json";
 const CONTENT_TYPE_ENTRY: &str = "application/atom+xml;type=entry;charset=utf-8";
 const CONTENT_TYPE_FEED: &str = "application/atom+xml;type=feed;charset=utf-8";
 const CONTENT_TYPE_XML: &str = "application/xml;charset=utf-8";
@@ -766,52 +769,18 @@ fn build_new_message_from_http(
         ..NewMessage::default()
     };
 
-    if let Some(raw_bp) = headers
-        .get("brokerproperties")
-        .and_then(|v| v.to_str().ok())
+    if msg
+        .content_type
+        .as_deref()
+        .is_some_and(|media| media.eq_ignore_ascii_case(CONTENT_TYPE_BATCH))
     {
-        let parsed: JsonValue = serde_json::from_str(raw_bp).map_err(|err| {
-            ServiceBusError::InvalidArgument(format!("invalid BrokerProperties JSON: {err}"))
-        })?;
-        if let Some(obj) = parsed.as_object() {
-            if let Some(s) = obj.get("MessageId").and_then(JsonValue::as_str) {
-                msg.message_id = Some(s.to_owned());
-            }
-            if let Some(s) = obj.get("CorrelationId").and_then(JsonValue::as_str) {
-                msg.correlation_id = Some(s.to_owned());
-            }
-            if let Some(s) = obj.get("SessionId").and_then(JsonValue::as_str) {
-                msg.session_id = Some(s.to_owned());
-            }
-            if let Some(s) = obj.get("PartitionKey").and_then(JsonValue::as_str) {
-                msg.partition_key = Some(s.to_owned());
-            }
-            if let Some(s) = obj.get("Label").and_then(JsonValue::as_str) {
-                msg.subject = Some(s.to_owned());
-            }
-            if let Some(s) = obj.get("To").and_then(JsonValue::as_str) {
-                msg.to = Some(s.to_owned());
-            }
-            if let Some(s) = obj.get("ReplyTo").and_then(JsonValue::as_str) {
-                msg.reply_to = Some(s.to_owned());
-            }
-            if let Some(s) = obj.get("ReplyToSessionId").and_then(JsonValue::as_str) {
-                msg.reply_to_session_id = Some(s.to_owned());
-            }
-            if let Some(s) = obj.get("ContentType").and_then(JsonValue::as_str) {
-                msg.content_type = Some(s.to_owned());
-            }
-            if let Some(ttl_secs) = obj.get("TimeToLive").and_then(JsonValue::as_f64)
-                && ttl_secs.is_finite()
-                && ttl_secs > 0.0
-            {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                {
-                    msg.ttl_ms = Some((ttl_secs * 1_000.0) as u64);
-                }
-            }
-        }
+        return Err(ServiceBusError::InvalidArgument(
+            "Azbus doesn't support batches over HTTP. Send one message per request, \
+             or send the batch over AMQP."
+                .to_owned(),
+        ));
     }
+    broker_properties::read(headers, &mut msg)?;
 
     for (name, val) in headers {
         let key = name.as_str();
@@ -903,6 +872,18 @@ fn build_http_message_response(
     }
     if let Some(s) = &msg.reply_to {
         bp.insert("ReplyTo".to_owned(), JsonValue::String(s.clone()));
+    }
+    if let Some(s) = &msg.reply_to_session_id {
+        bp.insert("ReplyToSessionId".to_owned(), JsonValue::String(s.clone()));
+    }
+    if let Some(s) = &msg.partition_key {
+        bp.insert("PartitionKey".to_owned(), JsonValue::String(s.clone()));
+    }
+    if let Some(at) = msg.scheduled_enqueue_ms {
+        bp.insert(
+            "ScheduledEnqueueTimeUtc".to_owned(),
+            JsonValue::String(broker_properties::format_http_date(at)),
+        );
     }
 
     let mut builder = Response::builder().status(status);
