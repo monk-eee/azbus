@@ -648,6 +648,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                                 mode,
                                 &mut client_attach,
                                 held_sessions,
+                                conn_granted,
                             )
                             .await
                         }
@@ -685,6 +686,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                         mode,
                         &mut client_attach,
                         held_sessions,
+                        conn_granted,
                     )
                     .await
                 }
@@ -750,9 +752,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
         if permitted {
             Ok(kind)
         } else {
-            Err(ServiceBusError::Unauthorized(
-                "missing or insufficient CBS token for requested Service Bus link".to_owned(),
-            ))
+            Err(not_permitted())
         }
     });
 
@@ -904,6 +904,12 @@ pub(crate) async fn write_frame<S: AsyncWrite + Unpin>(
     io.write_frame(frame).await
 }
 
+fn not_permitted() -> ServiceBusError {
+    ServiceBusError::Unauthorized(
+        "missing or insufficient CBS token for requested Service Bus link".to_owned(),
+    )
+}
+
 async fn attach_outbound_entity(
     broker: &BrokerState,
     entity: EntityName,
@@ -911,7 +917,13 @@ async fn attach_outbound_entity(
     mode: ReceiveMode,
     client_attach: &mut Attach,
     held_sessions: &mut HeldSessions,
+    conn_granted: &GrantedAccess,
 ) -> Result<LinkKind, ServiceBusError> {
+    let enforced = broker.auth.as_ref().is_some_and(AuthContext::is_enforced);
+    if enforced && !conn_granted.permits(Operation::Listen) {
+        // Before it could lock a session.
+        return Err(not_permitted());
+    }
     let requires_session = if sub_queue == SubQueue::Main {
         broker.store.entity_requires_session(entity.clone()).await?
     } else {

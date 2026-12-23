@@ -1085,3 +1085,33 @@ fn a_link_releases_only_its_own_session() {
     })
     .expect("boot");
 }
+
+#[test]
+fn a_receiver_without_permission_does_not_lock_the_session() {
+    use crate::auth::{AuthContext, AuthMode, AuthOptions};
+
+    block_on_with(&BootOptions::new("azbus-session-permission"), |_| async {
+        let (broker, clock) = broker().await;
+        let options = AuthOptions {
+            mode: AuthMode::Sas,
+            ..AuthOptions::default()
+        };
+        let auth = AuthContext::build(&options, "http://127.0.0.1", true, Arc::new(clock));
+        let broker = broker.with_auth(auth.expect("auth"));
+        // It never presents a token.
+        let mut stranger = client(&broker).await;
+        stranger
+            .attach(1, Role::Receiver, "by-session", false)
+            .await;
+        let reply = stranger.read().await;
+        assert!(
+            matches!(
+                &reply,
+                Some(Performative::Detach(Detach { error: Some(_), .. }))
+            ),
+            "{reply:?}"
+        );
+        assert_eq!(held(&broker).await, [""; 0]);
+    })
+    .expect("boot");
+}
