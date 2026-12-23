@@ -133,6 +133,7 @@ pub fn evaluate_filter(filter: &RuleFilter, message: &BrokerMessage) -> Result<b
                 scheduled_enqueue_ms: message.scheduled_enqueue_ms,
                 application_properties: message.application_properties.clone(),
                 body: Vec::new(),
+                large_body: None,
             };
             eval_sql_filter(&ast, &probe)
         }

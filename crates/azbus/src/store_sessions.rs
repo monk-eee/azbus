@@ -1,9 +1,10 @@
 //! Duplicate detection window and Message Sessions persistence on [`BrokerStore`] (ADR-0007).
 
 use crate::store::{
-    BrokerStore, RawMessageRow, load_entity_settings, next_lock_token, sql_err, store_err,
+    BrokerStore, MESSAGE_COLUMNS, RawMessageRow, load_entity_settings, sql_err, store_err,
     sweep_queue,
 };
+use crate::store_bodies::{Claim, Taken, take_rows};
 use crate::wire::{BrokerMessage, EntityName, ReceiveMode, ServiceBusError, SubQueue};
 use azuniverse_store::rusqlite::{OptionalExtension as _, Transaction, params};
 use std::sync::Arc;
@@ -216,14 +217,42 @@ impl BrokerStore {
         mode: ReceiveMode,
         max_count: usize,
     ) -> Result<Vec<BrokerMessage>, ServiceBusError> {
+        self.receive_for_session_up_to(
+            entity_path,
+            sub_queue,
+            session_id,
+            mode,
+            max_count,
+            usize::MAX,
+        )
+        .await
+    }
+
+    /// Like [`Self::receive_for_session`], but stops before the bodies exceed `max_bytes`.
+    /// Returns at least one message if there is one.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::receive_for_session`].
+    pub async fn receive_for_session_up_to(
+        &self,
+        entity_path: EntityName,
+        sub_queue: SubQueue,
+        session_id: String,
+        mode: ReceiveMode,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<BrokerMessage>, ServiceBusError> {
         if max_count == 0 {
             return Ok(Vec::new());
         }
         let now_ms = self.clock.now_millis();
         let counter = Arc::clone(&self.token_counter);
         let limit = i64::try_from(max_count).unwrap_or(100);
-        self.store
-            .write(move |tx| -> Result<Vec<BrokerMessage>, ServiceBusError> {
+        let receiver_path = entity_path.clone();
+        let taken = self
+            .store
+            .write(move |tx| -> Result<Vec<Taken>, ServiceBusError> {
                 let settings = load_entity_settings(tx, entity_path.as_str())?;
                 sweep_queue(
                     tx,
@@ -234,78 +263,36 @@ impl BrokerStore {
                 )?;
 
                 let mut stmt = tx
-                    .prepare(
-                        "SELECT sequence_number, delivery_count, enqueued_at_ms, expires_at_ms,
-                                scheduled_enqueue_ms, message_id, correlation_id, session_id,
-                                partition_key, content_type, subject, to_addr, reply_to,
-                                reply_to_session_id, application_properties, body,
-                                dead_letter_reason, dead_letter_description
-                         FROM messages
+                    .prepare_cached(&format!(
+                        "SELECT {MESSAGE_COLUMNS} FROM messages
                          WHERE entity_path = ?1 AND sub_queue = ?2
                            AND state = 'active' AND session_id = ?3
                          ORDER BY sequence_number ASC
-                         LIMIT ?4",
-                    )
+                         LIMIT ?4"
+                    ))
                     .map_err(sql_err)?;
-                let fetched: Vec<RawMessageRow> = stmt
+                let rows = stmt
                     .query_map(
                         params![entity_path.as_str(), sub_queue.as_tag(), session_id, limit],
                         RawMessageRow::from_row,
                     )
-                    .map_err(sql_err)?
-                    .collect::<Result<Vec<_>, _>>()
                     .map_err(sql_err)?;
-                drop(stmt);
-
-                let mut delivered = Vec::with_capacity(fetched.len());
-                for item in fetched {
-                    let new_delivery_count = item.delivery_count.saturating_add(1);
-                    let (lock_token, locked_until_ms) = match mode {
-                        ReceiveMode::ReceiveAndDelete => {
-                            tx.execute(
-                                "DELETE FROM messages
-                                 WHERE entity_path = ?1 AND sub_queue = ?2 AND sequence_number = ?3",
-                                params![
-                                    entity_path.as_str(),
-                                    sub_queue.as_tag(),
-                                    item.sequence_number
-                                ],
-                            )
-                            .map_err(sql_err)?;
-                            (None, None)
-                        }
-                        ReceiveMode::PeekLock => {
-                            let token = next_lock_token(&counter, now_ms, item.sequence_number);
-                            let until = now_ms.saturating_add(settings.lock_duration_ms);
-                            tx.execute(
-                                "UPDATE messages
-                                 SET state = 'locked', lock_token = ?1, locked_until_ms = ?2,
-                                     delivery_count = ?3
-                                 WHERE entity_path = ?4 AND sub_queue = ?5 AND sequence_number = ?6",
-                                params![
-                                    token.as_bytes().as_slice(),
-                                    until,
-                                    new_delivery_count,
-                                    entity_path.as_str(),
-                                    sub_queue.as_tag(),
-                                    item.sequence_number,
-                                ],
-                            )
-                            .map_err(sql_err)?;
-                            (Some(token), Some(until))
-                        }
-                    };
-                    delivered.push(item.into_broker_message(
-                        sub_queue,
-                        lock_token,
-                        locked_until_ms,
-                        new_delivery_count,
-                    ));
-                }
-                Ok(delivered)
+                let claim = Claim {
+                    entity_path: entity_path.as_str(),
+                    sub_queue,
+                    mode,
+                    counter: &counter,
+                    now_ms,
+                    lock_duration_ms: settings.lock_duration_ms,
+                };
+                take_rows(rows, max_bytes)?
+                    .into_iter()
+                    .map(|item| claim.take(tx, item))
+                    .collect()
             })
             .await
-            .map_err(store_err)?
+            .map_err(store_err)??;
+        self.read_bodies(&receiver_path, taken).await
     }
 
     /// Reads the persisted opaque state blob for `session_id`.

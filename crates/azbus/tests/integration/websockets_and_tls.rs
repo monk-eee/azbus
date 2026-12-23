@@ -48,6 +48,7 @@ fn base_options(tls: Option<azuniverse_tls::Settings>, queues: Vec<EntityName>) 
         events_endpoint: None,
         host_admin_url: None,
         shutdown_on_stdin_eof: false,
+        max_message_size: azbus::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE,
     }
 }
 

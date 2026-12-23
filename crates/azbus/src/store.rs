@@ -1,8 +1,9 @@
 //! SQLite WAL broker persistence for Azbus over `azuniverse-store` and `azuniverse-clock`.
 
+use crate::store_bodies::{Claim, Taken, take_rows};
 use crate::wire::{
-    BrokerMessage, EntityName, LockToken, NewMessage, PropertyValue, QueueConfig, ReceiveMode,
-    SequenceNumber, ServiceBusError, SubQueue,
+    BrokerMessage, EntityName, LargeBody, LockToken, NewMessage, PropertyValue, QueueConfig,
+    ReceiveMode, SequenceNumber, ServiceBusError, SubQueue,
 };
 use azuniverse_clock::Clock;
 use azuniverse_store::anyspawn::Spawner;
@@ -148,6 +149,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::sql(4, MIGRATION_V4),
     Migration::sql(5, MIGRATION_V5),
     Migration::sql(6, MIGRATION_V6),
+    Migration::sql(7, crate::store_bodies::MIGRATION_V7),
 ];
 
 /// Azbus SQLite schema descriptor for `azuniverse-store`.
@@ -179,6 +181,17 @@ impl BrokerStore {
         let store = Store::open_with(location, BROKER_SCHEMA, StoreOptions::default(), spawner)
             .await
             .map_err(store_err)?;
+        store
+            .write(|tx| {
+                tx.execute(
+                    "DELETE FROM large_bodies WHERE id NOT IN
+                     (SELECT large_body_id FROM messages WHERE large_body_id IS NOT NULL)",
+                    [],
+                )
+                .map_err(sql_err)
+            })
+            .await
+            .map_err(store_err)??;
         Ok(Self {
             store,
             clock,
@@ -286,6 +299,17 @@ impl BrokerStore {
     pub async fn enqueue(
         &self,
         queue: EntityName,
+        mut messages: Vec<NewMessage>,
+    ) -> Result<Vec<SequenceNumber>, ServiceBusError> {
+        let bodies = self.store_large_bodies(&mut messages).await?;
+        let assigned = self.enqueue_stored(queue, messages).await;
+        self.drop_unused_bodies(bodies).await;
+        assigned
+    }
+
+    async fn enqueue_stored(
+        &self,
+        queue: EntityName,
         messages: Vec<NewMessage>,
     ) -> Result<Vec<SequenceNumber>, ServiceBusError> {
         if messages.is_empty() {
@@ -303,22 +327,22 @@ impl BrokerStore {
                     dedup_window_ms: i64,
                 }
                 let meta: Option<QueueMeta> = tx
-                    .query_row(
+                    .prepare_cached(
                         "SELECT default_ttl_ms, next_sequence_number, forward_to,
                                 requires_session, requires_duplicate_detection, dedup_window_ms
                          FROM queues WHERE name = ?1",
-                        params![queue.as_str()],
-                        |r| {
-                            Ok(QueueMeta {
-                                default_ttl_ms: r.get(0)?,
-                                next_seq: r.get(1)?,
-                                forward_to: r.get(2)?,
-                                requires_session: r.get::<_, i64>(3)? != 0,
-                                requires_dedup: r.get::<_, i64>(4)? != 0,
-                                dedup_window_ms: r.get(5)?,
-                            })
-                        },
                     )
+                    .map_err(sql_err)?
+                    .query_row(params![queue.as_str()], |r| {
+                        Ok(QueueMeta {
+                            default_ttl_ms: r.get(0)?,
+                            next_seq: r.get(1)?,
+                            forward_to: r.get(2)?,
+                            requires_session: r.get::<_, i64>(3)? != 0,
+                            requires_dedup: r.get::<_, i64>(4)? != 0,
+                            dedup_window_ms: r.get(5)?,
+                        })
+                    })
                     .optional()
                     .map_err(sql_err)?;
                 let Some(meta) = meta else {
@@ -354,7 +378,7 @@ impl BrokerStore {
                 if !filtered.is_empty() {
                     let incoming_bytes: u64 = filtered
                         .iter()
-                        .map(|m| u64::try_from(m.body.len()).unwrap_or(0))
+                        .map(|m| u64::try_from(m.body_size()).unwrap_or(0))
                         .fold(0u64, u64::saturating_add);
                     crate::store_quotas::check_queue_quota_and_touch_tx(
                         tx,
@@ -388,67 +412,23 @@ impl BrokerStore {
                 for msg in filtered {
                     let seq = next_seq;
                     next_seq = next_seq.saturating_add(1);
-                    let ttl_ms = msg
-                        .ttl_ms
-                        .and_then(|v| i64::try_from(v).ok())
-                        .unwrap_or(default_ttl_ms);
-                    let is_scheduled = msg.scheduled_enqueue_ms.is_some_and(|t| t > now_ms);
-                    let state = if is_scheduled { "scheduled" } else { "active" };
-                    let effective_enqueue = if is_scheduled {
-                        msg.scheduled_enqueue_ms.unwrap_or(now_ms)
-                    } else {
-                        now_ms
-                    };
-                    let expires_at_ms = effective_enqueue.saturating_add(ttl_ms);
-                    let props_json =
-                        serde_json::to_string(&msg.application_properties).map_err(|e| {
-                            ServiceBusError::Storage(format!(
-                                "failed to serialize application properties: {e}"
-                            ))
-                        })?;
-                    tx.execute(
-                        "INSERT INTO messages (
-                            entity_path, sub_queue, sequence_number, state,
-                            delivery_count, enqueued_at_ms, expires_at_ms, scheduled_enqueue_ms,
-                            message_id, correlation_id, session_id, partition_key,
-                            content_type, subject, to_addr, reply_to, reply_to_session_id,
-                            application_properties, body
-                         ) VALUES (
-                            ?1, 'main', ?2, ?3,
-                            0, ?4, ?5, ?6,
-                            ?7, ?8, ?9, ?10,
-                            ?11, ?12, ?13, ?14, ?15,
-                            ?16, ?17
-                         )",
-                        params![
-                            queue.as_str(),
-                            seq,
-                            state,
-                            now_ms,
-                            expires_at_ms,
-                            msg.scheduled_enqueue_ms,
-                            msg.message_id,
-                            msg.correlation_id,
-                            msg.session_id,
-                            msg.partition_key,
-                            msg.content_type,
-                            msg.subject,
-                            msg.to,
-                            msg.reply_to,
-                            msg.reply_to_session_id,
-                            props_json,
-                            msg.body,
-                        ],
-                    )
-                    .map_err(sql_err)?;
+                    crate::store_forward::insert_message_row(
+                        tx,
+                        queue.as_str(),
+                        "main",
+                        seq,
+                        &msg,
+                        now_ms,
+                        default_ttl_ms,
+                        None,
+                    )?;
                     assigned.push(SequenceNumber(seq));
                 }
 
-                tx.execute(
-                    "UPDATE queues SET next_sequence_number = ?1 WHERE name = ?2",
-                    params![next_seq, queue.as_str()],
-                )
-                .map_err(sql_err)?;
+                tx.prepare_cached("UPDATE queues SET next_sequence_number = ?1 WHERE name = ?2")
+                    .map_err(sql_err)?
+                    .execute(params![next_seq, queue.as_str()])
+                    .map_err(sql_err)?;
                 Ok(assigned)
             })
             .await
@@ -469,14 +449,34 @@ impl BrokerStore {
         mode: ReceiveMode,
         max_count: usize,
     ) -> Result<Vec<BrokerMessage>, ServiceBusError> {
+        self.receive_up_to(queue, sub_queue, mode, max_count, usize::MAX)
+            .await
+    }
+
+    /// Like [`Self::receive`], but stops before the bodies exceed `max_bytes`. Returns at least
+    /// one message if there is one.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::receive`].
+    pub async fn receive_up_to(
+        &self,
+        queue: EntityName,
+        sub_queue: SubQueue,
+        mode: ReceiveMode,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<BrokerMessage>, ServiceBusError> {
         if max_count == 0 {
             return Ok(Vec::new());
         }
         let now_ms = self.clock.now_millis();
         let counter = Arc::clone(&self.token_counter);
         let limit = i64::try_from(max_count).unwrap_or(100);
-        self.store
-            .write(move |tx| -> Result<Vec<BrokerMessage>, ServiceBusError> {
+        let receiver_path = queue.clone();
+        let taken = self
+            .store
+            .write(move |tx| -> Result<Vec<Taken>, ServiceBusError> {
                 let settings = load_entity_settings(tx, queue.as_str())?;
                 let _ = crate::store_quotas::touch_entity_accessed_tx(tx, queue.as_str(), now_ms);
                 sweep_queue(
@@ -486,81 +486,36 @@ impl BrokerStore {
                     settings.max_delivery_count,
                     settings.dlq_on_expiry,
                 )?;
-                let lock_duration_ms = settings.lock_duration_ms;
-
                 let mut stmt = tx
-                    .prepare(
-                        "SELECT sequence_number, delivery_count, enqueued_at_ms, expires_at_ms,
-                                scheduled_enqueue_ms, message_id, correlation_id, session_id,
-                                partition_key, content_type, subject, to_addr, reply_to,
-                                reply_to_session_id, application_properties, body,
-                                dead_letter_reason, dead_letter_description
-                         FROM messages
+                    .prepare_cached(&format!(
+                        "SELECT {MESSAGE_COLUMNS} FROM messages
                          WHERE entity_path = ?1 AND sub_queue = ?2 AND state = 'active'
                          ORDER BY sequence_number ASC
-                         LIMIT ?3",
-                    )
+                         LIMIT ?3"
+                    ))
                     .map_err(sql_err)?;
-
                 let rows = stmt
                     .query_map(
                         params![queue.as_str(), sub_queue.as_tag(), limit],
                         RawMessageRow::from_row,
                     )
                     .map_err(sql_err)?;
-
-                let mut fetched = Vec::new();
-                for row in rows {
-                    fetched.push(row.map_err(sql_err)?);
-                }
-                drop(stmt);
-
-                let mut delivered = Vec::with_capacity(fetched.len());
-                for item in fetched {
-                    let new_delivery_count = item.delivery_count.saturating_add(1);
-                    let (lock_token, locked_until_ms) = match mode {
-                        ReceiveMode::ReceiveAndDelete => {
-                            tx.execute(
-                                "DELETE FROM messages
-                                 WHERE entity_path = ?1 AND sub_queue = ?2 AND sequence_number = ?3",
-                                params![queue.as_str(), sub_queue.as_tag(), item.sequence_number],
-                            )
-                            .map_err(sql_err)?;
-                            (None, None)
-                        }
-                        ReceiveMode::PeekLock => {
-                            let token = next_lock_token(&counter, now_ms, item.sequence_number);
-                            let until = now_ms.saturating_add(lock_duration_ms);
-                            tx.execute(
-                                "UPDATE messages
-                                 SET state = 'locked', lock_token = ?1, locked_until_ms = ?2,
-                                     delivery_count = ?3
-                                 WHERE entity_path = ?4 AND sub_queue = ?5 AND sequence_number = ?6",
-                                params![
-                                    token.as_bytes().as_slice(),
-                                    until,
-                                    new_delivery_count,
-                                    queue.as_str(),
-                                    sub_queue.as_tag(),
-                                    item.sequence_number,
-                                ],
-                            )
-                            .map_err(sql_err)?;
-                            (Some(token), Some(until))
-                        }
-                    };
-                    delivered.push(item.into_broker_message(
-                        sub_queue,
-                        lock_token,
-                        locked_until_ms,
-                        new_delivery_count,
-                    ));
-                }
-
-                Ok(delivered)
+                let claim = Claim {
+                    entity_path: queue.as_str(),
+                    sub_queue,
+                    mode,
+                    counter: &counter,
+                    now_ms,
+                    lock_duration_ms: settings.lock_duration_ms,
+                };
+                take_rows(rows, max_bytes)?
+                    .into_iter()
+                    .map(|item| claim.take(tx, item))
+                    .collect()
             })
             .await
-            .map_err(store_err)?
+            .map_err(store_err)??;
+        self.read_bodies(&receiver_path, taken).await
     }
 
     /// Completes (deletes) a locked message matching `lock_token`.
@@ -731,13 +686,90 @@ impl BrokerStore {
         from_sequence_number: SequenceNumber,
         max_count: usize,
     ) -> Result<Vec<BrokerMessage>, ServiceBusError> {
+        self.peek_up_to(
+            queue,
+            sub_queue,
+            from_sequence_number,
+            max_count,
+            usize::MAX,
+        )
+        .await
+    }
+
+    /// Like [`Self::peek`], but stops before the bodies exceed `max_bytes`. Returns at least one
+    /// message if there is one.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::peek`].
+    pub async fn peek_up_to(
+        &self,
+        queue: EntityName,
+        sub_queue: SubQueue,
+        from_sequence_number: SequenceNumber,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<BrokerMessage>, ServiceBusError> {
+        let taken = self
+            .peek_rows(
+                queue.clone(),
+                sub_queue,
+                from_sequence_number,
+                max_count,
+                max_bytes,
+            )
+            .await?;
+        self.read_bodies(&queue, taken).await
+    }
+
+    /// Peeks with only about the first `max_body` bytes of a large body. Also returns the full
+    /// size of each body.
+    pub(crate) async fn peek_previews(
+        &self,
+        queue: EntityName,
+        sub_queue: SubQueue,
+        from_sequence_number: SequenceNumber,
+        max_count: usize,
+        max_body: usize,
+    ) -> Result<Vec<(BrokerMessage, usize)>, ServiceBusError> {
+        let taken = self
+            .peek_rows(
+                queue,
+                sub_queue,
+                from_sequence_number,
+                max_count,
+                usize::MAX,
+            )
+            .await?;
+        let mut previews = Vec::with_capacity(taken.len());
+        for mut item in taken {
+            let mut size = item.message.body.len();
+            if let Some(large) = item.large_body {
+                let Some(body) = self.read_large_body(large, max_body).await? else {
+                    continue;
+                };
+                (item.message.body, size) = (body, large.size);
+            }
+            previews.push((item.message, size));
+        }
+        Ok(previews)
+    }
+
+    async fn peek_rows(
+        &self,
+        queue: EntityName,
+        sub_queue: SubQueue,
+        from_sequence_number: SequenceNumber,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<Taken>, ServiceBusError> {
         if max_count == 0 {
             return Ok(Vec::new());
         }
         let now_ms = self.clock.now_millis();
         let limit = i64::try_from(max_count).unwrap_or(100);
         self.store
-            .write(move |tx| -> Result<Vec<BrokerMessage>, ServiceBusError> {
+            .write(move |tx| -> Result<Vec<Taken>, ServiceBusError> {
                 let settings = load_entity_settings(tx, queue.as_str())?;
                 sweep_queue(
                     tx,
@@ -746,19 +778,13 @@ impl BrokerStore {
                     settings.max_delivery_count,
                     settings.dlq_on_expiry,
                 )?;
-
                 let mut stmt = tx
-                    .prepare(
-                        "SELECT sequence_number, delivery_count, enqueued_at_ms, expires_at_ms,
-                                scheduled_enqueue_ms, message_id, correlation_id, session_id,
-                                partition_key, content_type, subject, to_addr, reply_to,
-                                reply_to_session_id, application_properties, body,
-                                dead_letter_reason, dead_letter_description
-                         FROM messages
+                    .prepare_cached(&format!(
+                        "SELECT {MESSAGE_COLUMNS} FROM messages
                          WHERE entity_path = ?1 AND sub_queue = ?2 AND sequence_number >= ?3
                          ORDER BY sequence_number ASC
-                         LIMIT ?4",
-                    )
+                         LIMIT ?4"
+                    ))
                     .map_err(sql_err)?;
                 let rows = stmt
                     .query_map(
@@ -771,13 +797,10 @@ impl BrokerStore {
                         RawMessageRow::from_row,
                     )
                     .map_err(sql_err)?;
-                let mut out = Vec::new();
-                for row in rows {
-                    let item = row.map_err(sql_err)?;
-                    let dc = item.delivery_count;
-                    out.push(item.into_broker_message(sub_queue, None, None, dc));
-                }
-                Ok(out)
+                Ok(take_rows(rows, max_bytes)?
+                    .into_iter()
+                    .map(|item| Taken::peeked(item, sub_queue))
+                    .collect())
             })
             .await
             .map_err(store_err)?
@@ -883,74 +906,42 @@ impl BrokerStore {
         }
         let now_ms = self.clock.now_millis();
         let counter = Arc::clone(&self.token_counter);
-        self.store
-            .write(move |tx| -> Result<Vec<BrokerMessage>, ServiceBusError> {
+        let receiver_path = queue.clone();
+        let taken = self
+            .store
+            .write(move |tx| -> Result<Vec<Taken>, ServiceBusError> {
                 let lock_duration_ms = load_entity_settings(tx, queue.as_str())?.lock_duration_ms;
 
+                let claim = Claim {
+                    entity_path: queue.as_str(),
+                    sub_queue,
+                    mode,
+                    counter: &counter,
+                    now_ms,
+                    lock_duration_ms,
+                };
                 let mut delivered = Vec::with_capacity(sequence_numbers.len());
                 for seq in sequence_numbers {
-                    let item: Option<RawMessageRow> = tx
+                    let item = tx
                         .query_row(
-                            "SELECT sequence_number, delivery_count, enqueued_at_ms, expires_at_ms,
-                                    scheduled_enqueue_ms, message_id, correlation_id, session_id,
-                                    partition_key, content_type, subject, to_addr, reply_to,
-                                    reply_to_session_id, application_properties, body,
-                                    dead_letter_reason, dead_letter_description
-                             FROM messages
-                             WHERE entity_path = ?1 AND sub_queue = ?2
-                               AND sequence_number = ?3 AND state = 'deferred'",
+                            &format!(
+                                "SELECT {MESSAGE_COLUMNS} FROM messages
+                                 WHERE entity_path = ?1 AND sub_queue = ?2
+                                   AND sequence_number = ?3 AND state = 'deferred'"
+                            ),
                             params![queue.as_str(), sub_queue.as_tag(), seq.0],
                             RawMessageRow::from_row,
                         )
                         .optional()
-                        .map_err(sql_err)?;
-                    let Some(item) = item else {
-                        return Err(ServiceBusError::MessageNotFound(seq));
-                    };
-
-                    let new_delivery_count = item.delivery_count.saturating_add(1);
-                    let (lock_token, locked_until_ms) = match mode {
-                        ReceiveMode::ReceiveAndDelete => {
-                            tx.execute(
-                                "DELETE FROM messages
-                                 WHERE entity_path = ?1 AND sub_queue = ?2 AND sequence_number = ?3",
-                                params![queue.as_str(), sub_queue.as_tag(), seq.0],
-                            )
-                            .map_err(sql_err)?;
-                            (None, None)
-                        }
-                        ReceiveMode::PeekLock => {
-                            let token = next_lock_token(&counter, now_ms, seq.0);
-                            let until = now_ms.saturating_add(lock_duration_ms);
-                            tx.execute(
-                                "UPDATE messages
-                                 SET state = 'locked', lock_token = ?1, locked_until_ms = ?2,
-                                     delivery_count = ?3
-                                 WHERE entity_path = ?4 AND sub_queue = ?5 AND sequence_number = ?6",
-                                params![
-                                    token.as_bytes().as_slice(),
-                                    until,
-                                    new_delivery_count,
-                                    queue.as_str(),
-                                    sub_queue.as_tag(),
-                                    seq.0,
-                                ],
-                            )
-                            .map_err(sql_err)?;
-                            (Some(token), Some(until))
-                        }
-                    };
-                    delivered.push(item.into_broker_message(
-                        sub_queue,
-                        lock_token,
-                        locked_until_ms,
-                        new_delivery_count,
-                    ));
+                        .map_err(sql_err)?
+                        .ok_or(ServiceBusError::MessageNotFound(seq))?;
+                    delivered.push(claim.take(tx, item)?);
                 }
                 Ok(delivered)
             })
             .await
-            .map_err(store_err)?
+            .map_err(store_err)??;
+        self.read_bodies(&receiver_path, taken).await
     }
 
     /// Cancels scheduled messages by `sequence_numbers`.
@@ -998,6 +989,12 @@ impl BrokerStore {
     }
 }
 
+/// The columns that [`RawMessageRow::from_row`] reads, in its order.
+pub(crate) const MESSAGE_COLUMNS: &str = "sequence_number, delivery_count, enqueued_at_ms,
+    expires_at_ms, scheduled_enqueue_ms, message_id, correlation_id, session_id, partition_key,
+    content_type, subject, to_addr, reply_to, reply_to_session_id, application_properties, body,
+    dead_letter_reason, dead_letter_description, large_body_id, large_body_size";
+
 pub(crate) struct RawMessageRow {
     pub(crate) sequence_number: i64,
     pub(crate) delivery_count: i64,
@@ -1017,9 +1014,14 @@ pub(crate) struct RawMessageRow {
     body: Vec<u8>,
     dead_letter_reason: Option<String>,
     dead_letter_description: Option<String>,
+    pub(crate) large_body: Option<LargeBody>,
 }
 
 impl RawMessageRow {
+    pub(crate) fn body_size(&self) -> usize {
+        self.large_body.map_or(self.body.len(), |large| large.size)
+    }
+
     pub(crate) fn from_row(
         r: &azuniverse_store::rusqlite::Row<'_>,
     ) -> azuniverse_store::rusqlite::Result<Self> {
@@ -1042,6 +1044,7 @@ impl RawMessageRow {
             body: r.get(15)?,
             dead_letter_reason: r.get(16)?,
             dead_letter_description: r.get(17)?,
+            large_body: large_body_at(r, 18)?,
         })
     }
 
@@ -1078,6 +1081,18 @@ impl RawMessageRow {
             dead_letter_description: self.dead_letter_description,
         }
     }
+}
+
+/// Reads `large_body_id` and `large_body_size`, in this order, from column `index` on.
+pub(crate) fn large_body_at(
+    row: &azuniverse_store::rusqlite::Row<'_>,
+    index: usize,
+) -> azuniverse_store::rusqlite::Result<Option<LargeBody>> {
+    let (id, size): (Option<i64>, i64) = (row.get(index)?, row.get(index + 1)?);
+    Ok(id.map(|id| LargeBody {
+        id,
+        size: usize::try_from(size).unwrap_or(0),
+    }))
 }
 
 pub(crate) fn sweep_queue(
@@ -1213,12 +1228,14 @@ pub(crate) fn load_entity_settings(
     entity_path: &str,
 ) -> Result<EntitySettings, ServiceBusError> {
     let from_queue: Option<(i64, i64, i64)> = tx
-        .query_row(
+        .prepare_cached(
             "SELECT lock_duration_ms, max_delivery_count, dead_letter_on_expiration
              FROM queues WHERE name = ?1",
-            params![entity_path],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
+        .map_err(sql_err)?
+        .query_row(params![entity_path], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()
         .map_err(sql_err)?;
     if let Some((lock_duration_ms, max_delivery_count, dlq)) = from_queue {
@@ -1229,12 +1246,14 @@ pub(crate) fn load_entity_settings(
         });
     }
     let from_sub: Option<(i64, i64, i64)> = tx
-        .query_row(
+        .prepare_cached(
             "SELECT lock_duration_ms, max_delivery_count, dead_letter_on_expiration
              FROM subscriptions WHERE entity_path = ?1",
-            params![entity_path],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
+        .map_err(sql_err)?
+        .query_row(params![entity_path], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .optional()
         .map_err(sql_err)?;
     let Some((lock_duration_ms, max_delivery_count, dlq)) = from_sub else {

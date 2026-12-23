@@ -115,6 +115,7 @@ fn events_endpoint_receives_service_bus_event_grid_notifications() {
             events_endpoint: Some(format!("http://{webhook_addr}/events")),
             host_admin_url: None,
             shutdown_on_stdin_eof: false,
+            max_message_size: azbus::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE,
         };
         let server = start_server(&opts, Arc::new(SystemClock))
             .await

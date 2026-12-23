@@ -1,9 +1,9 @@
 //! Bounded auto-forwarding (`forward_to`, `forward_dead_lettered_messages_to`) and
 //! `$transferdeadletterqueue` fallback with Azure Service Bus's 4-hop limit.
 
-use crate::store::sql_err;
+use crate::store::{large_body_at, sql_err};
 use crate::store_topics::publish_to_topic_tx;
-use crate::wire::{NewMessage, PropertyValue, SequenceNumber, ServiceBusError};
+use crate::wire::{LargeBody, NewMessage, PropertyValue, SequenceNumber, ServiceBusError};
 use azuniverse_store::rusqlite::{OptionalExtension as _, Transaction, params};
 use std::collections::BTreeMap;
 
@@ -144,12 +144,14 @@ pub(crate) fn move_or_forward_dlq_tx(
         reply_to_session_id: Option<String>,
         props_json: String,
         body: Vec<u8>,
+        large_body: Option<LargeBody>,
     }
 
     let row: Option<ForwardedRow> = tx
         .query_row(
             "SELECT message_id, correlation_id, session_id, partition_key, content_type,
-                    subject, to_addr, reply_to, reply_to_session_id, application_properties, body
+                    subject, to_addr, reply_to, reply_to_session_id, application_properties, body,
+                    large_body_id, large_body_size
              FROM messages
              WHERE entity_path = ?1 AND sub_queue = 'main' AND sequence_number = ?2",
             params![entity_path, seq],
@@ -166,6 +168,7 @@ pub(crate) fn move_or_forward_dlq_tx(
                     reply_to_session_id: r.get(8)?,
                     props_json: r.get(9)?,
                     body: r.get(10)?,
+                    large_body: large_body_at(r, 11)?,
                 })
             },
         )
@@ -174,12 +177,6 @@ pub(crate) fn move_or_forward_dlq_tx(
     let Some(row) = row else {
         return Ok(());
     };
-
-    tx.execute(
-        "DELETE FROM messages WHERE entity_path = ?1 AND sub_queue = 'main' AND sequence_number = ?2",
-        params![entity_path, seq],
-    )
-    .map_err(sql_err)?;
 
     let mut props: BTreeMap<String, PropertyValue> =
         serde_json::from_str(&row.props_json).unwrap_or_default();
@@ -205,6 +202,7 @@ pub(crate) fn move_or_forward_dlq_tx(
         scheduled_enqueue_ms: None,
         application_properties: props,
         body: row.body,
+        large_body: row.large_body,
     };
     let _ = deliver_to_destination_tx(
         tx,
@@ -215,6 +213,12 @@ pub(crate) fn move_or_forward_dlq_tx(
         MAX_AUTO_FORWARD_HOPS,
         Some((reason, description)),
     )?;
+    // Last, because the new message may share its large body with this one.
+    tx.execute(
+        "DELETE FROM messages WHERE entity_path = ?1 AND sub_queue = 'main' AND sequence_number = ?2",
+        params![entity_path, seq],
+    )
+    .map_err(sql_err)?;
     Ok(())
 }
 
@@ -330,43 +334,48 @@ pub(crate) fn insert_message_row(
     let expires_at_ms = effective_enqueue.saturating_add(ttl_ms);
     let props_json = serde_json::to_string(&msg.application_properties)
         .map_err(|e| ServiceBusError::Storage(format!("serialize props failed: {e}")))?;
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO messages (
             entity_path, sub_queue, sequence_number, state,
             delivery_count, enqueued_at_ms, expires_at_ms, scheduled_enqueue_ms,
             message_id, correlation_id, session_id, partition_key,
             content_type, subject, to_addr, reply_to, reply_to_session_id,
-            application_properties, body, dead_letter_reason, dead_letter_description
+            application_properties, body, dead_letter_reason, dead_letter_description,
+            large_body_id, large_body_size
          ) VALUES (
             ?1, ?2, ?3, ?4,
             0, ?5, ?6, ?7,
             ?8, ?9, ?10, ?11,
             ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20
+            ?17, ?18, ?19, ?20, ?21, ?22
          )",
-        params![
-            entity_path,
-            sub_queue,
-            seq,
-            state,
-            now_ms,
-            expires_at_ms,
-            msg.scheduled_enqueue_ms,
-            msg.message_id,
-            msg.correlation_id,
-            msg.session_id,
-            msg.partition_key,
-            msg.content_type,
-            msg.subject,
-            msg.to,
-            msg.reply_to,
-            msg.reply_to_session_id,
-            props_json,
-            msg.body,
-            dlq_info.map(|(r, _)| r),
-            dlq_info.map(|(_, d)| d),
-        ],
     )
+    .map_err(sql_err)?
+    .execute(params![
+        entity_path,
+        sub_queue,
+        seq,
+        state,
+        now_ms,
+        expires_at_ms,
+        msg.scheduled_enqueue_ms,
+        msg.message_id,
+        msg.correlation_id,
+        msg.session_id,
+        msg.partition_key,
+        msg.content_type,
+        msg.subject,
+        msg.to,
+        msg.reply_to,
+        msg.reply_to_session_id,
+        props_json,
+        msg.body,
+        dlq_info.map(|(r, _)| r),
+        dlq_info.map(|(_, d)| d),
+        msg.large_body.map(|large| large.id),
+        msg.large_body
+            .map_or(0, |large| i64::try_from(large.size).unwrap_or(i64::MAX)),
+    ])
     .map_err(sql_err)?;
     Ok(())
 }

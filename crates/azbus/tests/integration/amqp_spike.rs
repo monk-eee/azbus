@@ -71,6 +71,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             events_endpoint: None,
             host_admin_url: None,
             shutdown_on_stdin_eof: false,
+            max_message_size: azbus::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE,
         };
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let server = start_server(&options, clock).await.expect("start server");
@@ -403,7 +404,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             let m = AmqpMessage::decode(&tx.payload).expect("decode message");
             deliveries.push((
                 tx.delivery_id.expect("delivery_id"),
-                amqp_to_new_message(&m),
+                amqp_to_new_message(m.clone()),
             ));
         }
         assert_eq!(deliveries[0].1.body, b"alpha");
@@ -519,7 +520,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             panic!("expected DLQ Transfer");
         };
         let dlq_msg = AmqpMessage::decode(&dlq_tx.payload).expect("decode dlq msg");
-        assert_eq!(amqp_to_new_message(&dlq_msg).body, b"beta");
+        assert_eq!(amqp_to_new_message(dlq_msg.clone()).body, b"beta");
         assert!(dlq_msg.application_properties.iter().any(
             |(k, v)| k == "DeadLetterReason" && *v == Value::String("PoisonPayload".to_owned())
         ));

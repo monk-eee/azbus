@@ -21,6 +21,7 @@ pub mod seed;
 pub mod sql_filter;
 pub mod store;
 pub mod store_admin;
+mod store_bodies;
 pub mod store_forward;
 pub mod store_quotas;
 pub mod store_sessions;
@@ -81,6 +82,9 @@ pub struct ServerOptions {
     pub host_admin_url: Option<String>,
     /// Shut down cleanly when standard input reaches EOF (used by `azuniverse up --with azbus`).
     pub shutdown_on_stdin_eof: bool,
+    /// The largest message or batch that a client may send over AMQP, in bytes. Azure Service
+    /// Bus Standard allows [`amqp_conn::DEFAULT_MAX_MESSAGE_SIZE`].
+    pub max_message_size: usize,
 }
 
 /// Running Azbus listeners (used by both `azbus serve` and integration tests).
@@ -175,7 +179,8 @@ pub async fn start_server(
             .into_app_err("failed to create initial queue")?;
     }
 
-    let mut broker = BrokerState::new(store.clone(), "azbus-local");
+    let mut broker = BrokerState::new(store.clone(), "azbus-local")
+        .with_max_message_size(options.max_message_size);
     if let Some(endpoint) = &options.events_endpoint {
         let ep = endpoint.clone();
         let data_dir = options.runtime.location.clone();

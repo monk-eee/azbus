@@ -5,7 +5,7 @@ use azbus_amqp::{AmqpMessage, MessageBody, MessageHeader, MessageProperties, Val
 use std::collections::BTreeMap;
 
 /// Converts an inbound [`AmqpMessage`] into a domain [`NewMessage`].
-pub fn amqp_to_new_message(msg: &AmqpMessage) -> NewMessage {
+pub fn amqp_to_new_message(mut msg: AmqpMessage) -> NewMessage {
     let mut props = BTreeMap::new();
     for (k, v) in &msg.application_properties {
         props.insert(k.clone(), amqp_to_property(v));
@@ -21,20 +21,21 @@ pub fn amqp_to_new_message(msg: &AmqpMessage) -> NewMessage {
         .iter()
         .find(|(k, _)| k.as_str() == Some("x-opt-scheduled-enqueue-time"))
         .and_then(|(_, v)| v.as_i64());
-    let body = match &msg.body {
+    let body = match std::mem::replace(&mut msg.body, MessageBody::Empty) {
         MessageBody::Empty => Vec::new(),
+        MessageBody::Data(mut chunks) if chunks.len() == 1 => std::mem::take(&mut chunks[0]),
         MessageBody::Data(chunks) => chunks.concat(),
-        MessageBody::Value(Value::Binary(b)) => b.clone(),
-        MessageBody::Value(Value::String(s)) => s.as_bytes().to_vec(),
+        MessageBody::Value(Value::Binary(b)) => b,
+        MessageBody::Value(Value::String(s)) => s.into_bytes(),
         MessageBody::Value(other) => {
             let mut raw = Vec::new();
-            encode_value(other, &mut raw);
+            encode_value(&other, &mut raw);
             raw
         }
         MessageBody::Sequence(seqs) => {
             let mut raw = Vec::new();
             for seq in seqs {
-                encode_value(&Value::List(seq.clone()), &mut raw);
+                encode_value(&Value::List(seq), &mut raw);
             }
             raw
         }
@@ -58,11 +59,12 @@ pub fn amqp_to_new_message(msg: &AmqpMessage) -> NewMessage {
         scheduled_enqueue_ms,
         application_properties: props,
         body,
+        large_body: None,
     }
 }
 
 /// Converts a persisted [`BrokerMessage`] into an outgoing Service Bus [`AmqpMessage`].
-pub fn broker_to_amqp_message(msg: &BrokerMessage) -> AmqpMessage {
+pub fn broker_to_amqp_message(msg: BrokerMessage) -> AmqpMessage {
     let mut annotations = vec![
         (
             Value::Symbol("x-opt-sequence-number".to_owned()),
@@ -143,7 +145,7 @@ pub fn broker_to_amqp_message(msg: &BrokerMessage) -> AmqpMessage {
             reply_to_group_id: msg.reply_to_session_id.clone(),
         }),
         application_properties: app_props,
-        body: MessageBody::Data(vec![msg.body.clone()]),
+        body: MessageBody::Data(vec![msg.body]),
     }
 }
 

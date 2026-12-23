@@ -100,6 +100,7 @@ fn registers_and_deregisters_with_supervising_azuniverse_host() {
             events_endpoint: None,
             host_admin_url: Some(format!("http://{host_addr}")),
             shutdown_on_stdin_eof: false,
+            max_message_size: azbus::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE,
         };
         let server = start_server(&opts, Arc::new(SystemClock))
             .await

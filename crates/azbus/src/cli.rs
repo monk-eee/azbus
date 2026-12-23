@@ -1,5 +1,6 @@
 //! `azbus` command-line interface built directly on `azuniverse-runtime`.
 
+use crate::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE;
 use crate::auth::{AuthMode, AuthOptions, AuthzMode, SasRule};
 use crate::conformance;
 use crate::http_guard::{
@@ -74,6 +75,9 @@ struct ServeCmd {
     /// Accept HTTP and WebSocket requests from a web app at this origin, e.g. `http://localhost:3000` (repeatable; also `AZBUS_ALLOW_ORIGIN`, comma-separated).
     #[arg(long = "allow-origin", value_name = "ORIGIN")]
     allow_origins: Vec<WebOrigin>,
+    /// Largest AMQP message or batch in KB, 1 to 102400 (also `AZBUS_MAX_MESSAGE_SIZE_KB`). Default: 256, as Azure Service Bus Standard. Premium allows up to 102400 (100 MB). A message needs up to about twice its size in memory.
+    #[arg(long, value_name = "KB", value_parser = parse_message_size)]
+    max_message_size_kb: Option<usize>,
     #[command(flatten)]
     admin_access: AdminAccessArgs,
     /// Pre-create one or more queues at startup (repeatable).
@@ -277,6 +281,17 @@ fn run() -> Result<(), AppError> {
                 .resolve(Some(&env_value(ALLOW_ADMIN_HOST_ENV)?))
                 .into_app_err(format!("invalid {ALLOW_ADMIN_HOST_ENV}"))?;
 
+            let max_message_size = match (
+                args.max_message_size_kb,
+                env_value(MAX_MESSAGE_SIZE_ENV)?.trim(),
+            ) {
+                (Some(bytes), _) => bytes,
+                (None, "") => DEFAULT_MAX_MESSAGE_SIZE,
+                (None, value) => parse_message_size(value).map_err(|problem| {
+                    AppError::new(format!("invalid {MAX_MESSAGE_SIZE_ENV}: {problem}"))
+                })?,
+            };
+
             let host_admin_url = std::env::var(crate::host_reg::ADMIN_URL_ENV)
                 .ok()
                 .filter(|v| !v.trim().is_empty());
@@ -298,6 +313,7 @@ fn run() -> Result<(), AppError> {
                 events_endpoint: args.events_endpoint,
                 host_admin_url,
                 shutdown_on_stdin_eof: args.shutdown_on_stdin_eof,
+                max_message_size,
             };
             block_on_with(&boot, move |_| async move { run_serve(options).await })?
         }
@@ -376,6 +392,20 @@ fn run() -> Result<(), AppError> {
 }
 
 /// Reads an environment variable; unset means empty.
+const MAX_MESSAGE_SIZE_ENV: &str = "AZBUS_MAX_MESSAGE_SIZE_KB";
+/// The Azure Service Bus Premium limit.
+const LARGEST_MESSAGE_KB: usize = 100 * 1024;
+
+/// Turns a size in KB into bytes.
+fn parse_message_size(value: &str) -> Result<usize, String> {
+    match value.parse() {
+        Ok(kb @ 1..=LARGEST_MESSAGE_KB) => Ok(kb * 1024),
+        _ => Err(format!(
+            "expected a number of KB from 1 to {LARGEST_MESSAGE_KB}, got `{value}`"
+        )),
+    }
+}
+
 fn env_value(name: &str) -> Result<String, AppError> {
     match std::env::var(name) {
         Ok(value) => Ok(value),

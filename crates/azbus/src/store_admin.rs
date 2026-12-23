@@ -905,7 +905,8 @@ fn load_counts_and_size(
     let mut size_bytes: u64 = 0;
     let mut stmt = tx
         .prepare(
-            "SELECT sub_queue, state, scheduled_enqueue_ms, expires_at_ms, LENGTH(body)
+            "SELECT sub_queue, state, scheduled_enqueue_ms, expires_at_ms,
+                    LENGTH(body) + large_body_size
              FROM messages WHERE entity_path = ?1",
         )
         .map_err(sql_err)?;
@@ -1092,7 +1093,7 @@ fn load_topic_record(
         .map_err(sql_err)?;
     let size_bytes: i64 = tx
         .query_row(
-            "SELECT COALESCE(SUM(LENGTH(m.body)), 0)
+            "SELECT COALESCE(SUM(LENGTH(m.body) + m.large_body_size), 0)
              FROM messages m
              JOIN subscriptions s ON s.entity_path = m.entity_path
              WHERE s.topic = ?1",

@@ -1,6 +1,8 @@
 //! AMQP 1.0 Part 3 message sections, Service Bus `0x80013700` batches, and `$cbs` helpers.
 
 use crate::error::AmqpError;
+use std::ops::Range;
+
 use crate::types::{Descriptor, Value, decode_value, encode_value};
 
 pub const DESC_HEADER: u64 = 0x70;
@@ -80,12 +82,45 @@ impl AmqpMessage {
     /// # Errors
     ///
     /// Returns [`AmqpError`] if any section is truncated or malformed.
-    pub fn decode(mut bytes: &[u8]) -> Result<Self, AmqpError> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, AmqpError> {
+        let (mut msg, data) = Self::decode_sections(bytes)?;
+        if !data.is_empty() {
+            let chunks = data.into_iter().map(|range| bytes[range].to_vec());
+            msg.body = MessageBody::Data(chunks.collect());
+        }
+        Ok(msg)
+    }
+
+    /// Like [`Self::decode`], but keeps a large body where it is instead of copying it.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::decode`].
+    pub fn decode_owned(mut bytes: Vec<u8>) -> Result<Self, AmqpError> {
+        let (mut msg, data) = Self::decode_sections(&bytes)?;
+        let [range] = data.as_slice() else {
+            return Self::decode(&bytes);
+        };
+        bytes.truncate(range.end);
+        bytes.drain(..range.start);
+        msg.body = MessageBody::Data(vec![bytes]);
+        Ok(msg)
+    }
+
+    /// Everything but the data sections, and where those are in `bytes`.
+    fn decode_sections(bytes: &[u8]) -> Result<(Self, Vec<Range<usize>>), AmqpError> {
         let mut msg = Self::default();
-        let mut data_chunks: Vec<Vec<u8>> = Vec::new();
-        while !bytes.is_empty() {
-            let (section, rest) = decode_value(bytes)?;
-            bytes = rest;
+        let mut data_chunks = Vec::new();
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            if let Some((start, end)) = data_section(rest)? {
+                let offset = bytes.len() - rest.len();
+                data_chunks.push(offset + start..offset + end);
+                rest = &rest[end..];
+                continue;
+            }
+            let (section, after) = decode_value(rest)?;
+            rest = after;
             let Value::Described(desc, inner) = section else {
                 return Err(AmqpError::InvalidPerformative(
                     "message section must be described".to_owned(),
@@ -143,8 +178,10 @@ impl AmqpMessage {
                     }
                 }
                 Descriptor::Code(DESC_DATA) => {
-                    if let Some(b) = inner.as_bytes() {
-                        data_chunks.push(b.to_vec());
+                    // An unusual encoding of the descriptor. The bytes still come last.
+                    if let Some(data) = inner.as_bytes() {
+                        let end = bytes.len() - rest.len();
+                        data_chunks.push(end - data.len()..end);
                     }
                 }
                 Descriptor::Code(DESC_AMQP_VALUE) => {
@@ -167,10 +204,24 @@ impl AmqpMessage {
                 _ => {}
             }
         }
-        if !data_chunks.is_empty() {
-            msg.body = MessageBody::Data(data_chunks);
+        Ok((msg, data_chunks))
+    }
+
+    /// Like [`Self::encode`], but puts the other sections in front of a single data section
+    /// instead of copying it.
+    pub fn into_encoded(mut self) -> Vec<u8> {
+        match &mut self.body {
+            MessageBody::Data(chunks) if chunks.len() == 1 => {
+                let mut data = std::mem::take(&mut chunks[0]);
+                self.body = MessageBody::Empty;
+                let mut front = self.encode();
+                push_data_header(data.len(), &mut front);
+                data.reserve_exact(front.len());
+                data.splice(..0, front);
+                data
+            }
+            _ => self.encode(),
         }
-        Ok(msg)
     }
 
     /// Encodes the AMQP message into its wire section sequence.
@@ -260,11 +311,8 @@ impl AmqpMessage {
             MessageBody::Empty => {}
             MessageBody::Data(chunks) => {
                 for chunk in chunks {
-                    let value = Value::Described(
-                        Box::new(Descriptor::Code(DESC_DATA)),
-                        Box::new(Value::Binary(chunk.clone())),
-                    );
-                    encode_value(&value, &mut out);
+                    push_data_header(chunk.len(), &mut out);
+                    out.extend_from_slice(chunk);
                 }
             }
             MessageBody::Value(val) => {
@@ -295,23 +343,49 @@ impl AmqpMessage {
     /// Returns [`AmqpError`] if the outer payload or any batched inner message is malformed.
     pub fn decode_transfer_payload(
         message_format: u32,
-        payload: &[u8],
+        payload: Vec<u8>,
     ) -> Result<Vec<Self>, AmqpError> {
         if message_format == SERVICE_BUS_BATCH_MESSAGE_FORMAT {
-            let outer = Self::decode(payload)?;
+            let outer = Self::decode_owned(payload)?;
             match outer.body {
                 MessageBody::Data(entries) => {
                     let mut out = Vec::with_capacity(entries.len());
                     for entry in entries {
-                        out.push(Self::decode(&entry)?);
+                        out.push(Self::decode_owned(entry)?);
                     }
                     Ok(out)
                 }
                 _ => Ok(vec![outer]),
             }
         } else {
-            Ok(vec![Self::decode(payload)?])
+            Ok(vec![Self::decode_owned(payload)?])
         }
+    }
+}
+
+/// Where the bytes of a data section with the usual encoding start and end, if one is next.
+fn data_section(bytes: &[u8]) -> Result<Option<(usize, usize)>, AmqpError> {
+    let (start, len) = match bytes {
+        [0x00, 0x53, 0x75, 0xa0, len, ..] => (5, usize::from(*len)),
+        [0x00, 0x53, 0x75, 0xb0, a, b, c, d, ..] => {
+            (8, u32::from_be_bytes([*a, *b, *c, *d]) as usize)
+        }
+        _ => return Ok(None),
+    };
+    let end = start + len;
+    if end > bytes.len() {
+        return Err(AmqpError::Truncated);
+    }
+    Ok(Some((start, end)))
+}
+
+fn push_data_header(len: usize, out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0x00, 0x53, 0x75]);
+    if let Ok(len) = u8::try_from(len) {
+        out.extend_from_slice(&[0xa0, len]);
+    } else {
+        out.push(0xb0);
+        out.extend_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes());
     }
 }
 
