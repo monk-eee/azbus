@@ -17,7 +17,6 @@ use azuniverse_runtime::{
 use azuniverse_store::{DiskLayout, inspect, require_directory};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ohno::{AppError, IntoAppError as _};
-use std::error::Error as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -220,11 +219,7 @@ fn run() -> Result<(), AppError> {
             )
             .into_app_err("unsafe non-loopback listener configuration")?;
 
-            init_logging(&runtime_cfg.log).map_err(|error| {
-                // The error's own text leaves out the system's reason.
-                let reason = error.source().map(|reason| format!(": {reason}"));
-                AppError::new(format!("{error}{}", reason.unwrap_or_default()))
-            })?;
+            init_logging(&runtime_cfg.log).into_app_err("could not start the log")?;
             if !runtime_cfg.seismograph_monitor {
                 disable_seismograph_recording();
             }

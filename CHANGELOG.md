@@ -18,6 +18,7 @@ All notable changes to Azbus will be documented in this file.
 - **Receiving many messages at once is much faster.** After every 32 messages, Azbus waited up to 250 ms unless the client sent something. A client that asked for many messages and settled them later got only about 128 a second.
 - **A large message no longer holds up small ones,** neither in the store nor on the same connection.
 - **Sending stays fast when a queue fills up.** For every message, Azbus used to add up the sizes of all messages in the queue.
+- Uses azuniverse 0.3.7. A slow read from the store no longer makes others wait.
 
 ## [0.1.5] - 2026-12-24
 
