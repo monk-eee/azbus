@@ -59,12 +59,14 @@ Azure Service Bus Premium allows messages of up to 100 MB. Azbus stopped at the
 - One 100 MB message needs at most 1.5 times its size in extra memory with a
   store on disk, and 2.5 times with one in memory.
 - While a 100 MB message is stored, locked or released on disk, the slowest
-  small send on another connection takes less than 100 ms on a hosted runner.
+  small send on another connection takes at most 100 ms longer than with nothing
+  large going on. It took over a second before.
 - A small delivery arrives before half of a large one on another link was sent.
 - Messages of one link keep their order, also after a large one.
 - Large bodies survive a restart, are shared between subscriptions, and are gone
   once nothing uses them.
-- Small messages are as fast as before, within 5%.
+- Small messages are at least as fast as before, within 5%.
+- A send takes the same time with 100 and with 30,000 messages waiting.
 
 ## Rollout and rollback
 
