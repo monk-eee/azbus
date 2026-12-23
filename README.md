@@ -181,6 +181,26 @@ Every official SDK can use `AmqpWebSockets` (or its equivalent) on port `10041`.
 
 In a browser, the JavaScript SDK always uses WebSockets, and the browser adds the page's own `Origin`. Allow that page, for example with `--allow-origin http://localhost:3000`, and trust the CA in the browser or operating system. The Python SDK sends the Azbus address as its `Origin`, so it needs no setting. Neither do the other SDKs outside a browser.
 
+## Larger messages
+
+Azbus accepts AMQP messages and batches of up to 256 KB, like Azure Service Bus Standard. To test with the larger messages of Premium, raise the limit to up to 100 MB:
+
+```sh
+azbus serve --in-memory --queue orders --max-message-size-kb 102400
+```
+
+`AZBUS_MAX_MESSAGE_SIZE_KB` does the same. The limit applies to the whole server. Sends over HTTP stay limited to 4 MB.
+
+Large messages need memory. This is how much more Azbus needed on Linux, at most, while messages were sent or received:
+
+| Messages at once | Data on disk (`--location`) | In memory (`--in-memory`) |
+| --- | --- | --- |
+| 1 of 10 MB | 20 MB | 30 MB |
+| 1 of 100 MB | 110 MB | 220 MB |
+| 4 of 100 MB | 420 MB | 840 MB |
+
+So plan for about the size of all messages that are on their way at once, and twice that with `--in-memory`, which also keeps every waiting message in memory. Azbus doesn't limit how many clients send at once.
+
 ## Workspace crates
 
 | Crate | Responsibility |

@@ -4,6 +4,20 @@ All notable changes to Azbus will be documented in this file.
 
 ## Unreleased
 
+### What may break
+
+- **An older Azbus can't open a data directory that this version has used.** Keep a copy if you may need to go back.
+- **Rust code:** `ServerOptions` and `NewMessage` have a new field. `AmqpMessage::decode_transfer_payload`, `amqp_to_new_message` and `broker_to_amqp_message` take their input by value.
+
+### Added
+
+- **A setting for the largest message:** `--max-message-size-kb` or `AZBUS_MAX_MESSAGE_SIZE_KB`, up to 102400 (100 MB) as in Azure Service Bus Premium. The default stays 256 KB. The README says how much memory large messages need ([#40](https://github.com/monk-eee/azbus/issues/40)).
+
+### Fixes
+
+- **Receiving many messages at once is much faster.** After every 32 messages, Azbus waited up to 250 ms unless the client sent something. A client that asked for many messages and settled them later got only about 128 a second.
+- **A large message no longer holds up small ones,** neither in the store nor on the same connection.
+
 ## [0.1.5] - 2026-12-24
 
 **Upgrade if you use the Python SDK, version 7.14.0 to 7.14.3.** Those versions couldn't connect to Azbus at all ([#42](https://github.com/monk-eee/azbus/issues/42)). Upgrade too if you use TLS, or receive thousands of messages in JavaScript before you settle them.

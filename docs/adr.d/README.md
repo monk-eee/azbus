@@ -20,3 +20,4 @@ Number records consecutively from 0001, with no gaps or duplicate numbers. Keep 
 | [ADR-0008: AtomPub Administration REST, SQL-92 filter engine, and operation-level conformance](0008-atompub-filters-and-conformance.md) | Accepted |
 | [ADR-0009: Sanitized AMQP 1.0 wire cassettes and offline SDK replay](0009-amqp-wire-cassettes.md) | Accepted |
 | [ADR-0010: Check Host and Origin on the HTTP listener](0010-check-host-and-origin-on-the-http-listener.md) | Accepted |
+| [ADR-0011: Store large message bodies apart](0011-store-large-message-bodies-apart.md) | Proposed |
