@@ -13,6 +13,7 @@ pub mod events;
 pub mod faults;
 pub mod filter;
 pub mod host_reg;
+pub mod http_guard;
 pub mod http_server;
 pub mod management;
 pub mod ms_config;
@@ -33,6 +34,7 @@ use crate::amqp_conn::{BrokerState, serve_connection};
 use crate::auth::{AuthContext, AuthOptions};
 use crate::cassette::CassetteRecorder;
 use crate::host_reg::HostRegistration;
+use crate::http_guard::HttpAccess;
 use crate::http_server::{HttpState, build_http_router};
 use crate::store::BrokerStore;
 use crate::tls::{TlsBundle, TlsListener, accept_amqp_tls, prepare_tls};
@@ -67,6 +69,8 @@ pub struct ServerOptions {
     pub record_sdk: Option<String>,
     pub tls: Option<azuniverse_tls::Settings>,
     pub auth: AuthOptions,
+    /// Extra host names and web origins the HTTP listener answers to.
+    pub http_access: HttpAccess,
     pub import_ms_config: Option<PathBuf>,
     pub events_endpoint: Option<String>,
     /// Optional supervising `azuniverse` host admin URL (`AZUNIVERSE_ADMIN_URL`).
@@ -272,6 +276,7 @@ pub async fn start_server(
         faults: faults.clone(),
         namespace_name: "azbus-local".to_owned(),
         is_tls,
+        access: options.http_access.clone(),
     });
     let http_shutdown = shutdown.clone();
     let http_task = match http_tls {

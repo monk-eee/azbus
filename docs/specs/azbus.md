@@ -181,6 +181,8 @@ Azbus reserves the **`10040` block** in the Azuniverse port registry (every port
 | `10041` | `--http-port` | AtomPub Administration REST (`ServiceBusAdministrationClient`), HTTP Data Plane REST, and AMQP-over-WebSockets (`/$servicebus/websocket`). |
 | `10042` | `--admin-port` | Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/metrics`, optional `/ui`, discovery). |
 
+The HTTP listener answers only to local, private and `*.servicebus.windows.net` host names, IP addresses and names added with `--allow-host`. An `Origin`, when present, must be the address the request was sent to or one added with `--allow-origin` ([ADR-0010](../adr.d/0010-check-host-and-origin-on-the-http-listener.md)).
+
 ### Official SDK connection strings
 
 - **Local emulator mode (zero TLS setup, honors explicit port in all 5 SDKs):**

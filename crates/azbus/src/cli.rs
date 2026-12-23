@@ -2,6 +2,10 @@
 
 use crate::auth::{AuthMode, AuthOptions, AuthzMode, SasRule};
 use crate::conformance;
+use crate::http_guard::{
+    ALLOW_HOST_ENV, ALLOW_ORIGIN_ENV, AllowedHost, AllowedOrigin, HttpAccess, InvalidSetting,
+    parse_list,
+};
 use crate::store::BROKER_SCHEMA;
 use crate::wire::EntityName;
 use crate::{DEFAULT_ADMIN_PORT, DEFAULT_AMQP_PORT, DEFAULT_HTTP_PORT, ServerOptions, run_serve};
@@ -15,6 +19,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use ohno::{AppError, IntoAppError as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -64,6 +69,12 @@ struct ServeCmd {
     /// HTTP/AtomPub Administration REST and HTTP Data Plane listener port (0 picks an ephemeral port).
     #[arg(long, default_value_t = DEFAULT_HTTP_PORT)]
     http_port: u16,
+    /// Answer HTTP and WebSocket requests sent to this extra host name (repeatable; also `AZBUS_ALLOW_HOST`, comma-separated). Local and private names need no setting.
+    #[arg(long = "allow-host", value_name = "NAME")]
+    allow_hosts: Vec<AllowedHost>,
+    /// Accept HTTP and WebSocket requests from a web app at this origin, e.g. `http://localhost:3000` (repeatable; also `AZBUS_ALLOW_ORIGIN`, comma-separated).
+    #[arg(long = "allow-origin", value_name = "ORIGIN")]
+    allow_origins: Vec<AllowedOrigin>,
     /// Pre-create one or more queues at startup (repeatable).
     #[arg(long = "queue", value_name = "NAME")]
     queues: Vec<String>,
@@ -244,6 +255,13 @@ fn run() -> Result<(), AppError> {
                 extra_audiences: args.jwks_audiences,
             };
 
+            let mut http_access = HttpAccess {
+                hosts: args.allow_hosts,
+                origins: args.allow_origins,
+            };
+            http_access.hosts.extend(env_list(ALLOW_HOST_ENV)?);
+            http_access.origins.extend(env_list(ALLOW_ORIGIN_ENV)?);
+
             let host_admin_url = std::env::var(crate::host_reg::ADMIN_URL_ENV)
                 .ok()
                 .filter(|v| !v.trim().is_empty());
@@ -259,6 +277,7 @@ fn run() -> Result<(), AppError> {
                 record_sdk: args.record_sdk,
                 tls,
                 auth,
+                http_access,
                 import_ms_config: args.import_ms_config,
                 events_endpoint: args.events_endpoint,
                 host_admin_url,
@@ -337,6 +356,15 @@ fn run() -> Result<(), AppError> {
             println!("{rendered}");
             Ok(())
         }
+    }
+}
+
+/// Reads a comma-separated list from the environment; unset means empty.
+fn env_list<T: FromStr<Err = InvalidSetting>>(name: &str) -> Result<Vec<T>, AppError> {
+    match std::env::var(name) {
+        Ok(raw) => parse_list(&raw).into_app_err(format!("invalid {name}")),
+        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
+        Err(err) => Err(err).into_app_err(format!("invalid {name}")),
     }
 }
 
