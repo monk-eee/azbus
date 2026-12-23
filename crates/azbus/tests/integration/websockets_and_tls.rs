@@ -489,6 +489,220 @@ fn amqp_over_websockets_sends_and_receives_message() {
     .expect("arty boot");
 }
 
+fn amqp_bytes(performative: &Performative) -> Vec<u8> {
+    Frame::amqp(0, performative.encode())
+        .encode()
+        .expect("frame")
+}
+
+fn attach(name: &str, handle: u32, role: Role, queue: &str) -> Performative {
+    let queue = Some(Terminus::with_address(queue));
+    let (source, target) = match role {
+        Role::Sender => (None, queue),
+        Role::Receiver => (queue, None),
+    };
+    Performative::Attach(Attach {
+        name: name.to_owned(),
+        handle,
+        role,
+        snd_settle_mode: None,
+        rcv_settle_mode: None,
+        source,
+        target,
+        is_coordinator: false,
+        initial_delivery_count: (role == Role::Sender).then_some(0),
+        max_message_size: None,
+        properties: vec![],
+    })
+}
+
+async fn open_websocket(addr: SocketAddr) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let upgrade = format!(
+        "GET /$servicebus/websocket HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: amqp\r\n\r\n"
+    );
+    stream.write_all(upgrade.as_bytes()).await.expect("upgrade");
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.expect("response head"));
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101"));
+    stream
+}
+
+#[test]
+fn a_large_websocket_send_survives_activity_on_other_queues() {
+    block_on_with(&BootOptions::new("azbus-ws-large-send-test"), |_| async {
+        let queue = || EntityName::parse("up").expect("queue");
+        let options = base_options(None, vec![queue()]);
+        let server = start_server(&options, Arc::new(SystemClock))
+            .await
+            .expect("start server");
+        let mut stream = open_websocket(server.http_addr).await;
+        let body = vec![b'x'; 200_000];
+        let mut wire = PROTOCOL_AMQP.to_vec();
+        for performative in [
+            Performative::Open(Open {
+                container_id: "ws-large".to_owned(),
+                hostname: None,
+                max_frame_size: 262_144,
+                channel_max: 8,
+                idle_timeout_ms: None,
+            }),
+            Performative::Begin(Begin {
+                remote_channel: None,
+                next_outgoing_id: 0,
+                incoming_window: 2048,
+                outgoing_window: 2048,
+                handle_max: 8,
+            }),
+            attach("up", 0, Role::Sender, "up"),
+            Performative::Transfer(Transfer {
+                handle: 0,
+                delivery_id: Some(0),
+                delivery_tag: Some(vec![1]),
+                message_format: 0,
+                settled: false,
+                more: false,
+                state: None,
+                payload: data_msg("up", &body).encode(),
+            }),
+        ] {
+            wire.extend(amqp_bytes(&performative));
+        }
+        for piece in wire.chunks(997) {
+            let sent = stream.write_all(&encode_ws_client_binary(piece)).await;
+            sent.expect("the broker closed the connection");
+            tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+            server.broker.notify_waiters();
+        }
+
+        let mut buffer = Vec::new();
+        read_exact_ws_bytes(&mut stream, &mut buffer, 8).await;
+        let state = loop {
+            let frame = read_ws_amqp_frame(&mut stream, &mut buffer).await;
+            let reply = Performative::decode(&frame.body).expect("performative");
+            if let Performative::Disposition(disposition) = reply {
+                break disposition.state;
+            }
+        };
+        assert_eq!(state, Some(DeliveryState::Accepted));
+        let first = azbus::wire::SequenceNumber(0);
+        let main = azbus::wire::SubQueue::Main;
+        let stored = server.broker.store.peek(queue(), main, first, 10);
+        let stored = stored.await.expect("peek");
+        assert!(stored.len() == 1 && stored[0].body == body);
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn websocket_carries_large_messages_both_ways_at_once() {
+    const COUNT: u32 = 30;
+    const SIZE: usize = 100_000;
+    block_on_with(&BootOptions::new("azbus-ws-duplex-test"), |_| async {
+        let queue = |name: &str| EntityName::parse(name).expect("queue");
+        let options = base_options(None, vec![queue("up"), queue("down")]);
+        let server = start_server(&options, Arc::new(SystemClock))
+            .await
+            .expect("start server");
+        let waiting = (0..COUNT)
+            .map(|_| azbus::wire::NewMessage {
+                body: vec![b'd'; SIZE],
+                ..azbus::wire::NewMessage::default()
+            })
+            .collect();
+        let store = &server.broker.store;
+        store.enqueue(queue("down"), waiting).await.expect("fill");
+
+        let (mut read, mut write) = open_websocket(server.http_addr).await.into_split();
+        let mut setup = PROTOCOL_AMQP.to_vec();
+        for performative in [
+            Performative::Open(Open {
+                container_id: "ws-duplex".to_owned(),
+                hostname: None,
+                max_frame_size: 262_144,
+                channel_max: 8,
+                idle_timeout_ms: None,
+            }),
+            Performative::Begin(Begin {
+                remote_channel: None,
+                next_outgoing_id: 0,
+                incoming_window: 2048,
+                outgoing_window: 2048,
+                handle_max: 8,
+            }),
+            attach("up", 0, Role::Sender, "up"),
+            attach("down", 1, Role::Receiver, "down"),
+            Performative::Flow(Flow {
+                next_incoming_id: Some(1),
+                incoming_window: 2048,
+                next_outgoing_id: 0,
+                outgoing_window: 2048,
+                handle: Some(1),
+                delivery_count: Some(0),
+                link_credit: Some(COUNT),
+                available: None,
+                drain: false,
+                echo: false,
+            }),
+        ] {
+            setup.extend(amqp_bytes(&performative));
+        }
+        let sending = azuniverse_runtime::exec::spawn(async move {
+            write
+                .write_all(&encode_ws_client_binary(&setup))
+                .await
+                .expect("setup");
+            for id in 0..COUNT {
+                let transfer = amqp_bytes(&Performative::Transfer(Transfer {
+                    handle: 0,
+                    delivery_id: Some(id),
+                    delivery_tag: Some(id.to_be_bytes().to_vec()),
+                    message_format: 0,
+                    settled: false,
+                    more: false,
+                    state: None,
+                    payload: data_msg("up", &vec![b'u'; SIZE]).encode(),
+                }));
+                write
+                    .write_all(&encode_ws_client_binary(&transfer))
+                    .await
+                    .expect("send");
+            }
+            write
+        });
+
+        let (mut accepted, mut received) = (0, 0);
+        let both_ways = async {
+            let mut buffer = Vec::new();
+            read_exact_ws_bytes(&mut read, &mut buffer, 8).await;
+            while accepted < COUNT || received < COUNT {
+                let frame = read_ws_amqp_frame(&mut read, &mut buffer).await;
+                match Performative::decode(&frame.body).expect("performative") {
+                    Performative::Disposition(d) => {
+                        assert_eq!(d.state, Some(DeliveryState::Accepted));
+                        accepted += d.last.unwrap_or(d.first) - d.first + 1;
+                    }
+                    Performative::Transfer(t) if !t.more => received += 1,
+                    _ => {}
+                }
+            }
+        };
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(60), both_ways).await;
+        assert!(
+            finished.is_ok(),
+            "stuck after {accepted} accepted and {received} received"
+        );
+        drop(sending.await.expect("sender"));
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
 #[test]
 fn tls_generate_serves_amqps_and_https_atompub_with_local_ca() {
     let boot = BootOptions::new("azbus-tls-test");

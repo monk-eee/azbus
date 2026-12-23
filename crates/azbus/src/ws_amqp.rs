@@ -11,6 +11,7 @@ use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use azuniverse_runtime::exec;
+use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tracing::warn;
 
@@ -31,59 +32,49 @@ pub async fn ws_amqp_handler(
         .on_upgrade(move |socket| pump_ws_amqp(socket, broker))
 }
 
-async fn pump_ws_amqp(mut socket: WebSocket, broker: BrokerState) {
+/// Carries both directions independently. If one waited for the other, large messages in
+/// both directions at once would block each other for good. Memory stays bounded by the pipe
+/// and one message each way.
+async fn pump_ws_amqp(socket: WebSocket, broker: BrokerState) {
     let (amqp_io, bridge_io) = tokio::io::duplex(WS_DUPLEX_CAPACITY);
     let amqp_task = exec::spawn_balanced(async move {
         if let Err(err) = serve_connection(amqp_io, broker).await {
             warn!(error = %err, "AMQP-over-WebSockets connection closed with error");
         }
     });
+    let (mut to_client, mut from_client) = socket.split();
+    let (mut from_broker, mut to_broker) = tokio::io::split(bridge_io);
 
-    let (mut bridge_read, mut bridge_write) = tokio::io::split(bridge_io);
-    let mut out_buf = vec![0u8; WS_FRAME_CHUNK];
-
-    loop {
-        tokio::select! {
-            incoming = socket.recv() => {
-                match incoming {
-                    Some(Ok(Message::Binary(bytes))) => {
-                        if bridge_write.write_all(&bytes).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Ping(payload))) => {
-                        if socket.send(Message::Pong(payload)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(Message::Text(_))) => {
-                        // AMQP over WebSockets mandates binary frames; close cleanly on text.
-                        let _ = socket.send(Message::Close(None)).await;
-                        break;
-                    }
-                    Some(Err(_)) => break,
-                }
-            }
-            outbound = bridge_read.read(&mut out_buf) => {
-                match outbound {
-                    Ok(0) | Err(_) => {
-                        let _ = socket.send(Message::Close(None)).await;
-                        break;
-                    }
-                    Ok(n) => {
-                        let frame = out_buf[..n].to_vec();
-                        if socket.send(Message::Binary(frame.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                }
+    let inbound = async move {
+        // Pings are answered by the WebSocket library. AMQP uses binary messages only, so
+        // text ends the connection, as do a close and an error.
+        while let Some(Ok(message)) = from_client.next().await {
+            match message {
+                Message::Binary(bytes) if to_broker.write_all(&bytes).await.is_ok() => {}
+                Message::Ping(_) | Message::Pong(_) => {}
+                _ => break,
             }
         }
+        // The broker still handles what it has not read yet, then sees the end.
+        let _ = to_broker.shutdown().await;
+    };
+    let outbound = async move {
+        let mut chunk = vec![0u8; WS_FRAME_CHUNK];
+        let mut connected = true;
+        while let Ok(n @ 1..) = from_broker.read(&mut chunk).await {
+            // Keep draining after the client has gone, so that the broker can finish.
+            connected = connected
+                && to_client
+                    .send(Message::Binary(chunk[..n].to_vec().into()))
+                    .await
+                    .is_ok();
+        }
+        let _ = to_client.send(Message::Close(None)).await;
+    };
+    tokio::pin!(outbound);
+    tokio::select! {
+        () = &mut outbound => {}
+        () = inbound => outbound.await,
     }
-
-    drop(bridge_write);
-    drop(bridge_read);
     let _ = amqp_task.await;
 }
