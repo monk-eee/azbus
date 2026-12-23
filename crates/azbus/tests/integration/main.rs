@@ -12,6 +12,7 @@ mod conformance_and_events;
 mod fault_injection;
 mod host_registration;
 mod http_guard;
+mod partial_frames;
 mod quotas_and_autodelete;
 mod sessions_and_dedup;
 mod store_lifecycle;
