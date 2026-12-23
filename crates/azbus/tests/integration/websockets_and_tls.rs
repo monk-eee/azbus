@@ -210,6 +210,46 @@ fn base64_decode(input: &str) -> Vec<u8> {
     out
 }
 
+/// The path and subprotocol each official SDK asks for. Clients close the connection
+/// when the server doesn't answer with their subprotocol.
+#[test]
+fn websocket_upgrade_accepts_every_sdk_path_and_subprotocol() {
+    block_on_with(&BootOptions::new("azbus-ws-sdk-test"), |_| async {
+        let server = start_server(&base_options(None, vec![]), Arc::new(SystemClock))
+            .await
+            .expect("start server");
+        for (path, protocol) in [
+            ("/$servicebus/websocket/", "amqp"),     // .NET
+            ("/$servicebus/websocket", "amqp"),      // Go
+            ("/$servicebus/websocket", "AMQPWSB10"), // Java, JavaScript, Python
+        ] {
+            let mut stream = TcpStream::connect(server.http_addr).await.expect("connect");
+            let upgrade = format!(
+                "GET {path} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {protocol}\r\n\r\n",
+                server.http_addr
+            );
+            stream.write_all(upgrade.as_bytes()).await.expect("write");
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.expect("response head"));
+            }
+            let head = String::from_utf8_lossy(&head);
+            assert!(
+                head.starts_with("HTTP/1.1 101"),
+                "{path} {protocol}: {head}"
+            );
+            assert!(
+                head.contains(&format!("sec-websocket-protocol: {protocol}\r\n")),
+                "{path} {protocol}: {head}"
+            );
+        }
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
 #[test]
 fn amqp_over_websockets_sends_and_receives_message() {
     let boot = BootOptions::new("azbus-ws-test");

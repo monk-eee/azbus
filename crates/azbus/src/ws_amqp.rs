@@ -1,4 +1,4 @@
-//! AMQP 1.0 over WebSockets (`/$servicebus/websocket`, subprotocol `amqp`).
+//! AMQP 1.0 over WebSockets (`/$servicebus/websocket`, subprotocol `amqp` or `AMQPWSB10`).
 //!
 //! Bridges RFC 6455 binary WebSocket frames over a bounded 64 KiB `tokio::io::duplex`
 //! pipe straight into [`crate::amqp_conn::serve_connection`], so every AMQP 1.0 feature
@@ -14,18 +14,20 @@ use azuniverse_runtime::exec;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tracing::warn;
 
+/// `.NET` and Go ask for `amqp`; Java, JavaScript and Python ask for `AMQPWSB10`.
+const SUBPROTOCOLS: [&str; 2] = ["amqp", "AMQPWSB10"];
 /// Bounded in-memory pipe between the WebSocket frame pump and the AMQP state machine.
 const WS_DUPLEX_CAPACITY: usize = 64 * 1024;
 /// Maximum outbound binary WebSocket frame chunk size (32 KiB).
 const WS_FRAME_CHUNK: usize = 32 * 1024;
 
-/// Axum handler for `GET /$servicebus/websocket` negotiating subprotocol `amqp`.
+/// Axum handler for `GET /$servicebus/websocket` negotiating one of [`SUBPROTOCOLS`].
 pub async fn ws_amqp_handler(
     ws: WebSocketUpgrade,
     State(state): State<HttpState>,
 ) -> impl IntoResponse {
     let broker = state.broker.clone();
-    ws.protocols(["amqp"])
+    ws.protocols(SUBPROTOCOLS)
         .on_upgrade(move |socket| pump_ws_amqp(socket, broker))
 }
 

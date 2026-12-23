@@ -92,7 +92,7 @@ jobs:
         if: matrix.sdk == 'python'
         run: |
           python -m venv "$RUNNER_TEMP/sdk-venv"
-          "$RUNNER_TEMP/sdk-venv/bin/pip" install --quiet "azure-servicebus>=7.14.0"
+          "$RUNNER_TEMP/sdk-venv/bin/pip" install --quiet "azure-servicebus>=7.14.0" websocket-client
       - name: Install JavaScript SDK dependencies
         if: matrix.sdk == 'js'
         working-directory: tests/sdk/js
@@ -108,3 +108,7 @@ jobs:
           else
             python tests/sdk/run_sdk.py --azbus "$RUNNER_TEMP/azbus-bin/azbus" --sdk "${{ matrix.sdk }}"
           fi
+      - name: Run ${{ matrix.sdk }} probe over WebSocket and TLS
+        run: |
+          python tests/sdk/run_sdk.py --azbus "$RUNNER_TEMP/azbus-bin/azbus" --sdk "${{ matrix.sdk }}" \
+            --python "$RUNNER_TEMP/sdk-venv/bin/python" --websocket
