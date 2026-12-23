@@ -4,6 +4,8 @@ All notable changes to Azbus will be documented in this file.
 
 ## Unreleased
 
+- **Large sends no longer break the connection.** Activity on any queue could interrupt Azbus while it was reading a large message. The connection then dropped and the message wasn't stored. SDKs saw an error and could retry, but a fire-and-forget send was lost without one. In rare cases, content that contained AMQP frames could be stored as a separate message.
+
 ## [0.1.3] - 2026-12-19
 
 - **Read-only non-destructive `/admin/peek/{*entity}` endpoint (`#30`):** Added loopback `GET /admin/peek/{*entity}?subqueue=active|deadletter|transfer_dlq&count=32` on the admin listener (port `10042`) supporting queues and topic subscriptions (`<topic>/Subscriptions/<sub>`) without locking messages or incrementing `delivery_count`, backing the Azuniverse Workbench UI Service Bus Queue Explorer (ADR-0013).
