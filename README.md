@@ -195,10 +195,14 @@ curl -X POST 'http://127.0.0.1:10042/clock/advance?by=PT1H'
 | --- | --- |
 | `GET /clock` | Shows the time |
 | `POST /clock/advance?by=PT1H` | Moves it forward. Also takes days (`P1D`), minutes (`PT5M`) and seconds (`PT30S`). |
-| `POST /clock/set?at=2030-01-01T00:00:00Z` | Sets it |
+| `POST /clock/set?at=2030-01-01T00:00:00Z` | Sets it, forward or back |
 | `POST /clock/freeze`, `POST /clock/resume` | Stops it, or lets it run again |
 
-A waiting receiver gets a message that has become due within about a quarter of a second. If sign-in is on, tokens are checked against this clock too, so they can expire when you move it. An `azuniverse` host that Azbus is registered with passes on changes of its own clock.
+Each request answers with the new time as JSON. A waiting receiver gets a message that has become due within about a quarter of a second.
+
+If you move the clock back, what has already happened stays: expired messages don't return, and a scheduled message that has arrived stays available. Everything else keeps its own time. A lock that runs out at 15:00 still runs out at 15:00, so it lasts longer.
+
+If sign-in is on, tokens are checked against this clock too, so they can expire when you move it. An `azuniverse` host that Azbus is registered with passes on changes of its own clock.
 
 ## Message properties over HTTP
 

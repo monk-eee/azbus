@@ -4,6 +4,11 @@ All notable changes to Azbus will be documented in this file.
 
 ## Unreleased
 
+### Fixes
+
+- **`/clock` refuses a repeated `at` or `by`.** Azbus used the last one.
+- **`TimeToLive` over HTTP keeps fractions of a second.** A message with less than a second to live showed `0`, and sending that header on failed with `400`.
+
 ## [0.2.0] - 2026-12-24
 
 **This version upgrades your data directory, and older versions can't open it afterwards.** Copy the directory first if you may need to go back.

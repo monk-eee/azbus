@@ -114,8 +114,11 @@ fn moving_the_clock_moves_messages() {
 
     let moved = azbus.clock("POST /clock/set?at=2023-11-14T22:13:20.000Z");
     assert_eq!(moved, start);
-    assert_eq!(azbus.clock("POST /clock/resume")["frozen"], false);
-    assert_eq!(azbus.clock("POST /clock/freeze")["frozen"], true);
+    for (line, frozen) in [("POST /clock/resume", false), ("POST /clock/freeze", true)] {
+        for _ in 0..2 {
+            assert_eq!(azbus.clock(line)["frozen"], frozen, "{line}");
+        }
+    }
     azbus.stop();
 }
 
@@ -128,6 +131,8 @@ fn the_clock_stays_put_for_mistakes_and_other_websites() {
         "POST /clock/advance?by=-PT1H",
         "POST /clock/set",
         "POST /clock/set?at=tomorrow",
+        "POST /clock/advance?by=PT1H&by=PT1H",
+        "POST /clock/set?at=2030-01-01T00:00:00Z&at=2030-01-01T00:00:00Z",
     ] {
         let (status, body) = azbus.admin(line);
         assert_eq!(status, 400, "{line}: {body}");
@@ -150,8 +155,15 @@ fn the_clock_stays_put_for_mistakes_and_other_websites() {
 fn without_the_flag_there_is_no_clock_to_move() {
     for arguments in [&[][..], &["--test-clock=false"]] {
         let azbus = Azbus::start(arguments);
-        assert_eq!(azbus.admin("GET /clock").0, 404);
-        assert_eq!(azbus.admin("POST /clock/advance?by=PT1H").0, 404);
+        for line in [
+            "GET /clock",
+            "POST /clock/set?at=2030-01-01T00:00:00Z",
+            "POST /clock/advance?by=PT1H",
+            "POST /clock/freeze",
+            "POST /clock/resume",
+        ] {
+            assert_eq!(azbus.admin(line).0, 404, "{line}");
+        }
         azbus.stop();
     }
 }

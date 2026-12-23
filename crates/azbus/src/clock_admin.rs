@@ -39,22 +39,22 @@ async fn show(State(clock): State<TestClock>) -> Response<Body> {
 }
 
 async fn set(State(clock): State<TestClock>, uri: Uri) -> Response<Body> {
-    match parse_instant(&parameter(&uri, "at")) {
+    match parameter(&uri, "at", "2033-11-06T08:49:37Z", parse_instant) {
         Ok(at) => {
             clock.set(at);
             show(State(clock)).await
         }
-        Err(problem) => refuse("at=2033-11-06T08:49:37Z", problem),
+        Err(error) => refuse(&error),
     }
 }
 
 async fn advance(State(clock): State<TestClock>, uri: Uri) -> Response<Body> {
-    match parse_duration(&parameter(&uri, "by")) {
+    match parameter(&uri, "by", "PT1H", parse_duration) {
         Ok(by) => {
             clock.advance(by);
             show(State(clock)).await
         }
-        Err(problem) => refuse("by=PT1H", problem),
+        Err(error) => refuse(&error),
     }
 }
 
@@ -68,13 +68,29 @@ async fn resume(State(clock): State<TestClock>) -> Response<Body> {
     show(State(clock)).await
 }
 
-fn refuse(example: &str, problem: ParseError) -> Response<Body> {
-    let error = format!("{problem}; use for example ?{example}");
+fn refuse(error: &str) -> Response<Body> {
     json_response(StatusCode::BAD_REQUEST, &json!({ "error": error }))
 }
 
-fn parameter(uri: &Uri, name: &str) -> String {
-    parse_query(uri.query().unwrap_or_default())
-        .remove(name)
-        .unwrap_or_default()
+/// Reads a parameter that must be there exactly once.
+fn parameter<T>(
+    uri: &Uri,
+    name: &str,
+    example: &str,
+    parse: impl Fn(&str) -> Result<T, ParseError>,
+) -> Result<T, String> {
+    let query = uri.query().unwrap_or_default();
+    let values: Vec<String> = query
+        .split('&')
+        .filter_map(|pair| parse_query(pair).remove(name))
+        .collect();
+    let problem = match values.as_slice() {
+        [value] => match parse(value) {
+            Ok(value) => return Ok(value),
+            Err(problem) => problem.to_string(),
+        },
+        [] => format!("`{name}` is missing"),
+        _ => format!("`{name}` is repeated"),
+    };
+    Err(format!("{problem}; use for example ?{name}={example}"))
 }
