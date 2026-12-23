@@ -845,6 +845,27 @@ async fn client(broker: &BrokerState) -> Client {
 }
 
 #[test]
+fn a_receiver_is_refused_when_azbus_cannot_tell_whether_it_needs_a_session() {
+    block_on_with(&BootOptions::new("azbus-session-check"), |_| async {
+        let (broker, _) = broker().await;
+        let mut client = client(&broker).await;
+        // The first call finds the queue, and the second asks whether it requires sessions.
+        broker.store.store.trigger.arm(2 * POINTS_PER_CALL + 1);
+        client.attach(1, Role::Receiver, "by-session", false).await;
+        assert!(broker.store.store.trigger.has_fired());
+        let reply = client.read().await;
+        assert!(
+            matches!(
+                &reply,
+                Some(Performative::Detach(Detach { error: Some(_), .. }))
+            ),
+            "{reply:?}"
+        );
+    })
+    .expect("boot");
+}
+
+#[test]
 fn a_waiting_receiver_gets_a_message_whose_sender_panicked_after_storing_it() {
     block_on_with(&BootOptions::new("azbus-waiter"), |_| async {
         let (broker, _) = broker().await;

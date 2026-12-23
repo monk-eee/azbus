@@ -612,129 +612,124 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
     }
     .unwrap_or_default();
 
-    let kind_res: Result<LinkKind, ServiceBusError> =
-        if client_attach.is_coordinator && server_role == Role::Receiver {
-            Ok(LinkKind::CoordinatorInbound)
-        } else if server_role == Role::Receiver
-            && let Some(dest_raw) = extract_transfer_destination(&client_attach)
-        {
-            attach_transfer_destination(broker, address, dest_raw).await
-        } else {
-            match EntityTarget::parse_amqp_address(address) {
-                Ok(EntityTarget::Cbs) => match server_role {
-                    Role::Receiver => Ok(LinkKind::CbsInbound),
-                    Role::Sender => Ok(LinkKind::CbsOutbound {
-                        reply_to: client_attach
-                            .target
-                            .as_ref()
-                            .and_then(|t| t.address.clone()),
-                        queued: VecDeque::new(),
-                    }),
-                },
-                Ok(EntityTarget::Queue { name, sub_queue }) => {
-                    match broker.store.queue_exists(name.clone()).await {
-                        Ok(true) => match server_role {
-                            Role::Receiver => Ok(LinkKind::QueueInbound { queue: name }),
-                            Role::Sender => {
-                                let mode = if client_attach.snd_settle_mode == Some(1) {
-                                    ReceiveMode::ReceiveAndDelete
-                                } else {
-                                    ReceiveMode::PeekLock
-                                };
-                                attach_outbound_entity(
-                                    broker,
-                                    name,
-                                    sub_queue,
-                                    mode,
-                                    &mut client_attach,
-                                    conn_owner,
-                                    held_sessions,
-                                )
-                                .await
-                            }
-                        },
-                        Ok(false) => {
-                            if server_role == Role::Receiver
-                                && sub_queue == SubQueue::Main
-                                && broker
-                                    .store
-                                    .topic_exists(name.clone())
-                                    .await
-                                    .unwrap_or(false)
-                            {
-                                Ok(LinkKind::TopicInbound { topic: name })
+    let kind_res: Result<LinkKind, ServiceBusError> = if client_attach.is_coordinator
+        && server_role == Role::Receiver
+    {
+        Ok(LinkKind::CoordinatorInbound)
+    } else if server_role == Role::Receiver
+        && let Some(dest_raw) = extract_transfer_destination(&client_attach)
+    {
+        attach_transfer_destination(broker, address, dest_raw).await
+    } else {
+        match EntityTarget::parse_amqp_address(address) {
+            Ok(EntityTarget::Cbs) => match server_role {
+                Role::Receiver => Ok(LinkKind::CbsInbound),
+                Role::Sender => Ok(LinkKind::CbsOutbound {
+                    reply_to: client_attach
+                        .target
+                        .as_ref()
+                        .and_then(|t| t.address.clone()),
+                    queued: VecDeque::new(),
+                }),
+            },
+            Ok(EntityTarget::Queue { name, sub_queue }) => {
+                match broker.store.queue_exists(name.clone()).await {
+                    Ok(true) => match server_role {
+                        Role::Receiver => Ok(LinkKind::QueueInbound { queue: name }),
+                        Role::Sender => {
+                            let mode = if client_attach.snd_settle_mode == Some(1) {
+                                ReceiveMode::ReceiveAndDelete
                             } else {
-                                Err(ServiceBusError::EntityNotFound(name.to_string()))
-                            }
-                        }
-                        Err(err) => Err(err),
-                    }
-                }
-                Ok(EntityTarget::Subscription {
-                    topic,
-                    subscription,
-                    sub_queue,
-                }) => match broker
-                    .store
-                    .subscription_exists(topic.clone(), subscription.clone())
-                    .await
-                {
-                    Ok(true) if server_role == Role::Sender => {
-                        let mode = if client_attach.snd_settle_mode == Some(1) {
-                            ReceiveMode::ReceiveAndDelete
-                        } else {
-                            ReceiveMode::PeekLock
-                        };
-                        attach_outbound_entity(
-                            broker,
-                            subscription_storage_path(&topic, &subscription),
-                            sub_queue,
-                            mode,
-                            &mut client_attach,
-                            conn_owner,
-                            held_sessions,
-                        )
-                        .await
-                    }
-                    Ok(true) => Err(ServiceBusError::InvalidArgument(
-                        "cannot attach sender link directly to a subscription".to_owned(),
-                    )),
-                    Ok(false) => Err(ServiceBusError::EntityNotFound(address.to_owned())),
-                    Err(err) => Err(err),
-                },
-                Ok(EntityTarget::Management {
-                    entity: Some(name),
-                    sub_queue,
-                }) => {
-                    let exists = match broker.store.receiver_entity_exists(name.clone()).await {
-                        Ok(true) => Ok(true),
-                        Ok(false) => broker.store.topic_exists(name.clone()).await,
-                        Err(err) => Err(err),
-                    };
-                    match exists {
-                        Ok(true) => match server_role {
-                            Role::Receiver => Ok(LinkKind::ManagementInbound {
-                                queue: name,
+                                ReceiveMode::PeekLock
+                            };
+                            attach_outbound_entity(
+                                broker,
+                                name,
                                 sub_queue,
-                            }),
-                            Role::Sender => Ok(LinkKind::ManagementOutbound {
-                                reply_to: client_attach
-                                    .target
-                                    .as_ref()
-                                    .and_then(|t| t.address.clone()),
-                                queued: VecDeque::new(),
-                            }),
-                        },
-                        Ok(false) => Err(ServiceBusError::EntityNotFound(name.to_string())),
-                        Err(err) => Err(err),
+                                mode,
+                                &mut client_attach,
+                                conn_owner,
+                                held_sessions,
+                            )
+                            .await
+                        }
+                    },
+                    Ok(false) if server_role == Role::Receiver && sub_queue == SubQueue::Main => {
+                        match broker.store.topic_exists(name.clone()).await {
+                            Ok(true) => Ok(LinkKind::TopicInbound { topic: name }),
+                            Ok(false) => Err(ServiceBusError::EntityNotFound(name.to_string())),
+                            Err(err) => Err(err),
+                        }
                     }
+                    Ok(false) => Err(ServiceBusError::EntityNotFound(name.to_string())),
+                    Err(err) => Err(err),
                 }
-                Ok(EntityTarget::Management { entity: None, .. }) => {
-                    Err(ServiceBusError::EntityNotFound(address.to_owned()))
-                }
-                Err(err) => Err(err),
             }
-        };
+            Ok(EntityTarget::Subscription {
+                topic,
+                subscription,
+                sub_queue,
+            }) => match broker
+                .store
+                .subscription_exists(topic.clone(), subscription.clone())
+                .await
+            {
+                Ok(true) if server_role == Role::Sender => {
+                    let mode = if client_attach.snd_settle_mode == Some(1) {
+                        ReceiveMode::ReceiveAndDelete
+                    } else {
+                        ReceiveMode::PeekLock
+                    };
+                    attach_outbound_entity(
+                        broker,
+                        subscription_storage_path(&topic, &subscription),
+                        sub_queue,
+                        mode,
+                        &mut client_attach,
+                        conn_owner,
+                        held_sessions,
+                    )
+                    .await
+                }
+                Ok(true) => Err(ServiceBusError::InvalidArgument(
+                    "cannot attach sender link directly to a subscription".to_owned(),
+                )),
+                Ok(false) => Err(ServiceBusError::EntityNotFound(address.to_owned())),
+                Err(err) => Err(err),
+            },
+            Ok(EntityTarget::Management {
+                entity: Some(name),
+                sub_queue,
+            }) => {
+                let exists = match broker.store.receiver_entity_exists(name.clone()).await {
+                    Ok(true) => Ok(true),
+                    Ok(false) => broker.store.topic_exists(name.clone()).await,
+                    Err(err) => Err(err),
+                };
+                match exists {
+                    Ok(true) => match server_role {
+                        Role::Receiver => Ok(LinkKind::ManagementInbound {
+                            queue: name,
+                            sub_queue,
+                        }),
+                        Role::Sender => Ok(LinkKind::ManagementOutbound {
+                            reply_to: client_attach
+                                .target
+                                .as_ref()
+                                .and_then(|t| t.address.clone()),
+                            queued: VecDeque::new(),
+                        }),
+                    },
+                    Ok(false) => Err(ServiceBusError::EntityNotFound(name.to_string())),
+                    Err(err) => Err(err),
+                }
+            }
+            Ok(EntityTarget::Management { entity: None, .. }) => {
+                Err(ServiceBusError::EntityNotFound(address.to_owned()))
+            }
+            Err(err) => Err(err),
+        }
+    };
 
     let kind_res = kind_res.and_then(|kind| {
         if !broker.auth.as_ref().is_some_and(AuthContext::is_enforced) {
@@ -922,11 +917,7 @@ async fn attach_outbound_entity(
     held_sessions: &mut HeldSessions,
 ) -> Result<LinkKind, ServiceBusError> {
     let requires_session = if sub_queue == SubQueue::Main {
-        broker
-            .store
-            .entity_requires_session(entity.clone())
-            .await
-            .unwrap_or(false)
+        broker.store.entity_requires_session(entity.clone()).await?
     } else {
         false
     };

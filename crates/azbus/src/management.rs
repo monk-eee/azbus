@@ -380,18 +380,15 @@ async fn handle_schedule(
         to_enqueue.push(domain);
     }
 
-    let enqueue_res = if broker
-        .store
-        .topic_exists(queue.clone())
-        .await
-        .unwrap_or(false)
-    {
-        broker
-            .store
-            .publish_to_topic(queue.clone(), to_enqueue)
-            .await
-    } else {
-        broker.store.enqueue(queue.clone(), to_enqueue).await
+    let enqueue_res = match broker.store.topic_exists(queue.clone()).await {
+        Ok(true) => {
+            broker
+                .store
+                .publish_to_topic(queue.clone(), to_enqueue)
+                .await
+        }
+        Ok(false) => broker.store.enqueue(queue.clone(), to_enqueue).await,
+        Err(err) => Err(err),
     };
     match enqueue_res {
         Ok(seqs) => {
