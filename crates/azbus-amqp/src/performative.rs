@@ -74,9 +74,12 @@ impl ErrorCondition {
                 .as_ref()
                 .map_or(Value::Null, |d| Value::String(d.clone())),
         );
-        if !self.info.is_empty() {
-            fields.push(Value::Map(self.info.clone()));
-        }
+        // Always present: the Python SDK reads this field and waits forever without it.
+        fields.push(if self.info.is_empty() {
+            Value::Null
+        } else {
+            Value::Map(self.info.clone())
+        });
         Value::described_list(DESC_ERROR, fields)
     }
 
@@ -370,6 +373,8 @@ pub struct Transfer {
     pub settled: bool,
     pub more: bool,
     pub state: Option<DeliveryState>,
+    /// The sender gave up on this delivery; its payload must be ignored.
+    pub aborted: bool,
     pub payload: Vec<u8>,
 }
 
@@ -485,9 +490,17 @@ impl Performative {
                     Value::Bool(tx.settled),
                     Value::Bool(tx.more),
                 ];
-                if let Some(state) = &tx.state {
+                if tx.state.is_some() || tx.aborted {
                     fields.push(Value::Null); // 6: rcv-settle-mode
-                    fields.push(state.to_value()); // 7: state
+                    fields.push(
+                        tx.state
+                            .as_ref()
+                            .map_or(Value::Null, DeliveryState::to_value),
+                    ); // 7: state
+                }
+                if tx.aborted {
+                    fields.push(Value::Null); // 8: resume
+                    fields.push(Value::Bool(true)); // 9: aborted
                 }
                 let value = Value::described_list(DESC_TRANSFER, fields);
                 encode_value(&value, &mut out);
@@ -633,6 +646,7 @@ impl Performative {
                     settled: fields.get(4).and_then(Value::as_bool).unwrap_or(false),
                     more: fields.get(5).and_then(Value::as_bool).unwrap_or(false),
                     state: fields.get(7).and_then(DeliveryState::from_value),
+                    aborted: fields.get(9).and_then(Value::as_bool).unwrap_or(false),
                     payload: trailing.to_vec(),
                 }))
             }

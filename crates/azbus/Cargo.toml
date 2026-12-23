@@ -28,6 +28,7 @@ azuniverse-tls = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
 clap = { workspace = true }
+futures-util = { workspace = true }
 ohno = { workspace = true }
 ring = { workspace = true }
 rustls = { workspace = true }

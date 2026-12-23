@@ -9,6 +9,7 @@
   <properties>
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <exec.mainClass>azbus.SdkProbe</exec.mainClass>
   </properties>
 
   <dependencies>
@@ -30,9 +31,6 @@
         <groupId>org.codehaus.mojo</groupId>
         <artifactId>exec-maven-plugin</artifactId>
         <version>3.5.0</version>
-        <configuration>
-          <mainClass>azbus.SdkProbe</mainClass>
-        </configuration>
       </plugin>
     </plugins>
   </build>

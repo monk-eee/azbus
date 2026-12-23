@@ -105,6 +105,7 @@ fn all_transport_performatives_roundtrip() {
                 txn_id: b"tx-1".to_vec(),
                 outcome: Some(Box::new(DeliveryState::Accepted)),
             }),
+            aborted: false,
             payload: b"payload".to_vec(),
         }),
         Performative::Disposition(Disposition {
@@ -244,4 +245,14 @@ fn rejects_deeply_nested_and_truncated_values() {
         fail: true,
     };
     assert_eq!(TransactionCommand::from_value(&dis.to_value()), Some(dis));
+}
+
+/// The Python SDK reads all three fields of an error by position.
+#[test]
+fn an_error_always_has_its_three_fields() {
+    let Value::Described(_, fields) = ErrorCondition::new("amqp:not-found", "gone").to_value()
+    else {
+        panic!("expected a described list");
+    };
+    assert_eq!(fields.as_list().map(<[Value]>::len), Some(3));
 }

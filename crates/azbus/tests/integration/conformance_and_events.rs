@@ -110,6 +110,7 @@ fn events_endpoint_receives_service_bus_event_grid_notifications() {
             tls: None,
             auth: AuthOptions::default(),
             http_access: azbus::http_guard::HttpAccess::default(),
+            admin_access: azuniverse_runtime::AdminAccess::new(),
             import_ms_config: None,
             events_endpoint: Some(format!("http://{webhook_addr}/events")),
             host_admin_url: None,

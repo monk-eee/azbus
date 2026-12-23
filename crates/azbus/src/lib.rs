@@ -37,11 +37,13 @@ use crate::host_reg::HostRegistration;
 use crate::http_guard::HttpAccess;
 use crate::http_server::{HttpState, build_http_router};
 use crate::store::BrokerStore;
-use crate::tls::{TlsBundle, TlsListener, accept_amqp_tls, prepare_tls};
+use crate::tls::{TlsBundle, TlsConnection, TlsListener, accept_amqp_tls, prepare_tls};
 use crate::wire::{EntityName, QueueConfig};
+use axum::serve::ListenerExt as _;
 use azuniverse_clock::{Clock, SystemClock};
 use azuniverse_runtime::{
-    Admin, RuntimeConfig, Shutdown, bind_admin, exec, serve_admin, serve_arty, shutdown_on_signal,
+    Admin, AdminAccess, RuntimeConfig, Shutdown, bind_admin, exec, serve_admin, serve_arty,
+    shutdown_on_signal,
 };
 use azuniverse_store::{DiskLayout, Location};
 use ohno::{AppError, IntoAppError as _};
@@ -71,6 +73,8 @@ pub struct ServerOptions {
     pub auth: AuthOptions,
     /// Extra host names and web origins the HTTP listener answers to.
     pub http_access: HttpAccess,
+    /// Which requests the admin listener answers.
+    pub admin_access: AdminAccess,
     pub import_ms_config: Option<PathBuf>,
     pub events_endpoint: Option<String>,
     /// Optional supervising `azuniverse` host admin URL (`AZUNIVERSE_ADMIN_URL`).
@@ -285,7 +289,12 @@ pub async fn start_server(
             http_router,
             http_shutdown,
         )),
-        None => exec::spawn(serve_arty(http_listener, http_router, http_shutdown)),
+        None => {
+            let listener = http_listener.tap_io(|stream| {
+                let _ = stream.set_nodelay(true);
+            });
+            exec::spawn(serve_arty(listener, http_router, http_shutdown))
+        }
     };
 
     // Bind Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/admin/peek/{*entity}`, optional `/faults`).
@@ -297,6 +306,7 @@ pub async fn start_server(
         .into_app_err("failed to inspect Azuniverse admin listener address")?;
     let mut admin = Admin::new("azbus", env!("CARGO_PKG_VERSION"))
         .with_clock(clock)
+        .with_access(options.admin_access.clone())
         .with_routes(crate::admin_peek::admin_peek_router(store.clone()));
     if let Some(f) = &faults {
         admin = admin.with_routes(crate::faults::faults_admin_router(Arc::clone(f)));
@@ -316,13 +326,17 @@ pub async fn start_server(
                 accepted = amqp_listener.accept() => {
                     match accepted {
                         Ok((stream, peer)) => {
+                            // AMQP sends many small frames. Without this they can wait for the
+                            // client's delayed acknowledgement, about 40 ms on Linux.
+                            let _ = stream.set_nodelay(true);
                             let conn_broker = accept_broker.clone();
                             let acceptor = amqp_tls.clone();
                             drop(exec::spawn_balanced(async move {
                                 match acceptor {
                                     Some(tls) => match accept_amqp_tls(&tls, stream).await {
                                         Ok(tls_stream) => {
-                                            if let Err(err) = serve_connection(tls_stream, conn_broker).await {
+                                            let stream = TlsConnection(tls_stream);
+                                            if let Err(err) = serve_connection(stream, conn_broker).await {
                                                 warn!(%peer, error = %err, "AMQPS connection closed with error");
                                             }
                                         }
@@ -340,6 +354,8 @@ pub async fn start_server(
                         }
                         Err(err) => {
                             warn!(error = %err, "AMQP accept failed");
+                            // Out of open files, for example. An instant retry would fail again.
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                         }
                     }
                 }

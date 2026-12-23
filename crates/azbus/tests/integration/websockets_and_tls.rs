@@ -43,6 +43,7 @@ fn base_options(tls: Option<azuniverse_tls::Settings>, queues: Vec<EntityName>) 
         tls,
         auth: azbus::auth::AuthOptions::default(),
         http_access: azbus::http_guard::HttpAccess::default(),
+        admin_access: azuniverse_runtime::AdminAccess::new(),
         import_ms_config: None,
         events_endpoint: None,
         host_admin_url: None,
@@ -210,6 +211,46 @@ fn base64_decode(input: &str) -> Vec<u8> {
     out
 }
 
+/// The path and subprotocol each official SDK asks for. Clients close the connection
+/// when the server doesn't answer with their subprotocol.
+#[test]
+fn websocket_upgrade_accepts_every_sdk_path_and_subprotocol() {
+    block_on_with(&BootOptions::new("azbus-ws-sdk-test"), |_| async {
+        let server = start_server(&base_options(None, vec![]), Arc::new(SystemClock))
+            .await
+            .expect("start server");
+        for (path, protocol) in [
+            ("/$servicebus/websocket/", "amqp"),     // .NET
+            ("/$servicebus/websocket", "amqp"),      // Go
+            ("/$servicebus/websocket", "AMQPWSB10"), // Java, JavaScript, Python
+        ] {
+            let mut stream = TcpStream::connect(server.http_addr).await.expect("connect");
+            let upgrade = format!(
+                "GET {path} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: {protocol}\r\n\r\n",
+                server.http_addr
+            );
+            stream.write_all(upgrade.as_bytes()).await.expect("write");
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.expect("response head"));
+            }
+            let head = String::from_utf8_lossy(&head);
+            assert!(
+                head.starts_with("HTTP/1.1 101"),
+                "{path} {protocol}: {head}"
+            );
+            assert!(
+                head.contains(&format!("sec-websocket-protocol: {protocol}\r\n")),
+                "{path} {protocol}: {head}"
+            );
+        }
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
 #[test]
 fn amqp_over_websockets_sends_and_receives_message() {
     let boot = BootOptions::new("azbus-ws-test");
@@ -370,6 +411,7 @@ fn amqp_over_websockets_sends_and_receives_message() {
                 settled: false,
                 more: false,
                 state: None,
+                aborted: false,
                 payload: msg.encode(),
             })
             .encode(),
@@ -444,6 +486,319 @@ fn amqp_over_websockets_sends_and_receives_message() {
             MessageBody::Data(vec![b"hello-over-ws".to_vec()])
         );
 
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
+fn amqp_bytes(performative: &Performative) -> Vec<u8> {
+    Frame::amqp(0, performative.encode())
+        .encode()
+        .expect("frame")
+}
+
+fn attach(name: &str, handle: u32, role: Role, queue: &str) -> Performative {
+    let queue = Some(Terminus::with_address(queue));
+    let (source, target) = match role {
+        Role::Sender => (None, queue),
+        Role::Receiver => (queue, None),
+    };
+    Performative::Attach(Attach {
+        name: name.to_owned(),
+        handle,
+        role,
+        snd_settle_mode: None,
+        rcv_settle_mode: None,
+        source,
+        target,
+        is_coordinator: false,
+        initial_delivery_count: (role == Role::Sender).then_some(0),
+        max_message_size: None,
+        properties: vec![],
+    })
+}
+
+async fn open_websocket(addr: SocketAddr) -> TcpStream {
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let upgrade = format!(
+        "GET /$servicebus/websocket HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: amqp\r\n\r\n"
+    );
+    stream.write_all(upgrade.as_bytes()).await.expect("upgrade");
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.expect("response head"));
+    }
+    assert!(head.starts_with(b"HTTP/1.1 101"));
+    stream
+}
+
+#[test]
+fn a_large_websocket_send_survives_activity_on_other_queues() {
+    block_on_with(&BootOptions::new("azbus-ws-large-send-test"), |_| async {
+        let queue = || EntityName::parse("up").expect("queue");
+        let options = base_options(None, vec![queue()]);
+        let server = start_server(&options, Arc::new(SystemClock))
+            .await
+            .expect("start server");
+        let mut stream = open_websocket(server.http_addr).await;
+        let body = vec![b'x'; 200_000];
+        let mut wire = PROTOCOL_AMQP.to_vec();
+        for performative in [
+            Performative::Open(Open {
+                container_id: "ws-large".to_owned(),
+                hostname: None,
+                max_frame_size: 262_144,
+                channel_max: 8,
+                idle_timeout_ms: None,
+            }),
+            Performative::Begin(Begin {
+                remote_channel: None,
+                next_outgoing_id: 0,
+                incoming_window: 2048,
+                outgoing_window: 2048,
+                handle_max: 8,
+            }),
+            attach("up", 0, Role::Sender, "up"),
+            Performative::Transfer(Transfer {
+                handle: 0,
+                delivery_id: Some(0),
+                delivery_tag: Some(vec![1]),
+                message_format: 0,
+                settled: false,
+                more: false,
+                state: None,
+                aborted: false,
+                payload: data_msg("up", &body).encode(),
+            }),
+        ] {
+            wire.extend(amqp_bytes(&performative));
+        }
+        for piece in wire.chunks(997) {
+            let sent = stream.write_all(&encode_ws_client_binary(piece)).await;
+            sent.expect("the broker closed the connection");
+            tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+            server.broker.notify_waiters();
+        }
+
+        let mut buffer = Vec::new();
+        read_exact_ws_bytes(&mut stream, &mut buffer, 8).await;
+        let state = loop {
+            let frame = read_ws_amqp_frame(&mut stream, &mut buffer).await;
+            let reply = Performative::decode(&frame.body).expect("performative");
+            if let Performative::Disposition(disposition) = reply {
+                break disposition.state;
+            }
+        };
+        assert_eq!(state, Some(DeliveryState::Accepted));
+        let first = azbus::wire::SequenceNumber(0);
+        let main = azbus::wire::SubQueue::Main;
+        let stored = server.broker.store.peek(queue(), main, first, 10);
+        let stored = stored.await.expect("peek");
+        assert!(stored.len() == 1 && stored[0].body == body);
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn websocket_carries_large_messages_both_ways_at_once() {
+    const COUNT: u32 = 30;
+    const SIZE: usize = 100_000;
+    block_on_with(&BootOptions::new("azbus-ws-duplex-test"), |_| async {
+        let queue = |name: &str| EntityName::parse(name).expect("queue");
+        let options = base_options(None, vec![queue("up"), queue("down")]);
+        let server = start_server(&options, Arc::new(SystemClock))
+            .await
+            .expect("start server");
+        let waiting = (0..COUNT)
+            .map(|_| azbus::wire::NewMessage {
+                body: vec![b'd'; SIZE],
+                ..azbus::wire::NewMessage::default()
+            })
+            .collect();
+        let store = &server.broker.store;
+        store.enqueue(queue("down"), waiting).await.expect("fill");
+
+        let (mut read, mut write) = open_websocket(server.http_addr).await.into_split();
+        let mut setup = PROTOCOL_AMQP.to_vec();
+        for performative in [
+            Performative::Open(Open {
+                container_id: "ws-duplex".to_owned(),
+                hostname: None,
+                max_frame_size: 262_144,
+                channel_max: 8,
+                idle_timeout_ms: None,
+            }),
+            Performative::Begin(Begin {
+                remote_channel: None,
+                next_outgoing_id: 0,
+                incoming_window: 2048,
+                outgoing_window: 2048,
+                handle_max: 8,
+            }),
+            attach("up", 0, Role::Sender, "up"),
+            attach("down", 1, Role::Receiver, "down"),
+            Performative::Flow(Flow {
+                next_incoming_id: Some(1),
+                incoming_window: 2048,
+                next_outgoing_id: 0,
+                outgoing_window: 2048,
+                handle: Some(1),
+                delivery_count: Some(0),
+                link_credit: Some(COUNT),
+                available: None,
+                drain: false,
+                echo: false,
+            }),
+        ] {
+            setup.extend(amqp_bytes(&performative));
+        }
+        let sending = azuniverse_runtime::exec::spawn(async move {
+            write
+                .write_all(&encode_ws_client_binary(&setup))
+                .await
+                .expect("setup");
+            for id in 0..COUNT {
+                let transfer = amqp_bytes(&Performative::Transfer(Transfer {
+                    handle: 0,
+                    delivery_id: Some(id),
+                    delivery_tag: Some(id.to_be_bytes().to_vec()),
+                    message_format: 0,
+                    settled: false,
+                    more: false,
+                    state: None,
+                    aborted: false,
+                    payload: data_msg("up", &vec![b'u'; SIZE]).encode(),
+                }));
+                write
+                    .write_all(&encode_ws_client_binary(&transfer))
+                    .await
+                    .expect("send");
+            }
+            write
+        });
+
+        let (mut accepted, mut received) = (0, 0);
+        let both_ways = async {
+            let mut buffer = Vec::new();
+            read_exact_ws_bytes(&mut read, &mut buffer, 8).await;
+            while accepted < COUNT || received < COUNT {
+                let frame = read_ws_amqp_frame(&mut read, &mut buffer).await;
+                match Performative::decode(&frame.body).expect("performative") {
+                    Performative::Disposition(d) => {
+                        assert_eq!(d.state, Some(DeliveryState::Accepted));
+                        accepted += d.last.unwrap_or(d.first) - d.first + 1;
+                    }
+                    Performative::Transfer(t) if !t.more => received += 1,
+                    _ => {}
+                }
+            }
+        };
+        let finished = tokio::time::timeout(std::time::Duration::from_secs(60), both_ways).await;
+        assert!(
+            finished.is_ok(),
+            "stuck after {accepted} accepted and {received} received"
+        );
+        drop(sending.await.expect("sender"));
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn a_client_that_closes_the_websocket_gets_a_close_back() {
+    block_on_with(&BootOptions::new("azbus-ws-close-test"), |_| async {
+        let options = base_options(None, vec![]);
+        let server = start_server(&options, Arc::new(SystemClock))
+            .await
+            .expect("start");
+        let mut stream = open_websocket(server.http_addr).await;
+        // A masked close frame with code 1000.
+        stream
+            .write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8])
+            .await
+            .expect("close");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.expect("clean end");
+        assert_eq!(reply, [0x88, 0x02, 0x03, 0xe8]);
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
+/// The Java SDK never stops if Azbus closes the WebSocket first.
+#[test]
+fn a_client_that_closes_amqp_closes_the_websocket_first() {
+    block_on_with(&BootOptions::new("azbus-ws-leave-test"), |_| async {
+        let options = base_options(None, vec![]);
+        let server = start_server(&options, Arc::new(SystemClock))
+            .await
+            .expect("start");
+        let mut stream = open_websocket(server.http_addr).await;
+        let session = encode_ws_client_binary(&open_and_close());
+        stream.write_all(&session).await.expect("session");
+        let mut replies = Vec::new();
+        let closed = amqp_bytes(&Performative::Close { error: None });
+        while !replies.ends_with(&closed) {
+            replies.extend(read_ws_server_binary(&mut stream).await);
+        }
+        stream
+            .write_all(&[0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe8])
+            .await
+            .expect("close");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.expect("clean end");
+        // The code shows that this answers the client. Azbus's own close has none.
+        assert_eq!(reply, [0x88, 0x02, 0x03, 0xe8]);
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
+fn open_and_close() -> Vec<u8> {
+    let open = Performative::Open(Open {
+        container_id: "close".to_owned(),
+        hostname: None,
+        max_frame_size: 65_536,
+        channel_max: 0,
+        idle_timeout_ms: None,
+    });
+    let mut session = PROTOCOL_AMQP.to_vec();
+    session.extend(amqp_bytes(&open));
+    session.extend(amqp_bytes(&Performative::Close { error: None }));
+    session
+}
+
+/// A TLS client reports an error, or keeps waiting, if the server leaves without saying so.
+#[test]
+fn tls_connections_end_with_close_notify() {
+    block_on_with(&BootOptions::new("azbus-tls-close-test"), |_| async {
+        let options = base_options(Some(azuniverse_tls::Settings::Generate), vec![]);
+        let server = start_server(&options, Arc::new(SystemClock))
+            .await
+            .expect("start");
+        let connector = build_client_tls(server.ca_certificate_pem.as_deref().expect("CA"));
+        let session = open_and_close();
+        let upgrade = format!(
+            "GET /$servicebus/websocket HTTP/1.1\r\nHost: localhost:{}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: amqp\r\n\r\n",
+            server.http_addr.port()
+        );
+        let mut websocket = upgrade.into_bytes();
+        websocket.extend(encode_ws_client_binary(&session));
+        websocket.extend([0x88, 0x80, 0, 0, 0, 0]);
+        for (addr, request) in [(server.amqp_addr, session), (server.http_addr, websocket)] {
+            let tcp = TcpStream::connect(addr).await.expect("connect");
+            let name = ServerName::try_from("localhost").expect("name");
+            let mut tls = connector.connect(name, tcp).await.expect("handshake");
+            tls.write_all(&request).await.expect("request");
+            // Fails with `UnexpectedEof` if the connection ends without `close_notify`.
+            let end = tls.read_to_end(&mut Vec::new()).await;
+            assert!(end.is_ok(), "{addr}: {end:?}");
+        }
         server.stop().await;
     })
     .expect("arty boot");
@@ -601,6 +956,7 @@ fn tls_generate_serves_amqps_and_https_atompub_with_local_ca() {
                         settled: false,
                         more: false,
                         state: None,
+                        aborted: false,
                         payload: msg.encode(),
                     })
                     .encode(),

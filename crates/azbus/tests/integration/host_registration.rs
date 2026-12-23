@@ -95,6 +95,7 @@ fn registers_and_deregisters_with_supervising_azuniverse_host() {
             tls: None,
             auth: AuthOptions::default(),
             http_access: azbus::http_guard::HttpAccess::default(),
+            admin_access: azuniverse_runtime::AdminAccess::new(),
             import_ms_config: None,
             events_endpoint: None,
             host_admin_url: Some(format!("http://{host_addr}")),

@@ -18,8 +18,8 @@ Run official Azure Service Bus SDKs (.NET, Python, JavaScript, Java, and Go) loc
 
 ## Status
 
-**[`v0.1.2`](https://github.com/monk-eee/azbus/releases/tag/v0.1.2) published (`azbus-amqp` and `azbus` on [crates.io](https://crates.io/crates/azbus), Homebrew `monk-eee/tap/azbus`, multi-arch `ghcr.io/monk-eee/azbus:0.1.2`, and 6 signed native binaries on GitHub Releases).**
-The two-crate Rust workspace (`azbus-amqp` and `azbus`) runs on published `azuniverse-*` `=0.3.0` crates and the Microsoft Oxidizer/`arty` runtime. All five official Azure Service Bus SDKs (`.NET`, `Python`, `JavaScript`, `Java`, and `Go`) pass CI (`sdk-matrix.yml`) over `127.0.0.1:10040` (`UseDevelopmentEmulator=true`):
+**[`v0.1.4`](https://github.com/monk-eee/azbus/releases/tag/v0.1.4) published (`azbus-amqp` and `azbus` on [crates.io](https://crates.io/crates/azbus), Homebrew `monk-eee/tap/azbus`, and 6 signed native binaries on GitHub Releases).**
+The two-crate Rust workspace (`azbus-amqp` and `azbus`) runs on published `azuniverse-*` `=0.3.4` crates and the Microsoft Oxidizer/`arty` runtime. All five official Azure Service Bus SDKs (`.NET`, `Python`, `JavaScript`, `Java`, and `Go`) pass CI (`sdk-matrix.yml`) over `127.0.0.1:10040` (`UseDevelopmentEmulator=true`):
 
 - **Queues & `$management`**: SASL (`MSSBCBS`, `PLAIN`, `ANONYMOUS`), `$cbs` `put-token`, single & `0x80013700` batch send, `PeekLock`/`ReceiveAndDelete`, `Complete`/`Abandon`/`DeadLetter`, `$deadletterqueue`, `peek-message`, `renew-lock`, `update-disposition`, `defer` + `receive-by-sequence-number`, `schedule-message`/`cancel-scheduled-message`, SQLite WAL persistence with `TestClock`, idempotent `--seed azbus.toml`, sanitized AMQP wire cassettes (`--record-dir`), and `status`/`doctor`/`reset --yes`/`env` CLI commands.
 - **Topics, Subscriptions & SQL-92**: Atomic topic fan-out, bounded SQL-92 filter & rule action engine (`SET`/`REMOVE`), correlation filters, `$management` rule CRUD (`enumerate-rules`/`add-rule`/`remove-rule`), and 4-hop `ForwardTo` / `ForwardDeadLetteredMessagesTo` with `$transferdeadletterqueue` loop protection.
@@ -42,12 +42,13 @@ cargo install azbus --locked
 azbus serve --in-memory --queue orders
 ```
 
-Or run the multi-arch distroless container from GHCR (no Rust toolchain required):
+There is no published container image yet. To use a container, build it from a checkout:
 
 ```sh
+docker build -t azbus:local .
 docker run --rm \
   -p 127.0.0.1:10040:10040 -p 127.0.0.1:10041:10041 -p 127.0.0.1:10042:10042 \
-  ghcr.io/monk-eee/azbus:0.1.2 \
+  azbus:local \
   serve --bind 0.0.0.0 --in-memory --queue orders
 ```
 
@@ -76,7 +77,7 @@ For durable state, pass `--location ./data`. To seed queues, topics, subscriptio
 
 ## Interoperability with Azuniverse
 
-Azbus is part of the **[Azuniverse](https://github.com/monk-eee/azuniverse)** `az*` family (`azuniverse-* =0.3.0`) and composes with the other emulators over standard Azure protocols:
+Azbus is part of the **[Azuniverse](https://github.com/monk-eee/azuniverse)** `az*` family (`azuniverse-* =0.3.4`) and composes with the other emulators over standard Azure protocols:
 
 - **Entra ID RS256 OAuth + RBAC with [Azguard](https://github.com/monk-eee/azguard):** Point Azbus at Azguard's live JWKS URL so Service Bus SDKs using `DefaultAzureCredential` authenticate with RS256 tokens and auto-refresh across key rotations:
 
@@ -98,7 +99,7 @@ azbus serve --in-memory --queue orders \
 | **[Azuniverse](https://github.com/monk-eee/azuniverse)** | Optional shared host, local CA, `TestClock` fan-out & Workbench `/ui` | `10010` admin/UI, `10011` identity | `v0.3.0` |
 | **[Azuifer](https://github.com/monk-eee/azuifer)** | Azure Storage (Blob, Queue, Table, DFS, Files) | `10000`–`10004` data, `10005` admin | `v0.5.2` |
 | **[Azcipher](https://github.com/monk-eee/azcipher)** | Azure Key Vault (Secrets, Keys, Certificates) | `10020` HTTPS, `10021` admin | `v0.2.0` |
-| **Azbus** *(this repo)* | Azure Service Bus (AMQP 1.0, AtomPub, WebSockets) | `10040` AMQP, `10041` HTTP, `10042` admin | `v0.1.2` |
+| **Azbus** *(this repo)* | Azure Service Bus (AMQP 1.0, AtomPub, WebSockets) | `10040` AMQP, `10041` HTTP, `10042` admin | `v0.1.4` |
 | **[Azguard](https://github.com/monk-eee/azguard)** | Microsoft Entra ID (OIDC, OAuth 2.0, Managed Identity, MISE) | `10050` OIDC, `10051` admin | `v0.1.3` |
 | **[Azcrate](https://github.com/monk-eee/azcrate)** | Azure Container Registry (OCI v2 & `/acr/v1/*`) | `10060` HTTPS, `10061` admin | `v0.1.2` |
 
@@ -106,23 +107,19 @@ azbus serve --in-memory --queue orders \
 
 ### GitHub Actions
 
-Run Azbus as a `services:` container (no SQL Server sidecar required):
+Download the release binary and run it next to your tests:
 
 ```yaml
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      azbus:
-        image: ghcr.io/monk-eee/azbus:0.1.2
-        ports:
-          - 10040:10040
-          - 10041:10041
-          - 10042:10042
     steps:
       - uses: actions/checkout@v4
-      - name: Wait for Azbus
-        run: curl --noproxy 127.0.0.1 --fail --retry 15 --retry-connrefused http://127.0.0.1:10042/readyz
+      - name: Start Azbus
+        run: |
+          curl -fsSL https://github.com/monk-eee/azbus/releases/download/v0.1.4/azbus-0.1.4-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$RUNNER_TEMP" azbus
+          "$RUNNER_TEMP/azbus" serve --in-memory --queue orders &
+          curl --noproxy 127.0.0.1 --fail --retry 15 --retry-connrefused http://127.0.0.1:10042/readyz
       - name: Run integration tests
         env:
           SERVICEBUS_CONNECTION_STRING: "Endpoint=sb://127.0.0.1:10040;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;"
@@ -131,7 +128,7 @@ jobs:
 
 ### Azure DevOps Pipelines
 
-Run Azbus as a sidecar service container on Microsoft-hosted Ubuntu agents (`azure-pipelines.yml`):
+Do the same on Microsoft-hosted Ubuntu agents (`azure-pipelines.yml`). Azbus and the tests share one step, so Azbus runs for as long as the tests do:
 
 ```yaml
 trigger:
@@ -140,23 +137,14 @@ trigger:
 pool:
   vmImage: ubuntu-latest
 
-resources:
-  containers:
-    - container: azbus
-      image: ghcr.io/monk-eee/azbus:0.1.2
-      ports:
-        - 10040:10040
-        - 10041:10041
-        - 10042:10042
-
-services:
-  azbus: azbus
-
 steps:
   - script: |
+      set -e
+      curl -fsSL https://github.com/monk-eee/azbus/releases/download/v0.1.4/azbus-0.1.4-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$(Agent.TempDirectory)" azbus
+      "$(Agent.TempDirectory)/azbus" serve --in-memory --queue orders &
+      trap 'kill %1' EXIT
       curl --noproxy 127.0.0.1 --fail --retry 15 --retry-connrefused http://127.0.0.1:10042/readyz
-    displayName: Wait for Azbus
-  - script: dotnet test
+      dotnet test
     displayName: Run Service Bus integration tests
     env:
       SERVICEBUS_CONNECTION_STRING: "Endpoint=sb://127.0.0.1:10040;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;"
@@ -178,13 +166,21 @@ The HTTP and WebSocket listener (`10041`) refuses requests from other websites w
 
 | How you reach Azbus | What to set |
 | --- | --- |
-| `localhost`, any IP address, a Compose or Kubernetes service name such as `azbus`, `host.docker.internal`, `host.containers.internal`, or a name ending in `.localhost`, `.internal`, `.local`, `.invalid`, `.test` or `.servicebus.windows.net` | Nothing. Any port works, so you can publish `10041` on another port. |
-| Another host name, such as `bus.example.com` | `--allow-host bus.example.com` |
+| `localhost`, any IP address, a single name such as the Compose service `azbus`, `host.docker.internal`, `host.containers.internal`, or a name ending in `.localhost`, `.internal`, `.local`, `.invalid`, `.test` or `.servicebus.windows.net` | Nothing. Any port works, so you can publish `10041` on another port. |
+| Another name with a dot, such as `bus.example.com`, a Kubernetes `azbus.my-namespace` or a Docker `container.network` | `--allow-host bus.example.com` |
 | A web app in the browser, such as one served from `http://localhost:3000` | `--allow-origin http://localhost:3000` |
+
+The admin port (`10042`) has the same check with its own list, `--allow-admin-host` or `AZBUS_ALLOW_ADMIN_HOST`. When Azbus listens only on `127.0.0.1`, the admin port answers only to `localhost` and loopback addresses. `/healthz` and `/readyz` answer to any name.
 
 Repeat a flag for each value, or use the comma-separated environment variables `AZBUS_ALLOW_HOST` and `AZBUS_ALLOW_ORIGIN`. Flags and variables add up. Values are exact: no wildcards, no port in a host name, and `null` is never accepted as an origin.
 
 Only add names and web apps you trust. They get the same access as any local program. `--allow-origin` lets a web app open the WebSocket endpoint. Azbus doesn't send CORS headers, so browsers still block web apps from reading its HTTP responses.
+
+### AMQP over WebSocket
+
+Every official SDK can use `AmqpWebSockets` (or its equivalent) on port `10041`. The SDKs use `wss://`, so start Azbus with `--tls-generate` and trust the CA file it prints. The JavaScript SDK takes the port from `Endpoint`, Go connects in your `NewWebSocketConn` function, and the others take a custom endpoint address such as `https://localhost:10041`. See the [SDK probes](tests/sdk) for a working example in each language.
+
+In a browser, the JavaScript SDK always uses WebSockets, and the browser adds the page's own `Origin`. Allow that page, for example with `--allow-origin http://localhost:3000`, and trust the CA in the browser or operating system. The Python SDK sends the Azbus address as its `Origin`, so it needs no setting. Neither do the other SDKs outside a browser.
 
 ## Workspace crates
 

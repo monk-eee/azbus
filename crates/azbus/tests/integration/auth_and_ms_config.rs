@@ -111,6 +111,7 @@ fn server_opts(auth: AuthOptions, queues: Vec<EntityName>) -> ServerOptions {
         tls: None,
         auth,
         http_access: azbus::http_guard::HttpAccess::default(),
+        admin_access: azuniverse_runtime::AdminAccess::new(),
         import_ms_config: None,
         events_endpoint: None,
         host_admin_url: None,
@@ -362,6 +363,7 @@ fn entra_jwks_managed_identity_and_rbac_enforced_on_http_and_amqp() {
                     settled: true,
                     more: false,
                     state: None,
+                    aborted: false,
                     payload: bad_cbs.encode(),
                 })
                 .encode(),
@@ -409,6 +411,7 @@ fn entra_jwks_managed_identity_and_rbac_enforced_on_http_and_amqp() {
                     settled: true,
                     more: false,
                     state: None,
+                    aborted: false,
                     payload: ok_cbs.encode(),
                 })
                 .encode(),

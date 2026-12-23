@@ -66,6 +66,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             tls: None,
             auth: azbus::auth::AuthOptions::default(),
             http_access: azbus::http_guard::HttpAccess::default(),
+            admin_access: azuniverse_runtime::AdminAccess::new(),
             import_ms_config: None,
             events_endpoint: None,
             host_admin_url: None,
@@ -234,6 +235,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             settled: false,
             more: false,
             state: None,
+            aborted: false,
             payload: put_token.encode(),
         });
         write_frame(&mut client, &Frame::amqp(0, cbs_tx.encode())).await;
@@ -292,6 +294,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
                     settled: false,
                     more: false,
                     state: None,
+                    aborted: false,
                     payload: msg1.encode(),
                 })
                 .encode(),
@@ -337,6 +340,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
                     settled: false,
                     more: false,
                     state: None,
+                    aborted: false,
                     payload: batch.encode(),
                 })
                 .encode(),

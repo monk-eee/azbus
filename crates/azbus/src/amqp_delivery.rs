@@ -1,8 +1,8 @@
 //! AMQP 1.0 message transfer, settlement, and credit-driven delivery handlers.
 
 use crate::amqp_conn::{
-    BrokerState, ConnIo, INITIAL_RECEIVER_CREDIT, LinkKind, LinkState, PendingTransfer,
-    SESSION_WINDOW, SessionState, UnsettledDelivery, write_frame,
+    BrokerState, ConnIo, INITIAL_RECEIVER_CREDIT, LinkKind, LinkState, MAX_MESSAGE_SIZE,
+    PendingTransfer, SESSION_WINDOW, SessionState, UnsettledDelivery, write_frame,
 };
 use crate::amqp_convert::{amqp_to_new_message, broker_to_amqp_message};
 use crate::auth::GrantedAccess;
@@ -10,7 +10,7 @@ use crate::management::handle_management_request;
 use crate::store_tx::StagedTxOp;
 use crate::wire::{ReceiveMode, ServiceBusError};
 use azbus_amqp::{
-    AmqpError, AmqpMessage, CbsRequest, DeliveryState, Disposition, ErrorCondition, Flow, Frame,
+    AmqpError, AmqpMessage, CbsRequest, DeliveryState, Detach, Disposition, ErrorCondition, Frame,
     MessageBody, Performative, Role, TransactionCommand, Transfer, Value,
 };
 use std::collections::BTreeMap;
@@ -27,50 +27,87 @@ pub(crate) async fn handle_transfer<S: AsyncWrite + Unpin>(
     conn_granted: &mut GrantedAccess,
 ) -> Result<(), AmqpError> {
     session.next_incoming_id = session.next_incoming_id.wrapping_add(1);
+    session.unannounced_frames += 1;
+    if session.unannounced_frames >= SESSION_WINDOW / 2 {
+        // Large messages use up the window long before they use up the link's credit.
+        let flow = Performative::Flow(session.flow(None));
+        write_frame(stream, &Frame::amqp(session.local_channel, flow.encode())).await?;
+    }
 
-    // Reassemble multi-frame transfers (`more = true`).
-    let completed = if let Some(mut pending) = session.pending_transfer.take() {
-        pending.payload.extend_from_slice(&tx.payload);
-        if tx.more {
-            session.pending_transfer = Some(pending);
-            return Ok(());
-        }
-        pending
-    } else {
-        let delivery_id = tx
+    let Some(link) = session.links_by_remote.get_mut(&tx.handle) else {
+        return Ok(());
+    };
+    let local_handle = link.local_handle;
+
+    if tx.aborted {
+        // The sender cancelled the message. It counts as settled, so there is no outcome to send.
+        link.pending = None;
+        let replenish_flow = use_credit(link);
+        return send_replenish_flow(stream, session, local_handle, replenish_flow).await;
+    }
+
+    // Reassemble multi-frame transfers (`more = true`). Frames of messages on different
+    // links may alternate, so each link keeps its own.
+    let mut completed = link.pending.take().unwrap_or_else(|| PendingTransfer {
+        delivery_id: tx
             .delivery_id
-            .unwrap_or_else(|| session.next_incoming_id.wrapping_sub(1));
-        let pending = PendingTransfer {
-            handle: tx.handle,
-            delivery_id,
-            message_format: tx.message_format,
-            settled: tx.settled,
-            state: tx.state,
-            payload: tx.payload,
-        };
-        if tx.more {
-            session.pending_transfer = Some(pending);
-            return Ok(());
-        }
-        pending
-    };
+            .unwrap_or_else(|| session.next_incoming_id.wrapping_sub(1)),
+        message_format: tx.message_format,
+        settled: tx.settled,
+        state: tx.state,
+        size: 0,
+        payload: Vec::new(),
+    });
+    if tx.delivery_id.is_some_and(|id| id != completed.delivery_id) {
+        return Err(AmqpError::InvalidPerformative(
+            "a new delivery began before the previous one on its link ended".to_owned(),
+        ));
+    }
+    completed.size += tx.payload.len();
+    if completed.size > MAX_MESSAGE_SIZE {
+        // Skip the rest, but wait for the end of the message before answering.
+        completed.payload = Vec::new();
+    } else {
+        completed.payload.extend_from_slice(&tx.payload);
+    }
+    if tx.more {
+        link.pending = Some(completed);
+        return Ok(());
+    }
+    let replenish_flow = use_credit(link);
+    let link_kind = link.kind.clone();
 
-    let (link_kind, local_handle, replenish_flow) = {
-        let Some(link) = session.links_by_remote.get_mut(&completed.handle) else {
-            return Ok(());
-        };
-        link.delivery_count = link.delivery_count.wrapping_add(1);
-        link.credit = link.credit.saturating_sub(1);
-        let need_replenish = link.credit < 250;
-        if need_replenish {
-            link.credit = INITIAL_RECEIVER_CREDIT;
+    if completed.size > MAX_MESSAGE_SIZE {
+        // The condition and text that Azure Service Bus uses, which the SDKs recognize.
+        let error = ErrorCondition::new(
+            "amqp:link:message-size-exceeded",
+            format!(
+                "The received message (delivery-id:{}, size:{} bytes) exceeds the limit \
+                 ({MAX_MESSAGE_SIZE} bytes) currently allowed on the link.",
+                completed.delivery_id, completed.size
+            ),
+        );
+        if completed.settled {
+            // Nobody waits for an outcome, so closing the link is the only way to tell.
+            session.links_by_remote.remove(&tx.handle);
+            let detach = Performative::Detach(Detach {
+                handle: local_handle,
+                closed: true,
+                error: Some(error),
+            });
+            return write_frame(stream, &Frame::amqp(session.local_channel, detach.encode())).await;
         }
-        (
-            link.kind.clone(),
-            link.local_handle,
-            need_replenish.then_some((link.delivery_count, link.credit)),
+        let outcome = DeliveryState::Rejected { error: Some(error) };
+        return send_transfer_reply(
+            stream,
+            session,
+            &completed,
+            outcome,
+            local_handle,
+            replenish_flow,
         )
-    };
+        .await;
+    }
 
     let tx_id = match &completed.state {
         Some(DeliveryState::Transactional { txn_id, .. }) => Some(txn_id.clone()),
@@ -314,7 +351,7 @@ async fn check_amqp_send_fault(
 
 async fn send_transfer_reply<S: AsyncWrite + Unpin>(
     stream: &mut ConnIo<S>,
-    session: &SessionState,
+    session: &mut SessionState,
     completed: &PendingTransfer,
     outcome: DeliveryState,
     local_handle: u32,
@@ -331,23 +368,33 @@ async fn send_transfer_reply<S: AsyncWrite + Unpin>(
         write_frame(stream, &Frame::amqp(session.local_channel, disp.encode())).await?;
     }
 
-    if let Some((dc, credit)) = replenish_flow {
-        let flow = Performative::Flow(Flow {
-            next_incoming_id: Some(session.next_incoming_id),
-            incoming_window: SESSION_WINDOW,
-            next_outgoing_id: session.next_outgoing_id,
-            outgoing_window: SESSION_WINDOW,
-            handle: Some(local_handle),
-            delivery_count: Some(dc),
-            link_credit: Some(credit),
-            available: None,
-            drain: false,
-            echo: false,
-        });
-        write_frame(stream, &Frame::amqp(session.local_channel, flow.encode())).await?;
-    }
+    send_replenish_flow(stream, session, local_handle, replenish_flow).await
+}
 
-    Ok(())
+/// Counts one finished delivery. Returns the new delivery count and credit when the sender
+/// is running out.
+fn use_credit(link: &mut LinkState) -> Option<(u32, u32)> {
+    link.delivery_count = link.delivery_count.wrapping_add(1);
+    link.credit = link.credit.saturating_sub(1);
+    if link.credit >= 250 {
+        return None;
+    }
+    link.credit = INITIAL_RECEIVER_CREDIT;
+    Some((link.delivery_count, link.credit))
+}
+
+async fn send_replenish_flow<S: AsyncWrite + Unpin>(
+    stream: &mut ConnIo<S>,
+    session: &mut SessionState,
+    local_handle: u32,
+    replenish_flow: Option<(u32, u32)>,
+) -> Result<(), AmqpError> {
+    let Some((delivery_count, credit)) = replenish_flow else {
+        return Ok(());
+    };
+    let flow = session.flow(Some((local_handle, delivery_count, credit)));
+    let flow = Performative::Flow(flow);
+    write_frame(stream, &Frame::amqp(session.local_channel, flow.encode())).await
 }
 
 pub(crate) async fn handle_disposition<S: AsyncWrite + Unpin>(
@@ -531,6 +578,36 @@ fn extract_dlq_reason(error: Option<&ErrorCondition>) -> (String, String) {
     (reason, description)
 }
 
+/// Sends one delivery in as many frames as the client's maximum frame size requires.
+async fn write_delivery<S: AsyncWrite + Unpin>(
+    stream: &mut ConnIo<S>,
+    session: &mut SessionState,
+    mut tx: Transfer,
+) -> Result<(), AmqpError> {
+    let payload = std::mem::take(&mut tx.payload);
+    let header = 8 + Performative::Transfer(tx.clone()).encode().len();
+    let room = (stream.peer_max_frame_size as usize)
+        .saturating_sub(header)
+        .max(1);
+    let mut chunks = payload.chunks(room).peekable();
+    loop {
+        tx.payload = chunks.next().unwrap_or_default().to_vec();
+        tx.more = chunks.peek().is_some();
+        let more = tx.more;
+        let frame = Frame::amqp(
+            session.local_channel,
+            Performative::Transfer(tx.clone()).encode(),
+        );
+        write_frame(stream, &frame).await?;
+        session.next_outgoing_id = session.next_outgoing_id.wrapping_add(1);
+        if !more {
+            return Ok(());
+        }
+        // Only the first frame has to name the delivery's tag.
+        tx.delivery_tag = None;
+    }
+}
+
 pub(crate) async fn pump_deliveries<S: AsyncWrite + Unpin>(
     stream: &mut ConnIo<S>,
     broker: &BrokerState,
@@ -559,11 +636,11 @@ pub(crate) async fn pump_deliveries<S: AsyncWrite + Unpin>(
                 out
             };
             for (local_handle, payload) in reply_payloads {
-                let delivery_id = session.next_outgoing_id;
-                session.next_outgoing_id = session.next_outgoing_id.wrapping_add(1);
+                let delivery_id = session.next_delivery_id;
+                session.next_delivery_id = session.next_delivery_id.wrapping_add(1);
                 let tag = next_tag.to_be_bytes().to_vec();
                 *next_tag = next_tag.wrapping_add(1);
-                let tx = Performative::Transfer(Transfer {
+                let tx = Transfer {
                     handle: local_handle,
                     delivery_id: Some(delivery_id),
                     delivery_tag: Some(tag),
@@ -571,9 +648,10 @@ pub(crate) async fn pump_deliveries<S: AsyncWrite + Unpin>(
                     settled: true,
                     more: false,
                     state: None,
+                    aborted: false,
                     payload,
-                });
-                write_frame(stream, &Frame::amqp(session.local_channel, tx.encode())).await?;
+                };
+                write_delivery(stream, session, tx).await?;
             }
 
             // 2. Deliver ready queue messages for QueueOutbound links with credit > 0.
@@ -622,8 +700,8 @@ pub(crate) async fn pump_deliveries<S: AsyncWrite + Unpin>(
                 };
                 if let Ok(messages) = recv_res {
                     for msg in messages {
-                        let delivery_id = session.next_outgoing_id;
-                        session.next_outgoing_id = session.next_outgoing_id.wrapping_add(1);
+                        let delivery_id = session.next_delivery_id;
+                        session.next_delivery_id = session.next_delivery_id.wrapping_add(1);
                         if let Some(link) = session.links_by_remote.get_mut(&remote_handle) {
                             link.credit = link.credit.saturating_sub(1);
                             link.delivery_count = link.delivery_count.wrapping_add(1);
@@ -647,7 +725,7 @@ pub(crate) async fn pump_deliveries<S: AsyncWrite + Unpin>(
                             }
                         };
                         let payload = broker_to_amqp_message(&msg).encode();
-                        let tx = Performative::Transfer(Transfer {
+                        let tx = Transfer {
                             handle: local_handle,
                             delivery_id: Some(delivery_id),
                             delivery_tag: Some(delivery_tag),
@@ -655,10 +733,10 @@ pub(crate) async fn pump_deliveries<S: AsyncWrite + Unpin>(
                             settled,
                             more: false,
                             state: None,
+                            aborted: false,
                             payload,
-                        });
-                        write_frame(stream, &Frame::amqp(session.local_channel, tx.encode()))
-                            .await?;
+                        };
+                        write_delivery(stream, session, tx).await?;
                     }
                 }
             }
