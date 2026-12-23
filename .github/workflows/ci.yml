@@ -9,9 +9,10 @@ on:
 permissions:
   contents: read
 
+# A new push cancels older checks on the same PR. Every other run gets its own group.
 concurrency:
-  group: repository-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  group: checks-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   audits:
@@ -19,11 +20,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    # Intel Macs start sooner. The job keeps its macos-latest name so check names stay the same.
-    runs-on: ${{ matrix.os == 'macos-latest' && 'macos-15-intel' || matrix.os }}
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
-    steps:
+    steps: &audit-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -45,6 +45,15 @@ jobs:
         run: python -m unittest discover -s packaging -p "test_*.py"
       - name: Test differential conformance sanitizer and diff engine
         run: python -m unittest discover -s tests/differential -p "test_*.py"
+
+  # Macs are scarce. Pull requests skip this unless they have the mac label; main
+  # and releases always run it. The name stays because main requires that check.
+  mac-audits:
+    name: Repository audits (macos-latest)
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac')
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps: *audit-steps
 
   rust:
     name: Rust
