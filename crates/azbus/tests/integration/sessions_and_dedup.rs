@@ -1,6 +1,6 @@
 use azbus::seed::apply_seed_str;
 use azbus::store::BrokerStore;
-use azbus::wire::{EntityName, NewMessage, ReceiveMode, ServiceBusError, SubQueue};
+use azbus::wire::{EntityName, NewMessage, QueueConfig, ReceiveMode, ServiceBusError, SubQueue};
 use azuniverse_clock::{Clock, TestClock, parse_duration, parse_instant};
 use azuniverse_runtime::boot::{BootOptions, block_on_with};
 use azuniverse_runtime::exec;
@@ -390,6 +390,52 @@ lock_duration = "PT1M"
             let _ = server_task.await;
         },
     )
+    .expect("arty block_on");
+}
+
+#[test]
+fn a_restart_frees_sessions_that_were_locked() {
+    block_on_with(&BootOptions::new("azbus-session-restart"), |_| async {
+        let folder = tempfile::tempdir().expect("folder");
+        let clock: Arc<dyn Clock> = Arc::new(TestClock::frozen(
+            parse_instant("2026-07-01T00:00:00Z").expect("instant"),
+        ));
+        let open = || {
+            let location = Location::Disk(azuniverse_store::DiskLayout {
+                directory: folder.path().to_owned(),
+                database: "azbus.db".to_owned(),
+                lock: "azbus.lock".to_owned(),
+            });
+            BrokerStore::open(location, Arc::clone(&clock), exec::spawner())
+        };
+        let queue = EntityName::parse("orders").expect("name");
+        let session = || Some("s".to_owned());
+
+        let store = open().await.expect("open");
+        store
+            .ensure_queue(QueueConfig {
+                requires_session: true,
+                ..QueueConfig::new(queue.clone())
+            })
+            .await
+            .expect("queue");
+        store
+            .acquire_session_lock(queue.clone(), session(), "conn-7:one".to_owned())
+            .await
+            .expect("lock");
+        store
+            .acquire_session_lock(queue.clone(), session(), "conn-8:two".to_owned())
+            .await
+            .expect_err("locked by another link");
+        drop(store);
+
+        // No link survived, so nobody else can hold the session.
+        let store = open().await.expect("open again");
+        store
+            .acquire_session_lock(queue, session(), "conn-8:two".to_owned())
+            .await
+            .expect("lock after the restart");
+    })
     .expect("arty block_on");
 }
 

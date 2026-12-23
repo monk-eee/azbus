@@ -190,6 +190,12 @@ impl BrokerStore {
             .write(|tx| {
                 // Every statement of a send, receive and settle, so none is parsed again.
                 tx.set_prepared_statement_cache_capacity(64);
+                // The links that held sessions ended with the previous process.
+                tx.execute(
+                    "UPDATE sessions SET locked_by = NULL, locked_until_ms = NULL
+                     WHERE locked_by IS NOT NULL",
+                    [],
+                )?;
                 tx.execute(
                     "DELETE FROM large_bodies WHERE id NOT IN
                      (SELECT large_body_id FROM messages WHERE large_body_id IS NOT NULL)",
