@@ -39,6 +39,7 @@ use crate::http_server::{HttpState, build_http_router};
 use crate::store::BrokerStore;
 use crate::tls::{TlsBundle, TlsListener, accept_amqp_tls, prepare_tls};
 use crate::wire::{EntityName, QueueConfig};
+use axum::serve::ListenerExt as _;
 use azuniverse_clock::{Clock, SystemClock};
 use azuniverse_runtime::{
     Admin, RuntimeConfig, Shutdown, bind_admin, exec, serve_admin, serve_arty, shutdown_on_signal,
@@ -285,7 +286,12 @@ pub async fn start_server(
             http_router,
             http_shutdown,
         )),
-        None => exec::spawn(serve_arty(http_listener, http_router, http_shutdown)),
+        None => {
+            let listener = http_listener.tap_io(|stream| {
+                let _ = stream.set_nodelay(true);
+            });
+            exec::spawn(serve_arty(listener, http_router, http_shutdown))
+        }
     };
 
     // Bind Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/admin/peek/{*entity}`, optional `/faults`).
@@ -316,6 +322,9 @@ pub async fn start_server(
                 accepted = amqp_listener.accept() => {
                     match accepted {
                         Ok((stream, peer)) => {
+                            // AMQP sends many small frames. Without this they can wait for the
+                            // client's delayed acknowledgement, about 40 ms on Linux.
+                            let _ = stream.set_nodelay(true);
                             let conn_broker = accept_broker.clone();
                             let acceptor = amqp_tls.clone();
                             drop(exec::spawn_balanced(async move {

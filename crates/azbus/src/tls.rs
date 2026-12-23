@@ -123,7 +123,10 @@ impl Listener for TlsListener {
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
             let (stream, peer) = match self.tcp.accept().await {
-                Ok(pair) => pair,
+                Ok((stream, peer)) => {
+                    let _ = stream.set_nodelay(true);
+                    (stream, peer)
+                }
                 Err(err) => {
                     warn!(error = %err, "HTTPS TCP accept error");
                     tokio::time::sleep(Duration::from_millis(25)).await;
