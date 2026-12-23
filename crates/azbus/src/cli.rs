@@ -11,11 +11,12 @@ use crate::{DEFAULT_ADMIN_PORT, DEFAULT_AMQP_PORT, DEFAULT_HTTP_PORT, ServerOpti
 use azuniverse_runtime::boot::{BootOptions, block_on_with, disable_seismograph_recording};
 use azuniverse_runtime::{
     AdminAccessArgs, AllowedHost, ConformanceCommand, ConformanceFormat, RuntimeArgs,
-    RuntimeDefaults, WebOrigin, admin_get, init_logging, validate_bind_safety,
+    RuntimeDefaults, WebOrigin, admin_get, init_logging, print_error, validate_bind_safety,
 };
 use azuniverse_store::{DiskLayout, inspect, require_directory};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ohno::{AppError, IntoAppError as _};
+use std::error::Error as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -189,7 +190,7 @@ pub fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("error: {err}");
+            print_error(format_args!("error: {err}"));
             ExitCode::FAILURE
         }
     }
@@ -215,7 +216,11 @@ fn run() -> Result<(), AppError> {
             )
             .into_app_err("unsafe non-loopback listener configuration")?;
 
-            let _ = init_logging(&runtime_cfg.log);
+            init_logging(&runtime_cfg.log).map_err(|error| {
+                // The error's own text leaves out the system's reason.
+                let reason = error.source().map(|reason| format!(": {reason}"));
+                AppError::new(format!("{error}{}", reason.unwrap_or_default()))
+            })?;
             if !runtime_cfg.seismograph_monitor {
                 disable_seismograph_recording();
             }

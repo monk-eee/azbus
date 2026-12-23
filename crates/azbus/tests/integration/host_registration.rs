@@ -174,3 +174,21 @@ fn real_binary_exits_cleanly_on_stdin_eof_for_azuniverse_up() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn a_log_file_that_cannot_be_opened_stops_the_start() {
+    let folder = tempfile::tempdir().expect("folder");
+    // With no input, a server that does start stops again at once.
+    let output = Command::new(env!("CARGO_BIN_EXE_azbus"))
+        .args(["serve", "--in-memory", "--shutdown-on-stdin-eof"])
+        .args(["--amqp-port", "0", "--http-port", "0", "--admin-port", "0"])
+        .arg("--log-file")
+        .arg(folder.path().join("missing").join("azbus.log"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run azbus");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "started without its log");
+    assert!(error.contains("could not open the log file"), "{error}");
+    assert!(error.contains("os error"), "the reason is missing: {error}");
+}

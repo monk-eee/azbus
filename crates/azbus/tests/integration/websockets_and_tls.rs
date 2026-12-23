@@ -520,6 +520,11 @@ fn attach(name: &str, handle: u32, role: Role, queue: &str) -> Performative {
 
 async fn open_websocket(addr: SocketAddr) -> TcpStream {
     let mut stream = TcpStream::connect(addr).await.expect("connect");
+    upgrade(&mut stream, addr).await;
+    stream
+}
+
+async fn upgrade<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, addr: SocketAddr) {
     let upgrade = format!(
         "GET /$servicebus/websocket HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\n\
          Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
@@ -531,7 +536,6 @@ async fn open_websocket(addr: SocketAddr) -> TcpStream {
         head.push(stream.read_u8().await.expect("response head"));
     }
     assert!(head.starts_with(b"HTTP/1.1 101"));
-    stream
 }
 
 #[test]
@@ -991,6 +995,127 @@ fn tls_generate_serves_amqps_and_https_atompub_with_local_ca() {
             assert!(resp.ends_with("secret-over-amqps"));
         }
 
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
+/// More than the shared listener keeps waiting at once.
+const OTHER_CLIENTS: usize = 200;
+
+#[test]
+fn a_silent_tls_client_holds_up_nobody() {
+    block_on_with(&BootOptions::new("azbus-tls-silent-test"), |_| async {
+        let options = base_options(Some(azuniverse_tls::Settings::Generate), vec![]);
+        let server = start_server(&options, Arc::new(SystemClock))
+            .await
+            .expect("start");
+        let connector = build_client_tls(server.ca_certificate_pem.as_deref().expect("CA"));
+        for addr in [server.http_addr, server.amqp_addr] {
+            // Connects and never starts the handshake.
+            let _silent = TcpStream::connect(addr).await.expect("silent client");
+            let answered = async {
+                let tcp = TcpStream::connect(addr).await.expect("connect");
+                let name = ServerName::try_from("localhost").expect("name");
+                let mut tls = connector.connect(name, tcp).await.expect("handshake");
+                if addr == server.http_addr {
+                    let request = format!(
+                        "GET /missing/messages HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+                        addr.port()
+                    );
+                    tls.write_all(request.as_bytes()).await.expect("request");
+                    let mut reply = String::new();
+                    tls.read_to_string(&mut reply).await.expect("reply");
+                    assert!(reply.starts_with("HTTP/1.1 "), "{reply}");
+                } else {
+                    tls.write_all(&PROTOCOL_AMQP).await.expect("header");
+                    let mut reply = [0; 8];
+                    tls.read_exact(&mut reply).await.expect("reply");
+                    assert_eq!(reply, PROTOCOL_AMQP);
+                }
+            };
+            // One handshake at a time would take 10 seconds, the limit for a silent client.
+            tokio::time::timeout(std::time::Duration::from_secs(5), answered)
+                .await
+                .expect("the second client had to wait");
+        }
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn a_tls_websocket_outlives_many_other_connections() {
+    block_on_with(&BootOptions::new("azbus-tls-long-ws-test"), |_| async {
+        let queue = EntityName::parse("long").expect("queue");
+        let options = base_options(Some(azuniverse_tls::Settings::Generate), vec![queue]);
+        let server = start_server(&options, Arc::new(SystemClock))
+            .await
+            .expect("start");
+        let connector = build_client_tls(server.ca_certificate_pem.as_deref().expect("CA"));
+        let connect = || async {
+            let tcp = TcpStream::connect(server.http_addr).await.expect("connect");
+            let name = ServerName::try_from("localhost").expect("name");
+            connector.connect(name, tcp).await.expect("handshake")
+        };
+        let mut websocket = connect().await;
+        upgrade(&mut websocket, server.http_addr).await;
+        let mut batch = PROTOCOL_AMQP.to_vec();
+        for performative in [
+            Performative::Open(Open {
+                container_id: "long".to_owned(),
+                hostname: None,
+                max_frame_size: 65_536,
+                channel_max: 0,
+                idle_timeout_ms: None,
+            }),
+            Performative::Begin(Begin {
+                remote_channel: None,
+                next_outgoing_id: 1,
+                incoming_window: 2048,
+                outgoing_window: 2048,
+                handle_max: 8,
+            }),
+            attach("send", 0, Role::Sender, "long"),
+        ] {
+            batch.extend(amqp_bytes(&performative));
+        }
+        websocket
+            .write_all(&encode_ws_client_binary(&batch))
+            .await
+            .expect("session");
+        for id in 0..10 {
+            for _ in 0..OTHER_CLIENTS / 10 {
+                drop(connect().await);
+                drop(TcpStream::connect(server.http_addr).await.expect("connect"));
+            }
+            let send = amqp_bytes(&Performative::Transfer(Transfer {
+                handle: 0,
+                delivery_id: Some(id),
+                delivery_tag: Some(vec![1]),
+                message_format: 0,
+                settled: false,
+                more: false,
+                state: None,
+                aborted: false,
+                payload: data_msg("long", b"still here").encode(),
+            }));
+            websocket
+                .write_all(&encode_ws_client_binary(&send))
+                .await
+                .expect("send");
+        }
+        let mut buffer = read_ws_server_binary(&mut websocket).await.split_off(8);
+        let mut accepted = 0;
+        while accepted < 10 {
+            let frame = read_ws_amqp_frame(&mut websocket, &mut buffer).await;
+            if let Performative::Disposition(done) =
+                Performative::decode(&frame.body).expect("performative")
+            {
+                assert_eq!(done.state, Some(DeliveryState::Accepted));
+                accepted += 1;
+            }
+        }
         server.stop().await;
     })
     .expect("arty boot");

@@ -37,13 +37,12 @@ use crate::host_reg::HostRegistration;
 use crate::http_guard::HttpAccess;
 use crate::http_server::{HttpState, build_http_router};
 use crate::store::BrokerStore;
-use crate::tls::{TlsBundle, TlsConnection, TlsListener, accept_amqp_tls, prepare_tls};
+use crate::tls::{TlsBundle, prepare_tls};
 use crate::wire::{EntityName, QueueConfig};
-use axum::serve::ListenerExt as _;
 use azuniverse_clock::{Clock, SystemClock};
 use azuniverse_runtime::{
-    Admin, AdminAccess, RuntimeConfig, Shutdown, bind_admin, exec, serve_admin, serve_arty,
-    shutdown_on_signal,
+    Admin, AdminAccess, RuntimeConfig, Shutdown, TlsListener, bind_admin, exec, serve_admin,
+    serve_arty, shutdown_on_signal,
 };
 use azuniverse_store::{DiskLayout, Location};
 use ohno::{AppError, IntoAppError as _};
@@ -51,6 +50,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -116,6 +116,18 @@ impl RunningServer {
             let _ = rec.flush();
         }
     }
+}
+
+/// Serves one AMQP or AMQPS connection in its own task.
+fn spawn_amqp<S>(stream: S, peer: SocketAddr, broker: BrokerState)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    drop(exec::spawn_balanced(async move {
+        if let Err(err) = serve_connection(stream, broker).await {
+            warn!(%peer, error = %err, "AMQP connection closed with error");
+        }
+    }));
 }
 
 /// Starts the Azbus broker store, AMQP 1.0 listener, and Azuniverse admin server on `arty`.
@@ -289,12 +301,7 @@ pub async fn start_server(
             http_router,
             http_shutdown,
         )),
-        None => {
-            let listener = http_listener.tap_io(|stream| {
-                let _ = stream.set_nodelay(true);
-            });
-            exec::spawn(serve_arty(listener, http_router, http_shutdown))
-        }
+        None => exec::spawn(serve_arty(http_listener, http_router, http_shutdown)),
     };
 
     // Bind Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/admin/peek/{*entity}`, optional `/faults`).
@@ -320,46 +327,36 @@ pub async fn start_server(
     let accept_broker = broker.clone();
     let accept_shutdown = shutdown.clone();
     let amqp_task = exec::spawn(async move {
-        loop {
-            tokio::select! {
-                () = accept_shutdown.wait() => break,
-                accepted = amqp_listener.accept() => {
-                    match accepted {
-                        Ok((stream, peer)) => {
-                            // AMQP sends many small frames. Without this they can wait for the
-                            // client's delayed acknowledgement, about 40 ms on Linux.
-                            let _ = stream.set_nodelay(true);
-                            let conn_broker = accept_broker.clone();
-                            let acceptor = amqp_tls.clone();
-                            drop(exec::spawn_balanced(async move {
-                                match acceptor {
-                                    Some(tls) => match accept_amqp_tls(&tls, stream).await {
-                                        Ok(tls_stream) => {
-                                            let stream = TlsConnection(tls_stream);
-                                            if let Err(err) = serve_connection(stream, conn_broker).await {
-                                                warn!(%peer, error = %err, "AMQPS connection closed with error");
-                                            }
-                                        }
-                                        Err(err) => {
-                                            warn!(%peer, error = %err, "AMQPS TLS handshake failed");
-                                        }
-                                    },
-                                    None => {
-                                        if let Err(err) = serve_connection(stream, conn_broker).await {
-                                            warn!(%peer, error = %err, "AMQP connection closed with error");
-                                        }
-                                    }
-                                }
-                            }));
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "AMQP accept failed");
-                            // Out of open files, for example. An instant retry would fail again.
-                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                        }
-                    }
+        match amqp_tls {
+            Some(acceptor) => {
+                let mut listener = TlsListener::new(amqp_listener, acceptor);
+                loop {
+                    let (stream, peer) = tokio::select! {
+                        () = accept_shutdown.wait() => break,
+                        accepted = listener.next() => accepted,
+                    };
+                    spawn_amqp(stream, peer, accept_broker.clone());
                 }
             }
+            None => loop {
+                let accepted = tokio::select! {
+                    () = accept_shutdown.wait() => break,
+                    accepted = amqp_listener.accept() => accepted,
+                };
+                match accepted {
+                    Ok((stream, peer)) => {
+                        // AMQP sends many small frames. Without this they can wait for the
+                        // client's delayed acknowledgement, about 40 ms on Linux.
+                        let _ = stream.set_nodelay(true);
+                        spawn_amqp(stream, peer, accept_broker.clone());
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "AMQP accept failed");
+                        // Out of open files, for example. An instant retry would fail again.
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                }
+            },
         }
     });
 

@@ -1,24 +1,13 @@
-//! TLS listener and certificate preparation over `azuniverse-tls` (`=0.2.1`) and `tokio-rustls`.
+//! Certificate preparation over `azuniverse-tls`. The listener is `azuniverse_runtime::TlsListener`.
 
-use axum::serve::Listener;
 use azuniverse_tls::{PreparedTls, Settings};
 use ohno::{AppError, IntoAppError as _};
-use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 use tempfile::TempDir;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::server::TlsStream;
-use tracing::warn;
-
-/// Upper bound on completing a single TLS handshake before dropping the connection.
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Prepared `ring`-backed TLS acceptors for AMQPS (port `10040`) and HTTPS/WSS (port `10041`).
 pub struct TlsBundle {
@@ -86,132 +75,4 @@ pub fn prepare_tls(
         ca_pem_path,
         _temp_dir: temp_dir,
     })
-}
-
-/// Completes a bounded TLS handshake on an accepted AMQPS TCP stream.
-///
-/// # Errors
-///
-/// Returns an [`io::Error`] if the handshake fails or times out.
-pub async fn accept_amqp_tls(
-    acceptor: &TlsAcceptor,
-    stream: TcpStream,
-) -> io::Result<TlsStream<TcpStream>> {
-    match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-        Ok(res) => res,
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "AMQPS TLS handshake timed out",
-        )),
-    }
-}
-
-/// A TLS connection that tells the client when it ends.
-///
-/// Without `close_notify` a client can't tell a finished connection from a cut one. A WebSocket
-/// is dropped without being shut down, so this happens on drop, and never waits.
-pub struct TlsConnection(pub(crate) TlsStream<TcpStream>);
-
-impl Drop for TlsConnection {
-    fn drop(&mut self) {
-        struct WithoutWaiting<'a>(&'a TcpStream);
-        impl io::Write for WithoutWaiting<'_> {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.try_write(bytes)
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let (tcp, tls) = self.0.get_mut();
-        tls.send_close_notify();
-        while tls.wants_write() && matches!(tls.write_tls(&mut WithoutWaiting(tcp)), Ok(1..)) {}
-    }
-}
-
-impl AsyncRead for TlsConnection {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for TlsConnection {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, bytes)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        slices: &[io::IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write_vectored(cx, slices)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.0.is_write_vectored()
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
-
-/// [`axum::serve::Listener`] wrapper over [`TcpListener`] + [`TlsAcceptor`] for `serve_arty`.
-pub struct TlsListener {
-    tcp: TcpListener,
-    acceptor: TlsAcceptor,
-}
-
-impl TlsListener {
-    /// Creates a new TLS listener wrapping an already-bound TCP listener.
-    pub const fn new(tcp: TcpListener, acceptor: TlsAcceptor) -> Self {
-        Self { tcp, acceptor }
-    }
-}
-
-impl Listener for TlsListener {
-    type Io = TlsConnection;
-    type Addr = SocketAddr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            let (stream, peer) = match self.tcp.accept().await {
-                Ok((stream, peer)) => {
-                    let _ = stream.set_nodelay(true);
-                    (stream, peer)
-                }
-                Err(err) => {
-                    warn!(error = %err, "HTTPS TCP accept error");
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                    continue;
-                }
-            };
-            match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)).await {
-                Ok(Ok(stream)) => return (TlsConnection(stream), peer),
-                Ok(Err(err)) => {
-                    warn!(%peer, error = %err, "HTTPS TLS handshake rejected");
-                }
-                Err(_) => {
-                    warn!(%peer, "HTTPS TLS handshake timed out");
-                }
-            }
-        }
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.tcp.local_addr()
-    }
 }
