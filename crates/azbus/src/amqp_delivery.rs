@@ -18,6 +18,7 @@ use azuniverse_runtime::exec;
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use tokio::io::AsyncWrite;
+use tracing::warn;
 
 /// Enough to keep small messages fast. A large one lets others go in between.
 const FRAMES_PER_TURN: usize = 32;
@@ -819,8 +820,15 @@ async fn take_messages(
                         .await
                 }
             };
-            let messages = received.unwrap_or_default().into_iter();
-            messages
+            let received = received.unwrap_or_else(|error| {
+                // A deleted queue has nothing to deliver. Anything else is a fault.
+                if !matches!(error, ServiceBusError::EntityNotFound(_)) {
+                    warn!(%error, entity = queue.as_str(), "could not take messages from the store");
+                }
+                Vec::new()
+            });
+            received
+                .into_iter()
                 .map(|message| {
                     let lock = message.lock_token.map(|lock_token| UnsettledDelivery {
                         queue: queue.clone(),

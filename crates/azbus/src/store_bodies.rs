@@ -11,7 +11,8 @@ use crate::wire::{
     BrokerMessage, EntityName, LargeBody, NewMessage, ReceiveMode, ServiceBusError, SubQueue,
 };
 use azuniverse_store::rusqlite::{self, OptionalExtension as _, Transaction, params};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tracing::warn;
 
 /// Bodies up to this size stay in the `messages` table.
 pub(crate) const MAX_INLINE_BODY: usize = 256 * 1024;
@@ -185,38 +186,24 @@ impl BrokerStore {
         body: &[u8],
         ids: &mut Vec<i64>,
     ) -> Result<LargeBody, ServiceBusError> {
-        let mut id = None;
+        // Never used twice: a late clean-up or a slow peek may still refer to an old one.
+        let id = self.next_body_id.fetch_add(1, Ordering::Relaxed);
+        ids.push(id);
         for (part, data) in (0i64..).zip(body.chunks(PART_SIZE)) {
             let data = data.to_vec();
-            let stored = self
-                .store
-                .write(move |tx| -> Result<i64, ServiceBusError> {
-                    let id = match id {
-                        Some(id) => id,
-                        None => tx
-                            .query_row(
-                                "SELECT COALESCE(MAX(id), 0) + 1 FROM large_bodies",
-                                [],
-                                |row| row.get(0),
-                            )
-                            .map_err(sql_err)?,
-                    };
+            self.store
+                .write(move |tx| {
                     tx.execute(
                         "INSERT INTO large_bodies (id, part, data) VALUES (?1, ?2, ?3)",
                         params![id, part, data],
                     )
-                    .map_err(sql_err)?;
-                    Ok(id)
+                    .map_err(sql_err)
                 })
                 .await
                 .map_err(store_err)??;
-            if id.is_none() {
-                ids.push(stored);
-            }
-            id = Some(stored);
         }
         Ok(LargeBody {
-            id: id.unwrap_or_default(),
+            id,
             size: body.len(),
         })
     }
@@ -242,37 +229,54 @@ impl BrokerStore {
             })
             .await;
         if let Err(error) = dropped.map_err(store_err).flatten() {
-            tracing::warn!(%error, "could not delete an unused message body");
+            warn!(%error, "could not delete an unused message body");
         }
     }
 
-    /// Reads the large bodies of `taken` messages. Skips one that is gone by now.
+    /// Reads the large bodies of `taken` messages. Leaves out one that fails, because the
+    /// others may already be deleted from the store.
     pub(crate) async fn read_bodies(
         &self,
         entity_path: &EntityName,
         taken: Vec<Taken>,
-    ) -> Result<Vec<BrokerMessage>, ServiceBusError> {
+    ) -> Vec<BrokerMessage> {
         let mut messages = Vec::with_capacity(taken.len());
-        for mut item in taken {
-            if let Some(large) = item.large_body {
-                let Some(body) = self.read_large_body(large, large.size).await? else {
-                    continue;
-                };
-                item.message.body = body;
+        for item in taken {
+            let sequence_number = item.message.sequence_number.0;
+            match self.read_body(entity_path, item).await {
+                Ok(message) => messages.extend(message),
+                Err(error) => warn!(
+                    %error, entity = entity_path.as_str(), sequence_number,
+                    "could not read a large message"
+                ),
             }
-            if item.delete
-                && let Some(token) = item.message.lock_token.take()
-            {
-                self.complete(entity_path.clone(), item.message.sub_queue, token)
-                    .await?;
-                item.message.locked_until_ms = None;
-            }
-            messages.push(item.message);
         }
-        Ok(messages)
+        messages
+    }
+
+    async fn read_body(
+        &self,
+        entity_path: &EntityName,
+        mut item: Taken,
+    ) -> Result<Option<BrokerMessage>, ServiceBusError> {
+        if let Some(large) = item.large_body {
+            let Some(body) = self.read_large_body(large, large.size).await? else {
+                return Ok(None);
+            };
+            item.message.body = body;
+        }
+        if item.delete
+            && let Some(token) = item.message.lock_token.take()
+        {
+            self.complete(entity_path.clone(), item.message.sub_queue, token)
+                .await?;
+            item.message.locked_until_ms = None;
+        }
+        Ok(Some(item.message))
     }
 
     /// Reads at least the first `wanted` bytes, one part at a time so that writes can go on.
+    /// Returns `None` if the message was deleted in the meantime.
     pub(crate) async fn read_large_body(
         &self,
         large: LargeBody,
@@ -296,12 +300,33 @@ impl BrokerStore {
                 .await
                 .map_err(store_err)??;
             let Some(data) = data else {
+                self.warn_if_still_stored(large).await?;
                 return Ok(None);
             };
             body.extend_from_slice(&data);
             part += 1;
         }
         Ok(Some(body))
+    }
+
+    async fn warn_if_still_stored(&self, large: LargeBody) -> Result<(), ServiceBusError> {
+        let message = self
+            .store
+            .read(move |tx| {
+                tx.query_row(
+                    "SELECT entity_path, sequence_number FROM messages WHERE large_body_id = ?1",
+                    params![large.id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .map_err(sql_err)
+            })
+            .await
+            .map_err(store_err)??;
+        if let Some((entity, sequence_number)) = message {
+            warn!(%entity, sequence_number, "a stored message has lost its body");
+        }
+        Ok(())
     }
 }
 
@@ -488,6 +513,103 @@ mod tests {
                 .await
                 .expect("receive");
             size(0).await;
+        });
+    }
+
+    /// Sends a large message and receives it, but holds back the clean-up after the send.
+    async fn send_with_late_clean_up(store: &BrokerStore) -> Vec<i64> {
+        let mut first = vec![large(1)];
+        let late = store.store_large_bodies(&mut first).await.expect("body");
+        store.enqueue_stored(name("q"), first).await.expect("send");
+        store
+            .receive(name("q"), SubQueue::Main, ReceiveMode::ReceiveAndDelete, 1)
+            .await
+            .expect("receive");
+        late
+    }
+
+    async fn only_message(store: &BrokerStore) -> Vec<u8> {
+        let mut received = store
+            .receive(name("q"), SubQueue::Main, ReceiveMode::ReceiveAndDelete, 9)
+            .await
+            .expect("receive");
+        assert_eq!(received.len(), 1);
+        received.remove(0).body
+    }
+
+    #[test]
+    fn a_late_clean_up_spares_the_next_body() {
+        run(|| async {
+            let store = memory_store_with(QueueConfig::new(name("q"))).await;
+            // While the next message is being stored.
+            let late = send_with_late_clean_up(&store).await;
+            let mut second = vec![large(2)];
+            store.store_large_bodies(&mut second).await.expect("body");
+            store.drop_unused_bodies(late).await;
+            store.enqueue_stored(name("q"), second).await.expect("send");
+            assert!(only_message(&store).await == large(2).body);
+
+            // After the next message was stored.
+            let late = send_with_late_clean_up(&store).await;
+            store
+                .enqueue(name("q"), vec![large(3)])
+                .await
+                .expect("send");
+            store.drop_unused_bodies(late).await;
+            assert!(only_message(&store).await == large(3).body);
+        });
+    }
+
+    #[test]
+    fn a_slow_peek_never_returns_the_body_of_another_message() {
+        run(|| async {
+            let store = memory_store_with(QueueConfig::new(name("q"))).await;
+            store
+                .enqueue(name("q"), vec![large(1)])
+                .await
+                .expect("send");
+            let start = SequenceNumber(0);
+            let taken = store
+                .peek_rows(name("q"), SubQueue::Main, start, 1, usize::MAX)
+                .await
+                .expect("peek");
+            only_message(&store).await;
+            store
+                .enqueue(name("q"), vec![large(2)])
+                .await
+                .expect("send");
+            assert!(store.read_bodies(&name("q"), taken).await.is_empty());
+        });
+    }
+
+    #[test]
+    fn a_large_message_that_fails_takes_no_others_with_it() {
+        run(|| async {
+            let store = memory_store_with(QueueConfig::new(name("q"))).await;
+            let small = |text: &str| NewMessage {
+                body: text.into(),
+                ..NewMessage::default()
+            };
+            store
+                .enqueue(name("q"), vec![small("a"), large(1), small("b"), large(2)])
+                .await
+                .expect("send");
+            // The first large body can't be read, and a part of the second is missing.
+            store
+                .store
+                .write(|tx| {
+                    tx.execute("UPDATE large_bodies SET data = 'text' WHERE id = 1", [])?;
+                    tx.execute("DELETE FROM large_bodies WHERE id = 2 AND part = 1", [])
+                })
+                .await
+                .expect("store")
+                .expect("damage");
+            let received = store
+                .receive(name("q"), SubQueue::Main, ReceiveMode::ReceiveAndDelete, 9)
+                .await
+                .expect("receive");
+            let bodies: Vec<_> = received.into_iter().map(|message| message.body).collect();
+            assert_eq!(bodies, [b"a", b"b"]);
         });
     }
 

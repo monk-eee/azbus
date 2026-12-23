@@ -292,7 +292,7 @@ impl BrokerStore {
             })
             .await
             .map_err(store_err)??;
-        self.read_bodies(&receiver_path, taken).await
+        Ok(self.read_bodies(&receiver_path, taken).await)
     }
 
     /// Reads the persisted opaque state blob for `session_id`.

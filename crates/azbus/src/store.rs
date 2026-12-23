@@ -11,7 +11,7 @@ use azuniverse_store::rusqlite::{OptionalExtension as _, params};
 use azuniverse_store::{Location, Migration, Schema, Store, StoreError, StoreOptions};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 const MIGRATION_V1: &str = r"
 CREATE TABLE queues (
@@ -165,6 +165,7 @@ pub struct BrokerStore {
     pub(crate) store: Store,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) token_counter: Arc<AtomicU64>,
+    pub(crate) next_body_id: Arc<AtomicI64>,
 }
 
 impl BrokerStore {
@@ -181,7 +182,7 @@ impl BrokerStore {
         let store = Store::open_with(location, BROKER_SCHEMA, StoreOptions::default(), spawner)
             .await
             .map_err(store_err)?;
-        store
+        let next_body_id = store
             .write(|tx| {
                 // Every statement of a send, receive and settle, so none is parsed again.
                 tx.set_prepared_statement_cache_capacity(64);
@@ -189,15 +190,21 @@ impl BrokerStore {
                     "DELETE FROM large_bodies WHERE id NOT IN
                      (SELECT large_body_id FROM messages WHERE large_body_id IS NOT NULL)",
                     [],
+                )?;
+                tx.query_row(
+                    "SELECT COALESCE(MAX(id), 0) + 1 FROM large_bodies",
+                    [],
+                    |row| row.get(0),
                 )
-                .map_err(sql_err)
             })
             .await
-            .map_err(store_err)??;
+            .map_err(store_err)?
+            .map_err(sql_err)?;
         Ok(Self {
             store,
             clock,
             token_counter: Arc::new(AtomicU64::new(1)),
+            next_body_id: Arc::new(AtomicI64::new(next_body_id)),
         })
     }
 
@@ -309,7 +316,7 @@ impl BrokerStore {
         assigned
     }
 
-    async fn enqueue_stored(
+    pub(crate) async fn enqueue_stored(
         &self,
         queue: EntityName,
         messages: Vec<NewMessage>,
@@ -517,7 +524,7 @@ impl BrokerStore {
             })
             .await
             .map_err(store_err)??;
-        self.read_bodies(&receiver_path, taken).await
+        Ok(self.read_bodies(&receiver_path, taken).await)
     }
 
     /// Completes (deletes) a locked message matching `lock_token`.
@@ -722,7 +729,7 @@ impl BrokerStore {
                 max_bytes,
             )
             .await?;
-        self.read_bodies(&queue, taken).await
+        Ok(self.read_bodies(&queue, taken).await)
     }
 
     /// Peeks with only about the first `max_body` bytes of a large body. Also returns the full
@@ -758,7 +765,7 @@ impl BrokerStore {
         Ok(previews)
     }
 
-    async fn peek_rows(
+    pub(crate) async fn peek_rows(
         &self,
         queue: EntityName,
         sub_queue: SubQueue,
@@ -944,7 +951,7 @@ impl BrokerStore {
             })
             .await
             .map_err(store_err)??;
-        self.read_bodies(&receiver_path, taken).await
+        Ok(self.read_bodies(&receiver_path, taken).await)
     }
 
     /// Cancels scheduled messages by `sequence_numbers`.
