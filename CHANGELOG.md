@@ -4,39 +4,28 @@ All notable changes to Azbus will be documented in this file.
 
 ## Unreleased
 
-Upgrade if you send messages over HTTP with `BrokerProperties`, or use `--test-clock`.
+## [0.2.0] - 2026-12-24
+
+**This version upgrades your data directory, and older versions can't open it afterwards.** Copy the directory first if you may need to go back.
+
+Upgrade if receiving is slow, or if sending gets slower as a queue fills. It also adds a setting for messages of up to 100 MB. Upgrade too if you send messages over HTTP with `BrokerProperties`, or use `--test-clock`.
 
 ### What may break
 
+- **There is no way back for an upgraded data directory.** Before you start 0.2.0 with `--location`, stop Azbus and copy the whole directory. If you start 0.1.5 or older with an upgraded directory, it stops and says that the data was written by a newer Azbus. Nothing changes for `--in-memory`.
 - **Azbus now answers `400` to a value in `BrokerProperties` that it can't use,** and names the property. It used to ignore the value and accept the message. Examples are a number as `MessageId`, or `0` or text as `TimeToLive`.
 - **Azbus now answers `400` to a batch over HTTP** (`Content-Type: application/vnd.microsoft.servicebus.json`). It used to store the whole batch as one message.
+- **Rust code:** `ServerOptions` and `NewMessage` have a new field. `AmqpMessage::decode_transfer_payload`, `amqp_to_new_message` and `broker_to_amqp_message` take their input by value.
 
 ### Added
 
+- **A setting for the largest message:** `--max-message-size-kb` or `AZBUS_MAX_MESSAGE_SIZE_KB`, up to 102400 (100 MB) as in Azure Service Bus Premium. The default stays 256 KB. Large messages need memory: with the data on disk about their own size while they are sent or received, and twice that with `--in-memory`. See the README for measurements ([#40](https://github.com/monk-eee/azbus/issues/40)).
 - **`--test-clock` can be moved while Azbus runs,** through `/clock` on the admin port. An `azuniverse` host passes on changes of its own clock. Until now, the flag only set the time at the start, although the README said otherwise.
 
 ### Fixes
 
 - **`ScheduledEnqueueTimeUtc` works over HTTP.** Azbus ignored it and delivered the message at once.
 - **Messages received over HTTP now show** `ScheduledEnqueueTimeUtc`, `PartitionKey` and `ReplyToSessionId`.
-
-## [0.2.0] - Unreleased
-
-**This version upgrades your data directory, and older versions can't open it afterwards.** Copy the directory first if you may need to go back.
-
-Upgrade if receiving is slow, or if sending gets slower as a queue fills. It also adds a setting for messages of up to 100 MB.
-
-### What may break
-
-- **There is no way back for an upgraded data directory.** Before you start 0.2.0 with `--location`, stop Azbus and copy the whole directory. If you start 0.1.5 or older with an upgraded directory, it stops and says that the data was written by a newer Azbus. Nothing changes for `--in-memory`.
-- **Rust code:** `ServerOptions` and `NewMessage` have a new field. `AmqpMessage::decode_transfer_payload`, `amqp_to_new_message` and `broker_to_amqp_message` take their input by value.
-
-### Added
-
-- **A setting for the largest message:** `--max-message-size-kb` or `AZBUS_MAX_MESSAGE_SIZE_KB`, up to 102400 (100 MB) as in Azure Service Bus Premium. The default stays 256 KB. Large messages need memory: with the data on disk about their own size while they are sent or received, and twice that with `--in-memory`. See the README for measurements ([#40](https://github.com/monk-eee/azbus/issues/40)).
-
-### Fixes
-
 - **Receiving many messages at once is much faster.** After every 32 messages, Azbus waited up to 250 ms unless the client sent something. A client that asked for many messages and settled them later got only about 128 a second. In our test it's now about 30,000.
 - **Sending stays fast when a queue fills up.** For every message, Azbus used to add up the sizes of all messages in the queue. With 30,000 messages waiting, one send took 3 ms, and now takes less than 0.1 ms.
 - **A large message no longer holds up small ones,** neither in the store nor on the same connection.

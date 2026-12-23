@@ -89,7 +89,7 @@ azbus serve --in-memory --queue orders \
   --jwks-audience <servicebus-audience>
 ```
 
-- **Supervision & Workbench UI with [Azuniverse](https://github.com/monk-eee/azuniverse):** Run `azuniverse up --with azbus --in-memory` or export `AZUNIVERSE_ADMIN_URL=http://127.0.0.1:10010` before `azbus serve` to auto-register into the Workbench UI Service Bus Explorer (`http://127.0.0.1:10010/ui` — send/peek messages, inspect/requeue DLQs, and inject faults).
+- **Supervision & Workbench UI with [Azuniverse](https://github.com/monk-eee/azuniverse):** Run `azuniverse up --with azbus --in-memory` or export `AZUNIVERSE_ADMIN_URL=http://127.0.0.1:10010` before `azbus serve` to auto-register into the Workbench UI Service Bus Explorer (`http://127.0.0.1:10010/ui` — send/peek messages, inspect/requeue DLQs, advance `TestClock` for scheduled delivery & TTLs, and inject faults).
 - **One-command multi-service stack:** Run Azbus alongside Azuifer, Azcipher, Azguard, and Azcrate using the [Azuniverse local stack guide](https://github.com/monk-eee/azuniverse/blob/main/docs/local-stack.md).
 - **Event Grid webhooks:** Pass `--events-endpoint http://127.0.0.1:<port>/events` to emit standard Event Grid notifications when active or dead-letter messages accumulate with no listeners.
 
