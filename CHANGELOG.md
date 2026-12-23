@@ -22,22 +22,30 @@ All notable changes to Azbus will be documented in this file.
 
 ### Large messages
 
-Azbus 0.1.0 to 0.1.3 could mishandle messages above about 64 KB ([#37](https://github.com/monk-eee/azbus/issues/37)):
+Azbus 0.1.0 to 0.1.3 could mishandle large messages, mostly above about 64 KB ([#37](https://github.com/monk-eee/azbus/issues/37)):
 
 - **Normal sends could fail with an error, and the message wasn't stored.** This happened when another queue was busy, or when a client sent large messages on two links of one session.
 - **Fire-and-forget sends could be lost without an error.**
 - **In rare cases, part of a message could be stored as another message.**
 - **.NET couldn't receive messages above about 64 KB.** In receive-and-delete mode, the message could already be gone.
+- **Sending many large messages stopped.** In a test with .NET, it stopped after 512 messages of 250 KB on one sender, and after 682 of 150 KB.
 
-All four are fixed. A send that the client cancels partway is no longer stored either.
+All of these are fixed. A send that the client cancels partway is no longer stored either.
 
 ### Other fixes
 
 - **WebSockets work with the official .NET, Python, JavaScript and Java SDKs.** Connections from .NET, Python and JavaScript used to fail, and large messages in both directions at once could hang any WebSocket connection.
 - **The Python SDK no longer hangs when Azbus rejects a message.**
+- **Connections end cleanly.** Azbus now answers when a client closes a WebSocket, and tells TLS clients when it ends a connection. Clients could see a finished connection as a broken one, and Java programs that used WebSockets kept running at full CPU after they closed their client.
 - **No more occasional 40 ms delays** on HTTPS and WebSocket connections on Linux.
 - **Linux binaries are built on Debian 12** and need glibc 2.36 or later.
 - **Container image:** this is the first release that publishes `ghcr.io/monk-eee/azbus`, for amd64 and arm64. The README had sent people to it before it existed.
+
+### Known limits
+
+- With TLS on, new connections to port `10041` are accepted one at a time. A client that connects and sends nothing can hold up others for up to 10 seconds. AMQP over TLS on port `10040` isn't affected.
+- Azbus doesn't wait when a client's session window is full, so a client that holds thousands of unsettled messages on one session can get an error ([#39](https://github.com/monk-eee/azbus/issues/39)).
+- The 256 KB message limit can't be changed yet ([#40](https://github.com/monk-eee/azbus/issues/40)).
 
 ## [0.1.3] - 2026-12-19
 
