@@ -101,6 +101,11 @@ jobs:
         if: matrix.sdk == 'js'
         working-directory: tests/sdk/js
         run: npm install --no-audit --no-fund
+      # On its own, so that a slow download can't look like a hanging test.
+      - name: Download Java SDK dependencies
+        if: matrix.sdk == 'java'
+        working-directory: tests/sdk/java
+        run: mvn -B -q compile dependency:resolve-plugins
       - name: Resolve Go SDK dependencies
         if: matrix.sdk == 'go'
         working-directory: tests/sdk/go
