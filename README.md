@@ -89,7 +89,7 @@ azbus serve --in-memory --queue orders \
   --jwks-audience <servicebus-audience>
 ```
 
-- **Supervision & Workbench UI with [Azuniverse](https://github.com/monk-eee/azuniverse):** Run `azuniverse up --with azbus --in-memory` or export `AZUNIVERSE_ADMIN_URL=http://127.0.0.1:10010` before `azbus serve` to auto-register into the Workbench UI Service Bus Explorer (`http://127.0.0.1:10010/ui` — send/peek messages, inspect/requeue DLQs, advance `TestClock` for scheduled delivery & TTLs, and inject faults).
+- **Supervision & Workbench UI with [Azuniverse](https://github.com/monk-eee/azuniverse):** Run `azuniverse up --with azbus --in-memory` or export `AZUNIVERSE_ADMIN_URL=http://127.0.0.1:10010` before `azbus serve` to auto-register into the Workbench UI Service Bus Explorer (`http://127.0.0.1:10010/ui` — send/peek messages, inspect/requeue DLQs, and inject faults).
 - **One-command multi-service stack:** Run Azbus alongside Azuifer, Azcipher, Azguard, and Azcrate using the [Azuniverse local stack guide](https://github.com/monk-eee/azuniverse/blob/main/docs/local-stack.md).
 - **Event Grid webhooks:** Pass `--events-endpoint http://127.0.0.1:<port>/events` to emit standard Event Grid notifications when active or dead-letter messages accumulate with no listeners.
 
@@ -101,6 +101,7 @@ azbus serve --in-memory --queue orders \
 | **Azbus** *(this repo)* | Azure Service Bus (AMQP 1.0, AtomPub, WebSockets) | `10040` AMQP, `10041` HTTP, `10042` admin | `v0.2.0` |
 | **[Azguard](https://github.com/monk-eee/azguard)** | Microsoft Entra ID (OIDC, OAuth 2.0, Managed Identity, MISE) | `10050` OIDC, `10051` admin | `v0.3.0` |
 | **[Azcrate](https://github.com/monk-eee/azcrate)** | Azure Container Registry (OCI v2 & `/acr/v1/*`) | `10060` HTTPS, `10061` admin | `v0.1.4` |
+| **[Azforge](https://github.com/monk-eee/azforge)** | GitHub and Azure Repos (Git and REST) | `10070` HTTP, `10071` admin | `v0.1.2` |
 
 ## Use in CI (GitHub Actions & Azure DevOps)
 
