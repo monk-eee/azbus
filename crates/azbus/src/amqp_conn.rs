@@ -4,7 +4,7 @@ use crate::amqp_delivery::{Storing, handle_disposition, handle_transfer, pump_de
 use crate::auth::{AuthContext, GrantedAccess, Operation};
 use crate::cassette::{CassetteRecorder, ConnectionRecorder, FrameDir};
 use crate::events::EventEmitter;
-use crate::held_sessions::HeldSessions;
+use crate::held_sessions::{HeldSession, HeldSessions};
 use crate::store::BrokerStore;
 use crate::store_tx::StagedTxOp;
 use crate::wire::{
@@ -251,9 +251,18 @@ pub(crate) struct LinkState {
 }
 
 impl LinkState {
-    fn session_owner(&self) -> Option<&str> {
+    fn held_session(&self) -> Option<HeldSession> {
         match &self.kind {
-            LinkKind::QueueOutbound { session_owner, .. } => session_owner.as_deref(),
+            LinkKind::QueueOutbound {
+                queue,
+                session_id: Some(session),
+                session_owner: Some(owner),
+                ..
+            } => Some(HeldSession {
+                entity: queue.clone(),
+                owner: owner.clone(),
+                session: Some(session.clone()),
+            }),
             _ => None,
         }
     }
@@ -365,8 +374,8 @@ where
         partial: Vec::new(),
         peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
     };
-    let mut held_sessions = HeldSessions::new(broker.store.clone());
-    let result = serve_connection_inner(&mut io, &broker, &conn_owner, &mut held_sessions).await;
+    let mut held_sessions = HeldSessions::new(broker.store.clone(), conn_owner);
+    let result = serve_connection_inner(&mut io, &broker, &mut held_sessions).await;
     held_sessions.release_all().await;
     if let Some(recorder) = &broker.recorder {
         let _ = recorder.flush();
@@ -377,7 +386,6 @@ where
 async fn serve_connection_inner<S>(
     io: &mut ConnIo<S>,
     broker: &BrokerState,
-    conn_owner: &str,
     held_sessions: &mut HeldSessions,
 ) -> Result<(), AmqpError>
 where
@@ -512,16 +520,8 @@ where
             }
             Performative::Attach(attach) => {
                 if let Some(session) = sessions.get_mut(&frame.channel) {
-                    handle_attach(
-                        io,
-                        broker,
-                        session,
-                        attach,
-                        conn_owner,
-                        held_sessions,
-                        &conn_granted,
-                    )
-                    .await?;
+                    handle_attach(io, broker, session, attach, held_sessions, &conn_granted)
+                        .await?;
                 }
             }
             Performative::Flow(flow) => {
@@ -553,8 +553,8 @@ where
                 if let Some(session) = sessions.get_mut(&frame.channel)
                     && let Some(link) = session.links_by_remote.remove(&detach.handle)
                 {
-                    if let Some(owner) = link.session_owner() {
-                        held_sessions.release(owner).await;
+                    if let Some(held) = link.held_session() {
+                        held_sessions.release(&held).await;
                     }
                     let reply = Performative::Detach(Detach {
                         handle: link.local_handle,
@@ -571,8 +571,8 @@ where
                 let links = ended
                     .iter()
                     .flat_map(|session| session.links_by_remote.values());
-                for owner in links.filter_map(LinkState::session_owner) {
-                    held_sessions.release(owner).await;
+                for held in links.filter_map(LinkState::held_session) {
+                    held_sessions.release(&held).await;
                 }
                 let reply = Performative::End { error: None };
                 io.write_frame(&Frame::amqp(frame.channel, reply.encode()))
@@ -592,7 +592,6 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
     broker: &BrokerState,
     session: &mut SessionState,
     mut client_attach: Attach,
-    conn_owner: &str,
     held_sessions: &mut HeldSessions,
     conn_granted: &GrantedAccess,
 ) -> Result<(), AmqpError> {
@@ -648,7 +647,6 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                                 sub_queue,
                                 mode,
                                 &mut client_attach,
-                                conn_owner,
                                 held_sessions,
                             )
                             .await
@@ -686,7 +684,6 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                         sub_queue,
                         mode,
                         &mut client_attach,
-                        conn_owner,
                         held_sessions,
                     )
                     .await
@@ -913,7 +910,6 @@ async fn attach_outbound_entity(
     sub_queue: SubQueue,
     mode: ReceiveMode,
     client_attach: &mut Attach,
-    conn_owner: &str,
     held_sessions: &mut HeldSessions,
 ) -> Result<LinkKind, ServiceBusError> {
     let requires_session = if sub_queue == SubQueue::Main {
@@ -951,13 +947,9 @@ async fn attach_outbound_entity(
             ));
         }
     };
-    let link_owner = format!("{conn_owner}:{}", client_attach.name);
-    held_sessions.add(entity.clone(), link_owner.clone());
-    let (locked_sid, until_ms) = broker
-        .store
-        .acquire_session_lock(entity.clone(), requested, link_owner.clone())
-        .await
-        .inspect_err(|_| held_sessions.forget_last())?;
+    let (locked_sid, link_owner, until_ms) = held_sessions
+        .acquire(entity.clone(), requested, &client_attach.name)
+        .await?;
 
     // Echo resolved session_id in Attach.source.filter and locked-until ticks in Attach.properties.
     let dotnet_ticks = until_ms

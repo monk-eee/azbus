@@ -1055,3 +1055,33 @@ fn a_receiver_that_takes_a_session_over_gets_every_message_in_order() {
     })
     .expect("boot");
 }
+
+#[test]
+fn a_link_releases_only_its_own_session() {
+    block_on_with(&BootOptions::new("azbus-session-exact"), |_| async {
+        let (broker, _) = broker().await;
+        let mut both = client(&broker).await;
+        for (handle, session) in [(1, "s"), (2, "t")] {
+            both.attach_as("same", session, handle, Role::Receiver, "by-session", false)
+                .await;
+        }
+        let (handle, closed) = (1, true);
+        let detach = Detach {
+            handle,
+            closed,
+            error: None,
+        };
+        both.write(Performative::Detach(detach)).await;
+        both.read().await;
+
+        let take = |session: &str| {
+            let owner = "another".to_owned();
+            broker
+                .store
+                .acquire_session_lock(name("by-session"), Some(session.to_owned()), owner)
+        };
+        take("t").await.expect_err("its link is still open");
+        take("s").await.expect("its link is closed");
+    })
+    .expect("boot");
+}

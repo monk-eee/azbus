@@ -1,7 +1,7 @@
 //! Session locks end with the link or connection that took them.
 
 use crate::store::BrokerStore;
-use crate::wire::EntityName;
+use crate::wire::{EntityName, ServiceBusError};
 use azuniverse_runtime::exec;
 use tracing::warn;
 
@@ -11,33 +11,66 @@ use tracing::warn;
 /// locked for nobody after the connection stopped halfway.
 pub(crate) struct HeldSessions {
     store: BrokerStore,
-    links: Vec<(EntityName, String)>,
+    connection: String,
+    next_link: u64,
+    links: Vec<HeldSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldSession {
+    pub(crate) entity: EntityName,
+    /// Names one link only, because clients may use a link name again on the same connection.
+    pub(crate) owner: String,
+    /// Unknown until the lock is taken, if the client asked for any session.
+    pub(crate) session: Option<String>,
 }
 
 impl HeldSessions {
-    pub(crate) fn new(store: BrokerStore) -> Self {
+    pub(crate) fn new(store: BrokerStore, connection: String) -> Self {
         Self {
             store,
+            connection,
+            next_link: 0,
             links: Vec::new(),
         }
     }
 
-    /// Call this before `owner` takes a lock.
-    pub(crate) fn add(&mut self, entity: EntityName, owner: String) {
-        self.links.push((entity, owner));
-    }
-
-    /// Call this when the link added last got no lock.
-    pub(crate) fn forget_last(&mut self) {
-        self.links.pop();
+    /// Takes a session for the link `name`.
+    pub(crate) async fn acquire(
+        &mut self,
+        entity: EntityName,
+        requested: Option<String>,
+        name: &str,
+    ) -> Result<(String, String, i64), ServiceBusError> {
+        self.next_link += 1;
+        let owner = format!("{}:{}:{name}", self.connection, self.next_link);
+        self.links.push(HeldSession {
+            entity: entity.clone(),
+            owner: owner.clone(),
+            session: requested.clone(),
+        });
+        let taken = self
+            .store
+            .acquire_session_lock(entity, requested, owner.clone());
+        match taken.await {
+            Ok((session, until_ms)) => {
+                if let Some(link) = self.links.last_mut() {
+                    link.session = Some(session.clone());
+                }
+                Ok((session, owner, until_ms))
+            }
+            Err(error) => {
+                self.links.pop();
+                Err(error)
+            }
+        }
     }
 
     /// Releases what one link holds. If that fails, the end of the connection tries again.
-    pub(crate) async fn release(&mut self, owner: &str) {
-        while let Some(index) = self.links.iter().position(|(_, held)| held == owner) {
-            if !release(&self.store, &self.links[index]).await {
-                return;
-            }
+    pub(crate) async fn release(&mut self, link: &HeldSession) {
+        if let Some(index) = self.links.iter().position(|held| held == link)
+            && release(&self.store, link).await
+        {
             self.links.remove(index);
         }
     }
@@ -67,10 +100,14 @@ impl Drop for HeldSessions {
     }
 }
 
-async fn release(store: &BrokerStore, (entity, owner): &(EntityName, String)) -> bool {
-    let released = store.release_sessions(entity.clone(), owner.clone()).await;
+async fn release(store: &BrokerStore, link: &HeldSession) -> bool {
+    let (entity, owner) = (link.entity.clone(), link.owner.clone());
+    let released = match link.session.clone() {
+        Some(session) => store.release_session_lock(entity, session, owner).await,
+        None => store.release_sessions(entity, owner).await,
+    };
     if let Err(error) = &released {
-        warn!(%error, %entity, "could not release a session lock");
+        warn!(%error, entity = %link.entity, "could not release a session lock");
     }
     released.is_ok()
 }
