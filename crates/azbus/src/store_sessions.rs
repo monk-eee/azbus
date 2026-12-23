@@ -520,6 +520,13 @@ impl BrokerStore {
                 if updated == 0 {
                     return Err(ServiceBusError::SessionLockLost(session_id));
                 }
+                tx.execute(
+                    "UPDATE messages SET locked_until_ms = ?1
+                     WHERE entity_path = ?2 AND session_id = ?3 AND sub_queue = 'main'
+                       AND state = 'locked' AND locked_until_ms > ?4",
+                    params![new_until, entity_path.as_str(), session_id, now_ms],
+                )
+                .map_err(sql_err)?;
                 Ok(new_until)
             })
             .await

@@ -549,3 +549,55 @@ fn the_program_stops_normally_while_a_session_is_locked() {
     assert!(output.status.success(), "{:?}: {error}", output.status);
     assert!(!error.contains("panicked"), "{error}");
 }
+
+#[test]
+fn renewing_a_session_keeps_the_messages_of_its_receiver_locked() {
+    block_on_with(&BootOptions::new("azbus-session-renew"), |_| async {
+        let clock = TestClock::frozen(parse_instant("2026-07-01T00:00:00Z").expect("instant"));
+        let store = BrokerStore::open(Location::Memory, Arc::new(clock.clone()), exec::spawner())
+            .await
+            .expect("open");
+        let queue = EntityName::parse("orders").expect("name");
+        let config = QueueConfig {
+            requires_session: true,
+            lock_duration_ms: 60_000,
+            ..QueueConfig::new(queue.clone())
+        };
+        store.ensure_queue(config).await.expect("queue");
+        let message = NewMessage {
+            session_id: Some("s".to_owned()),
+            ..NewMessage::default()
+        };
+        store
+            .enqueue(queue.clone(), vec![message])
+            .await
+            .expect("send");
+        store
+            .acquire_session_lock(queue.clone(), Some("s".to_owned()), "one".to_owned())
+            .await
+            .expect("lock");
+        let take = async || {
+            let (main, lock) = (SubQueue::Main, ReceiveMode::PeekLock);
+            store
+                .receive_for_session(queue.clone(), main, "s".to_owned(), lock, 1)
+                .await
+                .expect("receive")
+        };
+        let taken = take().await;
+        let forty_seconds = parse_duration("PT40S").expect("duration");
+        for _ in 0..3 {
+            clock.advance(forty_seconds);
+            store
+                .renew_session_lock(queue.clone(), "s".to_owned())
+                .await
+                .expect("renew");
+        }
+        assert_eq!(take().await, [], "delivered a second time");
+        let token = taken[0].lock_token.expect("token");
+        store
+            .complete(queue.clone(), SubQueue::Main, token)
+            .await
+            .expect("still locked");
+    })
+    .expect("arty block_on");
+}
