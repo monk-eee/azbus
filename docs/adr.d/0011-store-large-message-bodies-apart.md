@@ -27,6 +27,8 @@ Azure Service Bus Premium allows messages of up to 100 MB. Azbus stopped at the
 - **Messages can share a body.** Copies for several subscriptions refer to the
   same one. A trigger deletes it with the last message that uses it. Parts of an
   interrupted send are deleted when the store is next opened.
+- **Triggers keep the size of each queue and subscription.** Every send checks it, and
+  used to add up all messages.
 - **A body is moved from step to step, not copied**, and read back in parts
   after the message is locked. In receive-and-delete mode, a large message is
   deleted only after its body was read.

@@ -17,6 +17,7 @@ All notable changes to Azbus will be documented in this file.
 
 - **Receiving many messages at once is much faster.** After every 32 messages, Azbus waited up to 250 ms unless the client sent something. A client that asked for many messages and settled them later got only about 128 a second.
 - **A large message no longer holds up small ones,** neither in the store nor on the same connection.
+- **Sending stays fast when a queue fills up.** For every message, Azbus used to add up the sizes of all messages in the queue.
 
 ## [0.1.5] - 2026-12-24
 
@@ -31,7 +32,7 @@ All notable changes to Azbus will be documented in this file.
 
 - **The Python SDK works from version 7.14.0.** Azbus used to work only with 7.15.0.
 - **A client that connects over TLS and sends nothing no longer holds up others.** HTTPS and WebSocket clients could wait up to 10 seconds.
-- **JavaScript clients can hold more than 2,048 unsettled messages.** Azbus now pauses when a client's session window is full and continues when it opens again, also in the middle of a large message. The connection used to end with an error ([#39](https://github.com/monk-eee/azbus/issues/39)).
+- **JavaScript connections no longer break at 2,048 unsettled messages.** Azbus now pauses at that point and continues when the client settles some, also in the middle of a large message. To hold more at once, use more than one receiver ([#39](https://github.com/monk-eee/azbus/issues/39)).
 - **Azbus keeps answering when nothing reads its log.** A script that started Azbus with a pipe for standard error and never read it could stop it for good. Log lines that nobody takes are now dropped and counted.
 - **A receiver that lowers its credit no longer gets every message in the queue** when more are already on the way than it now wants.
 - Uses azuniverse 0.3.6.

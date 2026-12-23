@@ -181,6 +181,10 @@ Every official SDK can use `AmqpWebSockets` (or its equivalent) on port `10041`.
 
 In a browser, the JavaScript SDK always uses WebSockets, and the browser adds the page's own `Origin`. Allow that page, for example with `--allow-origin http://localhost:3000`, and trust the CA in the browser or operating system. The Python SDK sends the Azbus address as its `Origin`, so it needs no setting. Neither do the other SDKs outside a browser.
 
+## Many unsettled messages
+
+A receiver of the JavaScript SDK holds at most 2,048 messages that it hasn't settled. That limit is in the SDK's AMQP library, not in Azbus. Azbus pauses there and sends more when the receiver settles some. To hold more at once, use more than one receiver. The .NET and Python SDKs held 6,000 in our tests.
+
 ## Larger messages
 
 Azbus accepts AMQP messages and batches of up to 256 KB, like Azure Service Bus Standard. To test with the larger messages of Premium, raise the limit to up to 100 MB:
