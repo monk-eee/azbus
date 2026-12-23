@@ -4,8 +4,16 @@ All notable changes to Azbus will be documented in this file.
 
 ## Unreleased
 
+Upgrade if you use sessions, send large messages, or use `--test-clock` together with `--tls-generate`.
+
+**If Azbus doesn't start after this update because its certificate has the wrong date,** delete `local-ca.pem` in the data folder, start Azbus and trust the new certificate. That can happen if you used `--test-clock` and `--tls-generate` with `--location`.
+
 ### Fixes
 
+- **A session is free again as soon as its receiver is gone.** It could stay locked until the lock ran out: after Azbus restarted with `--location`, or when a client ended its AMQP session but kept the connection open.
+- **A queue or subscription with sessions never delivers without locking the session.** Azbus did so if its check of the queue failed. It now refuses the receiver, and the client can try again.
+- **A send that stops halfway leaves nothing behind.** When a client disconnected while it sent a message above 256 KB over HTTP, parts of the message could take up space until the next start.
+- **HTTPS and AMQPS work with a moved test clock.** The certificate got the date of `--test-clock`. With a date far in the future, clients refused it, and Azbus didn't start again with the real time.
 - **`/clock` refuses a repeated `at` or `by`.** Azbus used the last one.
 - **`TimeToLive` over HTTP keeps fractions of a second.** A message with less than a second to live showed `0`, and sending that header on failed with `400`.
 

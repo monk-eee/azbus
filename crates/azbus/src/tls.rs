@@ -1,7 +1,7 @@
 //! Certificate preparation over `azuniverse-tls`. The listener is `azuniverse_runtime::TlsListener`.
 
-use azuniverse_tls::{PreparedTls, Settings};
-use ohno::{AppError, IntoAppError as _};
+use azuniverse_tls::{CA_BUNDLE_NAME, PreparedTls, Settings, TlsError};
+use ohno::{AppError, IntoAppError as _, app_err};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -52,9 +52,17 @@ pub fn prepare_tls(
     let PreparedTls {
         config: amqp_config,
         ca_certificate_pem,
-    } = settings
-        .build(&dir_path, &extra_sans, now)
-        .into_app_err("failed to prepare TLS identity via azuniverse-tls")?;
+    } = match settings.build(&dir_path, &extra_sans, now) {
+        Err(TlsError::InvalidTime) => {
+            // Before 0.2.1, the test clock dated it.
+            return Err(app_err!(
+                "the certificate authority in {} isn't valid today. Delete that file, \
+                 start Azbus again and trust the new certificate",
+                dir_path.join(CA_BUNDLE_NAME).display()
+            ));
+        }
+        prepared => prepared.into_app_err("failed to prepare TLS identity via azuniverse-tls")?,
+    };
 
     // HTTP/1.1 ALPN keeps both AtomPub REST and RFC 6455 WebSocket upgrades working over HTTPS/WSS.
     let mut http_config = amqp_config.clone();
