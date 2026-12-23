@@ -19,7 +19,7 @@ Run official Azure Service Bus SDKs (.NET, Python, JavaScript, Java, and Go) loc
 ## Status
 
 **[`v0.1.2`](https://github.com/monk-eee/azbus/releases/tag/v0.1.2) published (`azbus-amqp` and `azbus` on [crates.io](https://crates.io/crates/azbus), Homebrew `monk-eee/tap/azbus`, and 6 signed native binaries on GitHub Releases).**
-The two-crate Rust workspace (`azbus-amqp` and `azbus`) runs on published `azuniverse-*` `=0.3.0` crates and the Microsoft Oxidizer/`arty` runtime. All five official Azure Service Bus SDKs (`.NET`, `Python`, `JavaScript`, `Java`, and `Go`) pass CI (`sdk-matrix.yml`) over `127.0.0.1:10040` (`UseDevelopmentEmulator=true`):
+The two-crate Rust workspace (`azbus-amqp` and `azbus`) runs on published `azuniverse-*` `=0.3.4` crates and the Microsoft Oxidizer/`arty` runtime. All five official Azure Service Bus SDKs (`.NET`, `Python`, `JavaScript`, `Java`, and `Go`) pass CI (`sdk-matrix.yml`) over `127.0.0.1:10040` (`UseDevelopmentEmulator=true`):
 
 - **Queues & `$management`**: SASL (`MSSBCBS`, `PLAIN`, `ANONYMOUS`), `$cbs` `put-token`, single & `0x80013700` batch send, `PeekLock`/`ReceiveAndDelete`, `Complete`/`Abandon`/`DeadLetter`, `$deadletterqueue`, `peek-message`, `renew-lock`, `update-disposition`, `defer` + `receive-by-sequence-number`, `schedule-message`/`cancel-scheduled-message`, SQLite WAL persistence with `TestClock`, idempotent `--seed azbus.toml`, sanitized AMQP wire cassettes (`--record-dir`), and `status`/`doctor`/`reset --yes`/`env` CLI commands.
 - **Topics, Subscriptions & SQL-92**: Atomic topic fan-out, bounded SQL-92 filter & rule action engine (`SET`/`REMOVE`), correlation filters, `$management` rule CRUD (`enumerate-rules`/`add-rule`/`remove-rule`), and 4-hop `ForwardTo` / `ForwardDeadLetteredMessagesTo` with `$transferdeadletterqueue` loop protection.
@@ -77,7 +77,7 @@ For durable state, pass `--location ./data`. To seed queues, topics, subscriptio
 
 ## Interoperability with Azuniverse
 
-Azbus is part of the **[Azuniverse](https://github.com/monk-eee/azuniverse)** `az*` family (`azuniverse-* =0.3.0`) and composes with the other emulators over standard Azure protocols:
+Azbus is part of the **[Azuniverse](https://github.com/monk-eee/azuniverse)** `az*` family (`azuniverse-* =0.3.4`) and composes with the other emulators over standard Azure protocols:
 
 - **Entra ID RS256 OAuth + RBAC with [Azguard](https://github.com/monk-eee/azguard):** Point Azbus at Azguard's live JWKS URL so Service Bus SDKs using `DefaultAzureCredential` authenticate with RS256 tokens and auto-refresh across key rotations:
 
@@ -166,9 +166,11 @@ The HTTP and WebSocket listener (`10041`) refuses requests from other websites w
 
 | How you reach Azbus | What to set |
 | --- | --- |
-| `localhost`, any IP address, a Compose or Kubernetes service name such as `azbus`, `host.docker.internal`, `host.containers.internal`, or a name ending in `.localhost`, `.internal`, `.local`, `.invalid`, `.test` or `.servicebus.windows.net` | Nothing. Any port works, so you can publish `10041` on another port. |
-| Another host name, such as `bus.example.com` | `--allow-host bus.example.com` |
+| `localhost`, any IP address, a single name such as the Compose service `azbus`, `host.docker.internal`, `host.containers.internal`, or a name ending in `.localhost`, `.internal`, `.local`, `.invalid`, `.test` or `.servicebus.windows.net` | Nothing. Any port works, so you can publish `10041` on another port. |
+| Another name with a dot, such as `bus.example.com`, a Kubernetes `azbus.my-namespace` or a Docker `container.network` | `--allow-host bus.example.com` |
 | A web app in the browser, such as one served from `http://localhost:3000` | `--allow-origin http://localhost:3000` |
+
+The admin port (`10042`) has the same check with its own list, `--allow-admin-host` or `AZBUS_ALLOW_ADMIN_HOST`. When Azbus listens only on `127.0.0.1`, the admin port answers only to `localhost` and loopback addresses. `/healthz` and `/readyz` answer to any name.
 
 Repeat a flag for each value, or use the comma-separated environment variables `AZBUS_ALLOW_HOST` and `AZBUS_ALLOW_ORIGIN`. Flags and variables add up. Values are exact: no wildcards, no port in a host name, and `null` is never accepted as an origin.
 

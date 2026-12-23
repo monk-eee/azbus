@@ -1,6 +1,6 @@
 # ADR-0010: Check Host and Origin on the HTTP listener
 
-- **Status:** Proposed
+- **Status:** Accepted
 
 ## Context
 
@@ -25,8 +25,9 @@ fault injection and reading the body, and answers `403` naming the setting.
   The scheme may differ, because a proxy in front of Azbus may terminate TLS.
   `null` is never accepted, since any site can send it.
 
-AMQP on port `10040` is unchanged. The admin listener is out of scope: it belongs
-to `azuniverse-runtime`, so its rule belongs there too.
+AMQP on port `10040` is unchanged. The name rules come from `azuniverse-runtime`
+(`DataHosts` and `PageOrigin`), so that every product accepts the same names. The
+same crate checks the admin listener, with its own list in `--allow-admin-host`.
 
 ## Alternatives and consequences
 

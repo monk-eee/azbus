@@ -10,7 +10,7 @@ networks.
 By default, Azbus binds strictly to `127.0.0.1` and enforces hard bounds on AMQP
 frame sizes, nesting depth, and parser allocations under `#![forbid(unsafe_code)]`.
 
-The HTTP and WebSocket listener also checks the `Host` and `Origin` of every
+The HTTP, WebSocket and admin listeners also check the `Host` and `Origin` of every
 request, so that other websites open in your browser can't use it
 ([ADR-0010](docs/adr.d/0010-check-host-and-origin-on-the-http-listener.md)). This
 isn't authentication: any program on your machine can still connect unless you

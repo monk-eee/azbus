@@ -4,11 +4,40 @@ All notable changes to Azbus will be documented in this file.
 
 ## Unreleased
 
-- **Security: the HTTP and WebSocket listener (port `10041`) refuses requests from other websites.** Everyone who runs Azbus should upgrade, even if it only listens on `127.0.0.1`. Requests to a host name Azbus doesn't know, and browser requests from another web origin, now get `403`. Local addresses, IP addresses, Compose service names, `*.internal`, `*.local`, `*.invalid`, `*.test` and `*.servicebus.windows.net` need no setting. For any other host name, add `--allow-host NAME` or set `AZBUS_ALLOW_HOST`. For a web app that calls Azbus from the browser, add `--allow-origin ORIGIN` or set `AZBUS_ALLOW_ORIGIN`. This covers port `10041`; AMQP on port `10040` is unchanged.
-- **WebSockets work with the official .NET, Python, JavaScript and Java SDKs.** Azbus now accepts the trailing slash that .NET adds to the path and the `AMQPWSB10` protocol name that the others ask for. Before this, WebSocket connections from .NET, Python and JavaScript failed. CI now tests all five SDKs over WebSocket and TLS. Large messages in both directions at once no longer hang the connection.
-- `ServerOptions` and `HttpState` have a new field for these settings. This only affects Rust code that builds them directly.
-- **Large sends no longer break the connection.** Activity on any queue could interrupt Azbus while it was reading a large message. The connection then dropped and the message wasn't stored. SDKs saw an error and could retry, but a fire-and-forget send was lost without one. In rare cases, content that contained AMQP frames could be stored as a separate message.
-- **Container image:** releases now publish `ghcr.io/monk-eee/azbus` for amd64 and arm64. The README sent people to this image before it existed. Linux binaries now run on systems with glibc 2.36 or later.
+## [0.1.4] - 2026-12-23
+
+**Everyone should upgrade.** This release fixes a security problem that affects Azbus even when it only listens on `127.0.0.1`, and faults that could lose large messages.
+
+### What may break
+
+- **Other host names need a setting.** Local names, IP addresses, single names such as a Compose service, and names ending in `.localhost`, `.internal`, `.local`, `.invalid`, `.test` or `.servicebus.windows.net` work as before. For any other name with a dot, such as `bus.example.com`, a Kubernetes `azbus.my-namespace` or a Docker `container.network`, add `--allow-host NAME` or set `AZBUS_ALLOW_HOST`.
+- **Web apps that call Azbus from the browser need a setting.** Add `--allow-origin ORIGIN`, for example `http://localhost:3000`, or set `AZBUS_ALLOW_ORIGIN`.
+- **The admin port (`10042`) has its own list.** On `127.0.0.1` it answers only to `localhost` and loopback addresses. In a container it also answers to IP addresses, single names and the private endings above. For other names, add `--allow-admin-host NAME` or set `AZBUS_ALLOW_ADMIN_HOST`. `/healthz` and `/readyz` still answer to any name.
+- **Messages above 256 KB are refused over AMQP**, with the same error as Azure Service Bus Standard. Azbus used to accept them.
+- **Rust code** that builds `ServerOptions`, `HttpState` or `azbus_amqp::Transfer` must add the new fields.
+
+### Security
+
+- The HTTP and WebSocket port (`10041`) and the admin port (`10042`) refuse requests from other websites with `403`. AMQP on port `10040` is unchanged.
+
+### Large messages
+
+Azbus 0.1.0 to 0.1.3 could mishandle messages above about 64 KB ([#37](https://github.com/monk-eee/azbus/issues/37)):
+
+- **Normal sends could fail with an error, and the message wasn't stored.** This happened when another queue was busy, or when a client sent large messages on two links of one session.
+- **Fire-and-forget sends could be lost without an error.**
+- **In rare cases, part of a message could be stored as another message.**
+- **.NET couldn't receive messages above about 64 KB.** In receive-and-delete mode, the message could already be gone.
+
+All four are fixed. A send that the client cancels partway is no longer stored either.
+
+### Other fixes
+
+- **WebSockets work with the official .NET, Python, JavaScript and Java SDKs.** Connections from .NET, Python and JavaScript used to fail, and large messages in both directions at once could hang any WebSocket connection.
+- **The Python SDK no longer hangs when Azbus rejects a message.**
+- **No more occasional 40 ms delays** on HTTPS and WebSocket connections on Linux.
+- **Linux binaries are built on Debian 12** and need glibc 2.36 or later.
+- **Container image:** this is the first release that publishes `ghcr.io/monk-eee/azbus`, for amd64 and arm64. The README had sent people to it before it existed.
 
 ## [0.1.3] - 2026-12-19
 
