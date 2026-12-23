@@ -116,17 +116,15 @@ pub(crate) fn touch_entity_accessed_tx(
     now_ms: i64,
 ) -> Result<(), ServiceBusError> {
     if entity_path.contains("/subscriptions/") {
-        tx.execute(
-            "UPDATE subscriptions SET accessed_at_ms = ?2 WHERE entity_path = ?1",
-            params![entity_path, now_ms],
-        )
-        .map_err(sql_err)?;
+        tx.prepare_cached("UPDATE subscriptions SET accessed_at_ms = ?2 WHERE entity_path = ?1")
+            .map_err(sql_err)?
+            .execute(params![entity_path, now_ms])
+            .map_err(sql_err)?;
     } else {
-        tx.execute(
-            "UPDATE queues SET accessed_at_ms = ?2 WHERE name = ?1",
-            params![entity_path, now_ms],
-        )
-        .map_err(sql_err)?;
+        tx.prepare_cached("UPDATE queues SET accessed_at_ms = ?2 WHERE name = ?1")
+            .map_err(sql_err)?
+            .execute(params![entity_path, now_ms])
+            .map_err(sql_err)?;
     }
     Ok(())
 }

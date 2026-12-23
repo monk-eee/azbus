@@ -183,6 +183,8 @@ impl BrokerStore {
             .map_err(store_err)?;
         store
             .write(|tx| {
+                // Every statement of a send, receive and settle, so none is parsed again.
+                tx.set_prepared_statement_cache_capacity(64);
                 tx.execute(
                     "DELETE FROM large_bodies WHERE id NOT IN
                      (SELECT large_body_id FROM messages WHERE large_body_id IS NOT NULL)",
@@ -533,18 +535,19 @@ impl BrokerStore {
         self.store
             .write(move |tx| -> Result<(), ServiceBusError> {
                 let deleted = tx
-                    .execute(
+                    .prepare_cached(
                         "DELETE FROM messages
                          WHERE entity_path = ?1 AND sub_queue = ?2
                            AND state = 'locked' AND lock_token = ?3
                            AND locked_until_ms > ?4",
-                        params![
-                            queue.as_str(),
-                            sub_queue.as_tag(),
-                            lock_token.as_bytes().as_slice(),
-                            now_ms,
-                        ],
                     )
+                    .map_err(sql_err)?
+                    .execute(params![
+                        queue.as_str(),
+                        sub_queue.as_tag(),
+                        lock_token.as_bytes().as_slice(),
+                        now_ms,
+                    ])
                     .map_err(sql_err)?;
                 if deleted == 0 {
                     return Err(ServiceBusError::MessageLockLost(
@@ -1103,18 +1106,19 @@ pub(crate) fn sweep_queue(
     dlq_on_expiry: bool,
 ) -> Result<(), ServiceBusError> {
     // 0. Promote due scheduled messages to active.
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE messages
          SET state = 'active', enqueued_at_ms = COALESCE(scheduled_enqueue_ms, enqueued_at_ms)
          WHERE entity_path = ?1 AND sub_queue = 'main'
            AND state = 'scheduled' AND scheduled_enqueue_ms <= ?2",
-        params![queue, now_ms],
     )
+    .map_err(sql_err)?
+    .execute(params![queue, now_ms])
     .map_err(sql_err)?;
 
     // 1. Move expired-lock messages that exceeded max_delivery_count to DLQ.
     let mut expired_dlq_stmt = tx
-        .prepare(
+        .prepare_cached(
             "SELECT sequence_number FROM messages
              WHERE entity_path = ?1 AND sub_queue = 'main'
                AND state = 'locked' AND locked_until_ms <= ?2
@@ -1140,18 +1144,19 @@ pub(crate) fn sweep_queue(
     }
 
     // 2. Unlock remaining expired-lock messages back to active.
-    tx.execute(
+    tx.prepare_cached(
         "UPDATE messages
          SET state = 'active', lock_token = NULL, locked_until_ms = NULL
          WHERE entity_path = ?1 AND state = 'locked' AND locked_until_ms <= ?2",
-        params![queue, now_ms],
     )
+    .map_err(sql_err)?
+    .execute(params![queue, now_ms])
     .map_err(sql_err)?;
 
     // 3. Expire TTL-elapsed active main-queue messages.
     if dlq_on_expiry {
         let mut ttl_stmt = tx
-            .prepare(
+            .prepare_cached(
                 "SELECT sequence_number FROM messages
                  WHERE entity_path = ?1 AND sub_queue = 'main'
                    AND state = 'active' AND expires_at_ms <= ?2",
@@ -1174,12 +1179,13 @@ pub(crate) fn sweep_queue(
             )?;
         }
     } else {
-        tx.execute(
+        tx.prepare_cached(
             "DELETE FROM messages
              WHERE entity_path = ?1 AND sub_queue = 'main'
                AND state = 'active' AND expires_at_ms <= ?2",
-            params![queue, now_ms],
         )
+        .map_err(sql_err)?
+        .execute(params![queue, now_ms])
         .map_err(sql_err)?;
     }
     Ok(())
