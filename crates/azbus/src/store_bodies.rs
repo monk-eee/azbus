@@ -334,11 +334,12 @@ impl BrokerStore {
 #[allow(clippy::expect_used)] // Test assertions may panic on unexpected fixture failure.
 mod tests {
     use super::*;
+    use crate::store::BROKER_SCHEMA;
     use crate::wire::{QueueConfig, SequenceNumber, SubscriptionConfig, TopicConfig};
     use azuniverse_clock::SystemClock;
     use azuniverse_runtime::boot::{BootOptions, block_on_with};
     use azuniverse_runtime::exec;
-    use azuniverse_store::{DiskLayout, Location};
+    use azuniverse_store::{DiskLayout, Location, Schema, Store, StoreOptions};
     use std::sync::Arc;
 
     const LARGE: usize = 5 * PART_SIZE / 2;
@@ -664,6 +665,81 @@ mod tests {
             assert!(moved[0].body == large(4).body);
             assert_eq!(stored_parts(&store).await, 0);
         });
+    }
+
+    /// Version 6 is what Azbus 0.1.0 to 0.1.5 wrote. Those kept large bodies in `messages`.
+    #[test]
+    fn messages_from_before_large_bodies_stay_usable() {
+        run(|| async {
+            let folder = tempfile::tempdir().expect("folder");
+            let layout = || {
+                Location::Disk(DiskLayout {
+                    directory: folder.path().to_owned(),
+                    database: "azbus.sqlite3".to_owned(),
+                    lock: "azbus.lock".to_owned(),
+                })
+            };
+            let version_6 = Schema {
+                migrations: &BROKER_SCHEMA.migrations[..6],
+                ..BROKER_SCHEMA
+            };
+            let options = StoreOptions::default();
+            let old = Store::open_with(layout(), version_6, options, exec::spawner())
+                .await
+                .expect("old store");
+            old.write(|tx| {
+                tx.execute(
+                    "INSERT INTO queues (name, lock_duration_ms, max_delivery_count,
+                        default_ttl_ms, next_sequence_number, created_at_ms)
+                     VALUES ('q', 60000, 10, 1000000000000, 3, 1)",
+                    [],
+                )?;
+                for (sequence_number, body) in [(1, large(7).body), (2, b"small".to_vec())] {
+                    tx.execute(
+                        "INSERT INTO messages (entity_path, sub_queue, sequence_number, state,
+                            enqueued_at_ms, expires_at_ms, body)
+                         VALUES ('q', 'main', ?1, 'active', 1, 9000000000000, ?2)",
+                        params![sequence_number, body],
+                    )?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .await
+            .expect("store")
+            .expect("old messages");
+            old.close().await.expect("close");
+
+            let store = open(layout()).await;
+            assert_eq!(kept_size(&store).await, LARGE + 5);
+            store
+                .enqueue(name("q"), vec![large(8)])
+                .await
+                .expect("send");
+            for expected in [large(7).body, b"small".to_vec(), large(8).body] {
+                let received = store
+                    .receive(name("q"), SubQueue::Main, ReceiveMode::PeekLock, 1)
+                    .await
+                    .expect("receive");
+                assert!(received[0].body == expected);
+                let token = received[0].lock_token.expect("lock");
+                store
+                    .complete(name("q"), SubQueue::Main, token)
+                    .await
+                    .expect("complete");
+            }
+            assert_eq!(kept_size(&store).await, 0);
+            assert_eq!(stored_parts(&store).await, 0);
+        });
+    }
+
+    async fn kept_size(store: &BrokerStore) -> usize {
+        let bytes: i64 = store
+            .store
+            .read(|tx| tx.query_row("SELECT bytes FROM entity_sizes", [], |row| row.get(0)))
+            .await
+            .expect("store")
+            .expect("size");
+        usize::try_from(bytes).expect("fits")
     }
 
     #[test]
