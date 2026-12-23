@@ -6,11 +6,17 @@ All notable changes to Azbus will be documented in this file.
 
 ## [0.1.5] - Unreleased
 
+### What may break
+
+- **Azbus stops if it can't open the file for `--log-file`,** and says why. It used to run without a log.
+- **Rust code** that used `TlsListener`, `TlsConnection` or `accept_amqp_tls` from `azbus::tls` must use `azuniverse_runtime::TlsListener` instead.
+
+### Fixes
+
 - **The Python SDK works from version 7.14.0.** Azbus used to work only with 7.15.0; 7.14.0 to 7.14.3 failed to connect.
 - **A client that connects over TLS and sends nothing no longer holds up others.** HTTPS and WebSocket clients could wait up to 10 seconds.
 - **JavaScript clients can hold more than 2,048 unsettled messages.** Azbus now pauses when a client's session window is full and continues when it opens again, also in the middle of a large message. The connection used to end with an error ([#39](https://github.com/monk-eee/azbus/issues/39)).
 - **Azbus keeps answering when nothing reads its log.** A script that started Azbus with a pipe for standard error and never read it could stop it for good. Log lines that nobody takes are now dropped and counted.
-- **Azbus stops if it can't open the file for `--log-file`,** and says why. It used to run without a log.
 - Uses azuniverse 0.3.6.
 
 ## [0.1.4] - 2026-12-23
