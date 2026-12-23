@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "azbus"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "axum",
  "azbus-amqp",
@@ -363,13 +363,13 @@ dependencies = [
 
 [[package]]
 name = "azbus-amqp"
-version = "0.1.5"
+version = "0.2.0"
 
 [[package]]
 name = "azuniverse-bench"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d206d12b3079b4ad61134ad6cfaa01bb6ea5cc662af0dda81cce28681f181b83"
+checksum = "41815ba4ce941836de9502abcf047039c986b4359fd6c17a0695afa933cf3c69"
 dependencies = [
  "serde",
  "serde_json",
@@ -379,18 +379,18 @@ dependencies = [
 
 [[package]]
 name = "azuniverse-clock"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53c01c4edcd174a7da39a41ea5770a02f093a73e51b8d01efab305eee7c79b45"
+checksum = "7c2f8b1cc6d9ff2928a67c02cc2e84531fd272a837fb69c78b4c785488ea9fc1"
 dependencies = [
  "tick",
 ]
 
 [[package]]
 name = "azuniverse-events"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e4b4558aa5dec6a567afa13b94d72aaeddee26285846acdb0ff65f143548b06"
+checksum = "2857818f7d324e4b2cc24674e4cd681c3ef98293f013ea7e4fb020885e99f13e"
 dependencies = [
  "anyspawn",
  "azuniverse-clock",
@@ -407,18 +407,18 @@ dependencies = [
 
 [[package]]
 name = "azuniverse-faults"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "424eb56a42496b98d101169fcdf4a380a6f309b508750ab4d3f4583b1131dd36"
+checksum = "8029993428c751c9d75b989a4dde6958448e3c96dc33c4489781e36c39d4dfc5"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "azuniverse-http"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31139e8e4c0be435d678c5fc2b27a3c027cf76b55d886788e76d08dfb74dfa4a"
+checksum = "120e9418b5175af291d8530e173dd12de484c2644af2d4d2ed11d25fde82c43f"
 dependencies = [
  "anyspawn",
  "bytesbuf",
@@ -445,9 +445,9 @@ dependencies = [
 
 [[package]]
 name = "azuniverse-identity"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3792fcc4c524cc74db2493922206346365297765c3bb2078351d236c2cec6eaf"
+checksum = "768195c0e63d1e5ce8d093eb17228e665dfd6a7afc203e0b901087c0ea9f412d"
 dependencies = [
  "axum",
  "azuniverse-clock",
@@ -461,9 +461,9 @@ dependencies = [
 
 [[package]]
 name = "azuniverse-runtime"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f242fe4722fec28669badad6671b0efbdfb34506913807b82bacddd3aed08b28"
+checksum = "facc36b6d6819bc7c72f9c03a0665c93f48f7c4c36088027a1b34838a7c915c4"
 dependencies = [
  "anyspawn",
  "arty",
@@ -474,6 +474,7 @@ dependencies = [
  "fundle",
  "hyper",
  "hyper-util",
+ "many_cpus",
  "ohno",
  "rallocator",
  "seismograph 0.7.1",
@@ -488,9 +489,9 @@ dependencies = [
 
 [[package]]
 name = "azuniverse-seed"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b817e6fc64449dc7812e4749ac9bc29ad252fb44e494123286a4201ac2c2702d"
+checksum = "0c37f12a4ad3e76126d27d85f9302806ebd2af60d97144b7cc4d57476e5cedc3"
 dependencies = [
  "base64 0.23.1",
  "serde",
@@ -499,9 +500,9 @@ dependencies = [
 
 [[package]]
 name = "azuniverse-store"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60e5307b3f5da5d7514bfadccda64c39ac1b21e9b2fb2990f9aa796e0f87ea0c"
+checksum = "32923ee19a77042f4cadb5f7b48a20ce835cb612fbc11f55b72779f0999ed134"
 dependencies = [
  "anyspawn",
  "rusqlite",
@@ -510,9 +511,9 @@ dependencies = [
 
 [[package]]
 name = "azuniverse-tls"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd06dca8f7d240ccdb14f63549f941f1d5b93e38bfa57f7360256e9497dcff08"
+checksum = "a339b7b08c72954dadeae4cc7111b68658c45851a1a69685cba91541bdafba1a"
 dependencies = [
  "base64 0.23.1",
  "p12-keystore",

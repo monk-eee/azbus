@@ -20,11 +20,9 @@ pub(crate) fn check_queue_quota_and_touch_tx(
     now_ms: i64,
 ) -> Result<(), ServiceBusError> {
     let max_mb: Option<i64> = tx
-        .query_row(
-            "SELECT max_size_mb FROM queues WHERE name = ?1",
-            params![queue_name],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT max_size_mb FROM queues WHERE name = ?1")
+        .map_err(sql_err)?
+        .query_row(params![queue_name], |r| r.get(0))
         .optional()
         .map_err(sql_err)?;
     let Some(max_mb) = max_mb else {
@@ -35,11 +33,9 @@ pub(crate) fn check_queue_quota_and_touch_tx(
         .max(1)
         .saturating_mul(BYTES_PER_MIB);
     let current_bytes: i64 = tx
-        .query_row(
-            "SELECT COALESCE(SUM(LENGTH(body)), 0) FROM messages WHERE entity_path = ?1",
-            params![queue_name],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT COALESCE(SUM(bytes), 0) FROM entity_sizes WHERE entity_path = ?1")
+        .map_err(sql_err)?
+        .query_row(params![queue_name], |r| r.get(0))
         .map_err(sql_err)?;
     let current = u64::try_from(current_bytes).unwrap_or(0);
     if current.saturating_add(incoming_bytes) > limit_bytes {
@@ -48,11 +44,10 @@ pub(crate) fn check_queue_quota_and_touch_tx(
             current, incoming_bytes
         )));
     }
-    tx.execute(
-        "UPDATE queues SET accessed_at_ms = ?2 WHERE name = ?1",
-        params![queue_name, now_ms],
-    )
-    .map_err(sql_err)?;
+    tx.prepare_cached("UPDATE queues SET accessed_at_ms = ?2 WHERE name = ?1")
+        .map_err(sql_err)?
+        .execute(params![queue_name, now_ms])
+        .map_err(sql_err)?;
     Ok(())
 }
 
@@ -69,11 +64,9 @@ pub(crate) fn check_topic_quota_and_touch_tx(
     now_ms: i64,
 ) -> Result<(), ServiceBusError> {
     let max_mb: Option<i64> = tx
-        .query_row(
-            "SELECT max_size_mb FROM topics WHERE name = ?1",
-            params![topic_name],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT max_size_mb FROM topics WHERE name = ?1")
+        .map_err(sql_err)?
+        .query_row(params![topic_name], |r| r.get(0))
         .optional()
         .map_err(sql_err)?;
     let Some(max_mb) = max_mb else {
@@ -84,14 +77,14 @@ pub(crate) fn check_topic_quota_and_touch_tx(
         .max(1)
         .saturating_mul(BYTES_PER_MIB);
     let current_bytes: i64 = tx
-        .query_row(
-            "SELECT COALESCE(SUM(LENGTH(m.body)), 0)
-             FROM messages m
-             JOIN subscriptions s ON s.entity_path = m.entity_path
+        .prepare_cached(
+            "SELECT COALESCE(SUM(e.bytes), 0)
+             FROM entity_sizes e
+             JOIN subscriptions s ON s.entity_path = e.entity_path
              WHERE s.topic = ?1",
-            params![topic_name],
-            |r| r.get(0),
         )
+        .map_err(sql_err)?
+        .query_row(params![topic_name], |r| r.get(0))
         .map_err(sql_err)?;
     let current = u64::try_from(current_bytes).unwrap_or(0);
     if current.saturating_add(incoming_bytes) > limit_bytes {
@@ -100,11 +93,10 @@ pub(crate) fn check_topic_quota_and_touch_tx(
             current, incoming_bytes
         )));
     }
-    tx.execute(
-        "UPDATE topics SET accessed_at_ms = ?2 WHERE name = ?1",
-        params![topic_name, now_ms],
-    )
-    .map_err(sql_err)?;
+    tx.prepare_cached("UPDATE topics SET accessed_at_ms = ?2 WHERE name = ?1")
+        .map_err(sql_err)?
+        .execute(params![topic_name, now_ms])
+        .map_err(sql_err)?;
     Ok(())
 }
 
@@ -115,17 +107,15 @@ pub(crate) fn touch_entity_accessed_tx(
     now_ms: i64,
 ) -> Result<(), ServiceBusError> {
     if entity_path.contains("/subscriptions/") {
-        tx.execute(
-            "UPDATE subscriptions SET accessed_at_ms = ?2 WHERE entity_path = ?1",
-            params![entity_path, now_ms],
-        )
-        .map_err(sql_err)?;
+        tx.prepare_cached("UPDATE subscriptions SET accessed_at_ms = ?2 WHERE entity_path = ?1")
+            .map_err(sql_err)?
+            .execute(params![entity_path, now_ms])
+            .map_err(sql_err)?;
     } else {
-        tx.execute(
-            "UPDATE queues SET accessed_at_ms = ?2 WHERE name = ?1",
-            params![entity_path, now_ms],
-        )
-        .map_err(sql_err)?;
+        tx.prepare_cached("UPDATE queues SET accessed_at_ms = ?2 WHERE name = ?1")
+            .map_err(sql_err)?
+            .execute(params![entity_path, now_ms])
+            .map_err(sql_err)?;
     }
     Ok(())
 }

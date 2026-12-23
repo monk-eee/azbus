@@ -31,7 +31,8 @@ use tokio::sync::Notify;
 const DEFAULT_CASES: u64 = 60;
 const STALL: Duration = Duration::from_secs(10);
 const QUEUES: [&str; 3] = ["q0", "q1", "q2"];
-const MESSAGE_LIMIT: usize = 256 * 1024;
+/// Above 256 KB, a message is stored in the background and its body in parts.
+const MESSAGE_LIMIT: usize = 1536 * 1024;
 
 /// What a case has done so far, to tell a slow one from a stuck one.
 #[derive(Default)]
@@ -148,6 +149,7 @@ impl Random {
             0..=4 => self.range(0, 2000),
             5 | 6 => (frame_size * self.range(1, 3) + self.range(0, 80)).saturating_sub(60),
             7 => 65_536 + self.range(0, 80) - 60,
+            8 if self.chance(30) => self.range(0, MESSAGE_LIMIT),
             _ => self.range(0, 200_000),
         }
         .min(MESSAGE_LIMIT - 200)
@@ -730,7 +732,8 @@ async fn read_delivery(
 
 async fn run_case(seed: u64, store: BrokerStore, progress: Arc<Progress>) {
     let mut random = Random(seed);
-    let broker = BrokerState::new(store.clone(), "random-framing");
+    let broker =
+        BrokerState::new(store.clone(), "random-framing").with_max_message_size(MESSAGE_LIMIT);
     let senders: Vec<_> = (0..random.range(1, 3))
         .map(|connection| {
             let random = Random(random.next());

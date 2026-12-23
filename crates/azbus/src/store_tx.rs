@@ -53,12 +53,31 @@ impl BrokerStore {
     /// # Errors
     ///
     /// Returns the first [`ServiceBusError`] that caused rollback.
-    pub async fn commit_transaction(&self, ops: Vec<StagedTxOp>) -> Result<(), ServiceBusError> {
+    pub async fn commit_transaction(
+        &self,
+        mut ops: Vec<StagedTxOp>,
+    ) -> Result<(), ServiceBusError> {
         if ops.is_empty() {
             return Ok(());
         }
+        let mut bodies = Vec::new();
+        for op in &mut ops {
+            let (StagedTxOp::EnqueueQueue { messages, .. }
+            | StagedTxOp::PublishTopic { messages, .. }) = op
+            else {
+                continue;
+            };
+            match self.store_large_bodies(messages).await {
+                Ok(stored) => bodies.extend(stored),
+                Err(error) => {
+                    self.drop_unused_bodies(bodies).await;
+                    return Err(error);
+                }
+            }
+        }
         let now_ms = self.clock.now_millis();
-        self.store
+        let committed = self
+            .store
             .write(move |tx| -> Result<(), ServiceBusError> {
                 for op in ops {
                     apply_staged_op(tx, op, now_ms)?;
@@ -66,7 +85,10 @@ impl BrokerStore {
                 Ok(())
             })
             .await
-            .map_err(store_err)?
+            .map_err(store_err)
+            .flatten();
+        self.drop_unused_bodies(bodies).await;
+        committed
     }
 }
 

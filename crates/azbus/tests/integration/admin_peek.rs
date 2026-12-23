@@ -81,6 +81,7 @@ fn test_options(initial_queues: Vec<EntityName>) -> ServerOptions {
         events_endpoint: None,
         host_admin_url: None,
         shutdown_on_stdin_eof: false,
+        max_message_size: azbus::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE,
     }
 }
 

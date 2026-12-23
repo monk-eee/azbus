@@ -1,20 +1,27 @@
 //! AMQP 1.0 message transfer, settlement, and credit-driven delivery handlers.
 
 use crate::amqp_conn::{
-    BrokerState, ConnIo, INITIAL_RECEIVER_CREDIT, LinkKind, LinkState, MAX_MESSAGE_SIZE, Outgoing,
-    PendingTransfer, SESSION_WINDOW, SessionState, UnsettledDelivery, write_frame,
+    BrokerState, ConnIo, INITIAL_RECEIVER_CREDIT, LinkKind, LinkState, Outgoing, PendingTransfer,
+    SESSION_WINDOW, SessionState, UnsettledDelivery, write_frame,
 };
 use crate::amqp_convert::{amqp_to_new_message, broker_to_amqp_message};
 use crate::auth::GrantedAccess;
 use crate::management::handle_management_request;
+use crate::store_bodies::{MAX_BATCH_BYTES, MAX_INLINE_BODY};
 use crate::store_tx::StagedTxOp;
-use crate::wire::{ReceiveMode, ServiceBusError};
+use crate::wire::{EntityName, ServiceBusError};
 use azbus_amqp::{
     AmqpError, AmqpMessage, CbsRequest, DeliveryState, Detach, Disposition, ErrorCondition, Frame,
     MessageBody, Performative, Role, TransactionCommand, Transfer, Value,
 };
+use azuniverse_runtime::exec;
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use tokio::io::AsyncWrite;
+use tracing::warn;
+
+/// Enough to keep small messages fast. A large one lets others go in between.
+const FRAMES_PER_TURN: usize = 32;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_transfer<S: AsyncWrite + Unpin>(
@@ -25,6 +32,7 @@ pub(crate) async fn handle_transfer<S: AsyncWrite + Unpin>(
     transactions: &mut BTreeMap<Vec<u8>, Vec<StagedTxOp>>,
     next_txn_seq: &mut u64,
     conn_granted: &mut GrantedAccess,
+    storing: &mut Option<Storing>,
 ) -> Result<(), AmqpError> {
     session.next_incoming_id = session.next_incoming_id.wrapping_add(1);
     session.unannounced_frames += 1;
@@ -64,7 +72,7 @@ pub(crate) async fn handle_transfer<S: AsyncWrite + Unpin>(
         ));
     }
     completed.size += tx.payload.len();
-    if completed.size > MAX_MESSAGE_SIZE {
+    if completed.size > broker.max_message_size {
         // Skip the rest, but wait for the end of the message before answering.
         completed.payload = Vec::new();
     } else {
@@ -76,15 +84,16 @@ pub(crate) async fn handle_transfer<S: AsyncWrite + Unpin>(
     }
     let replenish_flow = use_credit(link);
     let link_kind = link.kind.clone();
+    let to_topic = matches!(link_kind, LinkKind::TopicInbound { .. });
 
-    if completed.size > MAX_MESSAGE_SIZE {
+    if completed.size > broker.max_message_size {
         // The condition and text that Azure Service Bus uses, which the SDKs recognize.
         let error = ErrorCondition::new(
             "amqp:link:message-size-exceeded",
             format!(
                 "The received message (delivery-id:{}, size:{} bytes) exceeds the limit \
-                 ({MAX_MESSAGE_SIZE} bytes) currently allowed on the link.",
-                completed.delivery_id, completed.size
+                 ({} bytes) currently allowed on the link.",
+                completed.delivery_id, completed.size, broker.max_message_size
             ),
         );
         if completed.settled {
@@ -225,87 +234,66 @@ pub(crate) async fn handle_transfer<S: AsyncWrite + Unpin>(
             }
             DeliveryState::Accepted
         }
-        LinkKind::QueueInbound { queue } => {
-            if let Some(rejected) = check_amqp_send_fault(broker, queue.as_str()).await? {
+        LinkKind::QueueInbound { queue: entity } | LinkKind::TopicInbound { topic: entity } => {
+            if let Some(rejected) = check_amqp_send_fault(broker, entity.as_str()).await? {
                 rejected
             } else {
                 let messages = AmqpMessage::decode_transfer_payload(
                     completed.message_format,
-                    &completed.payload,
+                    std::mem::take(&mut completed.payload),
                 )?;
-                let domain_msgs: Vec<_> = messages.iter().map(amqp_to_new_message).collect();
+                let messages: Vec<_> = messages.into_iter().map(amqp_to_new_message).collect();
+                let store = broker.store.clone();
                 if let Some(txn_id) = tx_id {
-                    if let Some(staged) = transactions.get_mut(&txn_id) {
-                        staged.push(StagedTxOp::EnqueueQueue {
-                            queue,
-                            messages: domain_msgs,
-                        });
-                        DeliveryState::Transactional {
-                            txn_id,
-                            outcome: Some(Box::new(DeliveryState::Accepted)),
+                    match transactions.get_mut(&txn_id) {
+                        Some(staged) => {
+                            let queue = entity;
+                            staged.push(match to_topic {
+                                true => StagedTxOp::PublishTopic {
+                                    topic: queue,
+                                    messages,
+                                },
+                                false => StagedTxOp::EnqueueQueue { queue, messages },
+                            });
+                            DeliveryState::Transactional {
+                                txn_id,
+                                outcome: Some(Box::new(DeliveryState::Accepted)),
+                            }
                         }
-                    } else {
-                        DeliveryState::Rejected {
+                        None => DeliveryState::Rejected {
                             error: Some(ErrorCondition::new(
                                 "amqp:transaction:unknown-id",
                                 "unknown transaction id",
                             )),
-                        }
-                    }
-                } else {
-                    match broker.store.enqueue(queue.clone(), domain_msgs).await {
-                        Ok(_) => {
-                            broker.notify_enqueued(&queue);
-                            DeliveryState::Accepted
-                        }
-                        Err(err) => DeliveryState::Rejected {
-                            error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
                         },
                     }
-                }
-            }
-        }
-        LinkKind::TopicInbound { topic } => {
-            if let Some(rejected) = check_amqp_send_fault(broker, topic.as_str()).await? {
-                rejected
-            } else {
-                let messages = AmqpMessage::decode_transfer_payload(
-                    completed.message_format,
-                    &completed.payload,
-                )?;
-                let domain_msgs: Vec<_> = messages.iter().map(amqp_to_new_message).collect();
-                if let Some(txn_id) = tx_id {
-                    if let Some(staged) = transactions.get_mut(&txn_id) {
-                        staged.push(StagedTxOp::PublishTopic {
-                            topic,
-                            messages: domain_msgs,
+                } else {
+                    let target = entity.clone();
+                    let send = async move {
+                        match to_topic {
+                            true => store.publish_to_topic(target, messages).await,
+                            false => store.enqueue(target, messages).await,
+                        }
+                        .map(drop)
+                    };
+                    if completed.size > MAX_INLINE_BODY {
+                        // Takes a while. The rest of the connection goes on in the meantime.
+                        let task = exec::spawn(send);
+                        *storing = Some(Storing {
+                            channel: session.local_channel,
+                            remote_handle: tx.handle,
+                            local_handle,
+                            replenish_flow,
+                            completed,
+                            entity,
+                            task: Box::pin(async move {
+                                let failed = |_| ServiceBusError::Storage("send failed".into());
+                                task.await.map_err(failed).flatten()
+                            }),
                         });
-                        DeliveryState::Transactional {
-                            txn_id,
-                            outcome: Some(Box::new(DeliveryState::Accepted)),
-                        }
-                    } else {
-                        DeliveryState::Rejected {
-                            error: Some(ErrorCondition::new(
-                                "amqp:transaction:unknown-id",
-                                "unknown transaction id",
-                            )),
-                        }
+                        return Ok(());
                     }
-                } else {
-                    match broker
-                        .store
-                        .publish_to_topic(topic.clone(), domain_msgs)
-                        .await
-                    {
-                        Ok(_) => {
-                            broker.notify_enqueued(&topic);
-                            DeliveryState::Accepted
-                        }
-                        Err(err) => DeliveryState::Rejected {
-                            error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
-                        },
-                    }
+                    send_outcome(broker, &entity, send.await)
                 }
             }
         }
@@ -328,6 +316,90 @@ pub(crate) async fn handle_transfer<S: AsyncWrite + Unpin>(
         replenish_flow,
     )
     .await
+}
+
+fn send_outcome(
+    broker: &BrokerState,
+    entity: &EntityName,
+    result: Result<(), ServiceBusError>,
+) -> DeliveryState {
+    match result {
+        Ok(()) => {
+            broker.notify_enqueued(entity);
+            DeliveryState::Accepted
+        }
+        Err(err) => DeliveryState::Rejected {
+            error: Some(ErrorCondition::new(err.amqp_condition(), err.to_string())),
+        },
+    }
+}
+
+/// A large message on its way into the store. A connection stores one at a time.
+pub(crate) struct Storing {
+    channel: u16,
+    remote_handle: u32,
+    local_handle: u32,
+    replenish_flow: Option<(u32, u32)>,
+    completed: PendingTransfer,
+    entity: EntityName,
+    /// Goes on even if the connection ends.
+    task: Pin<Box<dyn Future<Output = Result<(), ServiceBusError>> + Send>>,
+}
+
+impl Storing {
+    /// Waits for the current one, or for good if there is none. Safe to cancel.
+    pub(crate) async fn result(current: &mut Option<Self>) -> Result<(), ServiceBusError> {
+        match current {
+            Some(storing) => storing.task.as_mut().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Whether `next` has to wait: messages of one link are stored in order, and answered
+    /// before their link ends.
+    pub(crate) fn must_finish_before(
+        &self,
+        channel: u16,
+        next: &Performative,
+        session: Option<&SessionState>,
+    ) -> bool {
+        let same_link = |handle| channel == self.channel && handle == self.remote_handle;
+        match next {
+            Performative::Transfer(tx) => {
+                let earlier = session
+                    .and_then(|session| session.links_by_remote.get(&tx.handle)?.pending.as_ref())
+                    .map_or(0, |pending| pending.size);
+                let large = earlier + tx.payload.len() > MAX_INLINE_BODY;
+                same_link(tx.handle) || (large && !tx.more)
+            }
+            Performative::Detach(detach) => same_link(detach.handle),
+            Performative::End { .. } => channel == self.channel,
+            Performative::Close { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) async fn finish<S: AsyncWrite + Unpin>(
+        self,
+        stream: &mut ConnIo<S>,
+        broker: &BrokerState,
+        sessions: &mut BTreeMap<u16, SessionState>,
+        result: Result<(), ServiceBusError>,
+    ) -> Result<(), AmqpError> {
+        let outcome = send_outcome(broker, &self.entity, result);
+        let Some(session) = sessions.get_mut(&self.channel) else {
+            return Ok(());
+        };
+        send_transfer_reply(
+            stream,
+            session,
+            &self.completed,
+            outcome,
+            self.local_handle,
+            self.replenish_flow,
+        )
+        .await
+    }
 }
 
 async fn check_amqp_send_fault(
@@ -578,48 +650,70 @@ fn extract_dlq_reason(error: Option<&ErrorCondition>) -> (String, String) {
     (reason, description)
 }
 
-/// Sends what waits while the client's window allows, each delivery in as many frames as the
-/// client's maximum frame size requires. The rest stays until the client's next flow.
+/// Sends up to [`FRAMES_PER_TURN`] frames of what waits on one link while the client's window
+/// allows, each delivery in as many frames as the client's maximum frame size requires.
 async fn send_outgoing<S: AsyncWrite + Unpin>(
     stream: &mut ConnIo<S>,
     session: &mut SessionState,
+    remote_handle: u32,
 ) -> Result<(), AmqpError> {
-    while let Some(next) = session.outgoing.front_mut() {
+    let Some(link) = session.links_by_remote.get_mut(&remote_handle) else {
+        return Ok(());
+    };
+    let mut frames = 0;
+    while let Some(next) = link.outgoing.front_mut() {
         let (performative, finished) = match next {
             Outgoing::Flow(flow) => {
-                // It may have waited behind deliveries.
+                // It waited behind deliveries.
                 flow.next_outgoing_id = session.next_outgoing_id;
                 flow.next_incoming_id = Some(session.next_incoming_id);
                 (Performative::Flow(flow.clone()), true)
             }
-            Outgoing::Delivery(..) if session.client_window == 0 => return Ok(()),
-            Outgoing::Delivery(delivery, sent) => {
+            Outgoing::Delivery { .. }
+                if session.client_window == 0 || frames == FRAMES_PER_TURN =>
+            {
+                return Ok(());
+            }
+            Outgoing::Delivery {
+                transfer,
+                sent,
+                lock,
+            } => {
+                if *sent == 0 {
+                    // Clients expect the ids of a session in order, so number them only now.
+                    let id = session.next_delivery_id;
+                    session.next_delivery_id = id.wrapping_add(1);
+                    transfer.delivery_id = Some(id);
+                    if let Some(lock) = lock.take() {
+                        session.unsettled.insert(id, lock);
+                    }
+                } else {
+                    // Only the first frame has to name the delivery's tag.
+                    transfer.delivery_tag = None;
+                }
                 let mut part = Transfer {
                     payload: Vec::new(),
-                    delivery_tag: delivery.delivery_tag.clone(),
-                    state: delivery.state.clone(),
-                    ..*delivery
+                    delivery_tag: transfer.delivery_tag.clone(),
+                    state: transfer.state.clone(),
+                    ..*transfer
                 };
-                if *sent > 0 {
-                    // Only the first frame has to name the delivery's tag.
-                    part.delivery_tag = None;
-                }
                 let header = 8 + Performative::Transfer(part.clone()).encode().len();
                 let room = (stream.peer_max_frame_size as usize)
                     .saturating_sub(header)
                     .max(1);
-                let end = delivery.payload.len().min(*sent + room);
-                part.payload = delivery.payload[*sent..end].to_vec();
-                part.more = end < delivery.payload.len();
+                let end = transfer.payload.len().min(*sent + room);
+                part.payload = transfer.payload[*sent..end].to_vec();
+                part.more = end < transfer.payload.len();
                 *sent = end;
                 session.client_window -= 1;
                 session.next_outgoing_id = session.next_outgoing_id.wrapping_add(1);
+                frames += 1;
                 let finished = !part.more;
                 (Performative::Transfer(part), finished)
             }
         };
         if finished {
-            session.outgoing.pop_front();
+            link.outgoing.pop_front();
         }
         let frame = Frame::amqp(session.local_channel, performative.encode());
         write_frame(stream, &frame).await?;
@@ -627,167 +721,133 @@ async fn send_outgoing<S: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// How many messages to take from the store. Even large ones should fit in the client's
-/// window, so that messages aren't locked or deleted long before the client can get them.
-fn receive_limit(credit: u32, client_window: u32, peer_max_frame_size: u32) -> usize {
-    let frames = (MAX_MESSAGE_SIZE as u32).div_ceil(peer_max_frame_size) + 1;
-    match client_window {
-        0 => 0,
-        window => credit.min(32).min((window / frames).max(1)) as usize,
-    }
-}
-
+/// Sends ready deliveries, a turn for each link. Returns whether more could be sent at once, so
+/// that the connection can read in between.
 pub(crate) async fn pump_deliveries<S: AsyncWrite + Unpin>(
     stream: &mut ConnIo<S>,
     broker: &BrokerState,
     sessions: &mut BTreeMap<u16, SessionState>,
     next_tag: &mut u64,
-) -> Result<(), AmqpError> {
+) -> Result<bool, AmqpError> {
+    let mut any_more = false;
     for session in sessions.values_mut() {
-        send_outgoing(stream, session).await?;
+        let mut more = false;
         let mut remote_handles: Vec<u32> = session.links_by_remote.keys().copied().collect();
         let next = remote_handles.partition_point(|handle| *handle <= session.last_served);
         remote_handles.rotate_left(next);
         for remote_handle in remote_handles {
             // A link that can't send yet keeps its turn.
-            if !session.outgoing.is_empty() || session.client_window == 0 {
+            if session.client_window == 0 {
                 break;
             }
             session.last_served = remote_handle;
-            // 1. Flush queued `$cbs` or `$management` responses whenever credit > 0.
-            let reply_payloads: Vec<(u32, Vec<u8>)> = {
-                let mut out = Vec::new();
-                if let Some(link) = session.links_by_remote.get_mut(&remote_handle)
-                    && let LinkKind::CbsOutbound { queued, .. }
-                    | LinkKind::ManagementOutbound { queued, .. } = &mut link.kind
-                {
-                    while link.credit > 0 {
-                        let Some(payload) = queued.pop_front() else {
-                            break;
-                        };
-                        link.credit = link.credit.saturating_sub(1);
-                        link.delivery_count = link.delivery_count.wrapping_add(1);
-                        out.push((link.local_handle, payload));
-                    }
-                }
-                out
-            };
-            for (local_handle, payload) in reply_payloads {
-                let delivery_id = session.next_delivery_id;
-                session.next_delivery_id = session.next_delivery_id.wrapping_add(1);
-                let tag = next_tag.to_be_bytes().to_vec();
-                *next_tag = next_tag.wrapping_add(1);
-                let tx = Transfer {
-                    handle: local_handle,
-                    delivery_id: Some(delivery_id),
-                    delivery_tag: Some(tag),
-                    message_format: 0,
-                    settled: true,
-                    more: false,
-                    state: None,
-                    aborted: false,
-                    payload,
-                };
-                session.outgoing.push_back(Outgoing::Delivery(tx, 0));
+            let window_bytes = (session.client_window as usize)
+                .saturating_mul(stream.peer_max_frame_size as usize);
+            if let Some(link) = session.links_by_remote.get_mut(&remote_handle)
+                && link.outgoing.is_empty()
+            {
+                let count = link.credit.min(32).min(session.client_window) as usize;
+                take_messages(broker, link, next_tag, count, window_bytes).await;
+                // There may be more than one batch. Nothing else would ask for the next one.
+                more |= !link.outgoing.is_empty() && link.credit > 0;
             }
-            send_outgoing(stream, session).await?;
-
-            // 2. Deliver ready queue messages for QueueOutbound links with credit > 0.
-            let client_window = match session.outgoing.is_empty() {
-                true => session.client_window,
-                false => 0,
-            };
-            let peer_max_frame_size = stream.peer_max_frame_size;
-            let queue_pull = session
-                .links_by_remote
-                .get(&remote_handle)
-                .and_then(|link| {
-                    let limit = receive_limit(link.credit, client_window, peer_max_frame_size);
-                    if limit == 0 {
-                        return None;
-                    }
-                    if let LinkKind::QueueOutbound {
-                        queue,
-                        sub_queue,
-                        mode,
-                        session_id,
-                        ..
-                    } = &link.kind
-                    {
-                        Some((
-                            link.local_handle,
-                            queue.clone(),
-                            *sub_queue,
-                            *mode,
-                            session_id.clone(),
-                            limit,
-                        ))
-                    } else {
-                        None
-                    }
-                });
-
-            if let Some((local_handle, queue, sub_queue, mode, session_id, limit)) = queue_pull {
-                let recv_res = match session_id {
-                    Some(sid) => {
-                        broker
-                            .store
-                            .receive_for_session(queue.clone(), sub_queue, sid, mode, limit)
-                            .await
-                    }
-                    None => {
-                        broker
-                            .store
-                            .receive(queue.clone(), sub_queue, mode, limit)
-                            .await
-                    }
-                };
-                if let Ok(messages) = recv_res {
-                    for msg in messages {
-                        let delivery_id = session.next_delivery_id;
-                        session.next_delivery_id = session.next_delivery_id.wrapping_add(1);
-                        if let Some(link) = session.links_by_remote.get_mut(&remote_handle) {
-                            link.credit = link.credit.saturating_sub(1);
-                            link.delivery_count = link.delivery_count.wrapping_add(1);
-                        }
-                        let (delivery_tag, settled) = match (mode, msg.lock_token) {
-                            (ReceiveMode::PeekLock, Some(token)) => {
-                                session.unsettled.insert(
-                                    delivery_id,
-                                    UnsettledDelivery {
-                                        queue: queue.clone(),
-                                        sub_queue,
-                                        lock_token: token,
-                                    },
-                                );
-                                (token.as_bytes().to_vec(), false)
-                            }
-                            _ => {
-                                let tag = next_tag.to_be_bytes().to_vec();
-                                *next_tag = next_tag.wrapping_add(1);
-                                (tag, true)
-                            }
-                        };
-                        let payload = broker_to_amqp_message(&msg).encode();
-                        let tx = Transfer {
-                            handle: local_handle,
-                            delivery_id: Some(delivery_id),
-                            delivery_tag: Some(delivery_tag),
-                            message_format: 0,
-                            settled,
-                            more: false,
-                            state: None,
-                            aborted: false,
-                            payload,
-                        };
-                        session.outgoing.push_back(Outgoing::Delivery(tx, 0));
-                    }
-                    send_outgoing(stream, session).await?;
-                }
-            }
+            send_outgoing(stream, session, remote_handle).await?;
         }
+        let waiting = |link: &LinkState| !link.outgoing.is_empty();
+        more |= session.links_by_remote.values().any(waiting);
+        any_more |= more && session.client_window > 0;
     }
-    Ok(())
+    Ok(any_more)
+}
+
+/// Queues what is ready for one link: `$cbs` and `$management` replies, or up to `count`
+/// messages of its queue. Even large ones should fit in the client's window of `window_bytes`,
+/// so that messages aren't locked or deleted long before the client can get them.
+async fn take_messages(
+    broker: &BrokerState,
+    link: &mut LinkState,
+    next_tag: &mut u64,
+    count: usize,
+    window_bytes: usize,
+) {
+    if count == 0 {
+        return;
+    }
+    let handle = link.local_handle;
+    let mut tag = || {
+        let tag = next_tag.to_be_bytes().to_vec();
+        *next_tag = next_tag.wrapping_add(1);
+        tag
+    };
+    let delivery = |delivery_tag, payload, lock: Option<UnsettledDelivery>| Outgoing::Delivery {
+        transfer: Transfer {
+            handle,
+            delivery_id: None,
+            delivery_tag: Some(delivery_tag),
+            message_format: 0,
+            settled: lock.is_none(),
+            more: false,
+            state: None,
+            aborted: false,
+            payload,
+        },
+        sent: 0,
+        lock,
+    };
+    let taken: Vec<Outgoing> = match &mut link.kind {
+        LinkKind::CbsOutbound { queued, .. } | LinkKind::ManagementOutbound { queued, .. } => {
+            let replies = queued.drain(..queued.len().min(count));
+            replies.map(|reply| delivery(tag(), reply, None)).collect()
+        }
+        LinkKind::QueueOutbound {
+            queue,
+            sub_queue,
+            mode,
+            session_id,
+            ..
+        } => {
+            let (store, bytes) = (&broker.store, window_bytes.min(MAX_BATCH_BYTES));
+            let (entity, sub_queue, mode) = (queue.clone(), *sub_queue, *mode);
+            let received = match session_id.clone() {
+                Some(id) => {
+                    store
+                        .receive_for_session_up_to(entity, sub_queue, id, mode, count, bytes)
+                        .await
+                }
+                None => {
+                    store
+                        .receive_up_to(entity, sub_queue, mode, count, bytes)
+                        .await
+                }
+            };
+            let received = received.unwrap_or_else(|error| {
+                // A deleted queue has nothing to deliver. Anything else is a fault.
+                if !matches!(error, ServiceBusError::EntityNotFound(_)) {
+                    warn!(%error, entity = queue.as_str(), "could not take messages from the store");
+                }
+                Vec::new()
+            });
+            received
+                .into_iter()
+                .map(|message| {
+                    let lock = message.lock_token.map(|lock_token| UnsettledDelivery {
+                        queue: queue.clone(),
+                        sub_queue,
+                        lock_token,
+                    });
+                    let tag = message
+                        .lock_token
+                        .map_or_else(&mut tag, |token| token.as_bytes().to_vec());
+                    delivery(tag, broker_to_amqp_message(message).into_encoded(), lock)
+                })
+                .collect()
+        }
+        _ => return,
+    };
+    let taken_count = u32::try_from(taken.len()).unwrap_or(u32::MAX);
+    link.credit = link.credit.saturating_sub(taken_count);
+    link.delivery_count = link.delivery_count.wrapping_add(taken_count);
+    link.outgoing.extend(taken);
 }
 
 fn find_cbs_outbound_mut<'a>(

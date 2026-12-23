@@ -10,6 +10,7 @@
 
 use crate::amqp_conn::BrokerState;
 use crate::amqp_convert::{amqp_to_new_message, broker_to_amqp_message};
+use crate::store_bodies::MAX_BATCH_BYTES;
 use crate::wire::{
     CorrelationFilterSpec, EntityName, LockToken, PropertyValue, ReceiveMode, RuleConfig,
     RuleFilterSpec, SequenceNumber, ServiceBusError, SubQueue,
@@ -207,7 +208,13 @@ async fn handle_peek(
 
     match broker
         .store
-        .peek(queue.clone(), sub_queue, SequenceNumber(from_seq), count)
+        .peek_up_to(
+            queue.clone(),
+            sub_queue,
+            SequenceNumber(from_seq),
+            count,
+            MAX_BATCH_BYTES,
+        )
         .await
     {
         Ok(messages) if messages.is_empty() => {
@@ -215,11 +222,11 @@ async fn handle_peek(
         }
         Ok(messages) => {
             let encoded: Vec<Value> = messages
-                .iter()
+                .into_iter()
                 .map(|m| {
                     Value::Map(vec![(
                         Value::String("message".to_owned()),
-                        Value::Binary(broker_to_amqp_message(m).encode()),
+                        Value::Binary(broker_to_amqp_message(m).into_encoded()),
                     )])
                 })
                 .collect();
@@ -290,13 +297,14 @@ async fn handle_receive_by_seq(
     {
         Ok(messages) => {
             let encoded: Vec<Value> = messages
-                .iter()
+                .into_iter()
                 .map(|m| {
+                    let lock_token = m.lock_token;
                     let mut entry = vec![(
                         Value::String("message".to_owned()),
-                        Value::Binary(broker_to_amqp_message(m).encode()),
+                        Value::Binary(broker_to_amqp_message(m).into_encoded()),
                     )];
-                    if let Some(token) = m.lock_token {
+                    if let Some(token) = lock_token {
                         entry.push((
                             Value::String("lock-token".to_owned()),
                             Value::Uuid(*token.as_bytes()),
@@ -359,7 +367,7 @@ async fn handle_schedule(
                 );
             }
         };
-        let mut domain = amqp_to_new_message(&decoded);
+        let mut domain = amqp_to_new_message(decoded);
         if domain.message_id.is_none() {
             domain.message_id = map_str(fields, "message-id").map(str::to_owned);
         }

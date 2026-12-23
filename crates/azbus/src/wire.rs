@@ -477,6 +477,21 @@ pub struct NewMessage {
     pub scheduled_enqueue_ms: Option<i64>,
     pub application_properties: BTreeMap<String, PropertyValue>,
     pub body: Vec<u8>,
+    /// Set by the store once it holds a large `body` itself. Leave it `None`.
+    pub large_body: Option<LargeBody>,
+}
+
+/// A message body that is already in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LargeBody {
+    pub(crate) id: i64,
+    pub(crate) size: usize,
+}
+
+impl NewMessage {
+    pub(crate) fn body_size(&self) -> usize {
+        self.large_body.map_or(self.body.len(), |large| large.size)
+    }
 }
 
 /// Persisted brokered message returned from the store.

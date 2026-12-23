@@ -339,13 +339,15 @@ impl BrokerStore {
     pub async fn publish_to_topic(
         &self,
         topic: EntityName,
-        messages: Vec<NewMessage>,
+        mut messages: Vec<NewMessage>,
     ) -> Result<Vec<SequenceNumber>, ServiceBusError> {
         if messages.is_empty() {
             return Ok(Vec::new());
         }
+        let bodies = self.store_large_bodies(&mut messages).await?;
         let now_ms = self.clock.now_millis();
-        self.store
+        let assigned = self
+            .store
             .write(move |tx| -> Result<Vec<SequenceNumber>, ServiceBusError> {
                 publish_to_topic_tx(
                     tx,
@@ -356,7 +358,10 @@ impl BrokerStore {
                 )
             })
             .await
-            .map_err(store_err)?
+            .map_err(store_err)
+            .flatten();
+        self.drop_unused_bodies(bodies).await;
+        assigned
     }
 }
 
@@ -368,12 +373,14 @@ pub(crate) fn publish_to_topic_tx(
     hops_remaining: u8,
 ) -> Result<Vec<SequenceNumber>, ServiceBusError> {
     let topic_meta: Option<(i64, bool, i64)> = tx
-        .query_row(
+        .prepare_cached(
             "SELECT default_ttl_ms, requires_duplicate_detection, dedup_window_ms
              FROM topics WHERE name = ?1",
-            params![topic],
-            |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
         )
+        .map_err(sql_err)?
+        .query_row(params![topic], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?))
+        })
         .optional()
         .map_err(sql_err)?;
     let Some((topic_default_ttl, requires_dedup, dedup_window_ms)) = topic_meta else {
@@ -382,7 +389,7 @@ pub(crate) fn publish_to_topic_tx(
 
     let incoming_bytes: u64 = messages
         .iter()
-        .map(|m| u64::try_from(m.body.len()).unwrap_or(0))
+        .map(|m| u64::try_from(m.body_size()).unwrap_or(0))
         .fold(0u64, u64::saturating_add);
     crate::store_quotas::check_topic_quota_and_touch_tx(tx, topic, incoming_bytes, now_ms)?;
 
@@ -407,7 +414,7 @@ pub(crate) fn publish_to_topic_tx(
     let messages = filtered_messages;
 
     let mut sub_stmt = tx
-        .prepare(
+        .prepare_cached(
             "SELECT entity_path, name, default_ttl_ms, dead_letter_on_filter_exception,
                     next_sequence_number, forward_to
              FROM subscriptions
@@ -434,7 +441,7 @@ pub(crate) fn publish_to_topic_tx(
     let mut assigned = Vec::new();
     for (entity_path, sub_name, sub_ttl, dlq_on_filter_err, mut next_seq, forward_to) in subs {
         let mut rule_stmt = tx
-            .prepare(
+            .prepare_cached(
                 "SELECT name, filter_json, action_sql
                  FROM rules
                  WHERE topic = ?1 AND subscription = ?2
@@ -533,10 +540,11 @@ pub(crate) fn publish_to_topic_tx(
             }
         }
 
-        tx.execute(
+        tx.prepare_cached(
             "UPDATE subscriptions SET next_sequence_number = ?1 WHERE entity_path = ?2",
-            params![next_seq, entity_path],
         )
+        .map_err(sql_err)?
+        .execute(params![next_seq, entity_path])
         .map_err(sql_err)?;
     }
 

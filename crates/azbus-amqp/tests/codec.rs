@@ -159,7 +159,7 @@ fn unpacks_service_bus_batch_messages_and_cbs_exchange() {
     };
 
     let unpacked =
-        AmqpMessage::decode_transfer_payload(SERVICE_BUS_BATCH_MESSAGE_FORMAT, &batch.encode())
+        AmqpMessage::decode_transfer_payload(SERVICE_BUS_BATCH_MESSAGE_FORMAT, batch.encode())
             .expect("unpack batch");
     assert_eq!(unpacked.len(), 2);
     assert_eq!(unpacked[0].body, MessageBody::Data(vec![b"hello".to_vec()]));

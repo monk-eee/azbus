@@ -1,6 +1,6 @@
 //! Async AMQP 1.0 connection driver running on `arty` workers via `azuniverse-runtime`.
 
-use crate::amqp_delivery::{handle_disposition, handle_transfer, pump_deliveries};
+use crate::amqp_delivery::{Storing, handle_disposition, handle_transfer, pump_deliveries};
 use crate::auth::{AuthContext, GrantedAccess, Operation};
 use crate::cassette::{CassetteRecorder, ConnectionRecorder, FrameDir};
 use crate::events::EventEmitter;
@@ -25,7 +25,7 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_MAX_FRAME_SIZE: u32 = 262_144;
 /// The Azure Service Bus Standard limit for one message or batch, including properties.
-pub(crate) const MAX_MESSAGE_SIZE: usize = 256 * 1024;
+pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 256 * 1024;
 pub(crate) const INITIAL_RECEIVER_CREDIT: u32 = 1000;
 /// Transfer frames a client may send on one session before it must wait for a flow.
 pub(crate) const SESSION_WINDOW: u32 = 2048;
@@ -42,6 +42,8 @@ pub struct BrokerState {
     pub auth: Option<AuthContext>,
     pub events: Option<EventEmitter>,
     pub faults: Option<Arc<azuniverse_faults::Faults>>,
+    /// The largest message or batch that a client may send over AMQP, in bytes.
+    pub max_message_size: usize,
 }
 
 impl BrokerState {
@@ -54,6 +56,7 @@ impl BrokerState {
             auth: None,
             events: None,
             faults: None,
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
         }
     }
 
@@ -74,6 +77,11 @@ impl BrokerState {
 
     pub fn with_faults(mut self, faults: Arc<azuniverse_faults::Faults>) -> Self {
         self.faults = Some(faults);
+        self
+    }
+
+    pub fn with_max_message_size(mut self, bytes: usize) -> Self {
+        self.max_message_size = bytes;
         self
     }
 
@@ -236,6 +244,9 @@ pub(crate) struct LinkState {
     pub(crate) kind: LinkKind,
     /// A message whose frames have not all arrived. It ends with its link.
     pub(crate) pending: Option<PendingTransfer>,
+    /// What waits to be sent on this link, in order. Azbus takes no more messages from the
+    /// store for it until this is empty.
+    pub(crate) outgoing: VecDeque<Outgoing>,
 }
 
 #[derive(Debug)]
@@ -258,8 +269,13 @@ pub(crate) struct UnsettledDelivery {
 
 #[derive(Debug)]
 pub(crate) enum Outgoing {
-    /// A delivery, and how many bytes of its payload were sent.
-    Delivery(Transfer, usize),
+    Delivery {
+        transfer: Transfer,
+        /// How many bytes of the payload were sent.
+        sent: usize,
+        /// What to settle once the client answers.
+        lock: Option<UnsettledDelivery>,
+    },
     /// A flow that counts the deliveries before it.
     Flow(Flow),
 }
@@ -273,9 +289,6 @@ pub(crate) struct SessionState {
     pub(crate) next_outgoing_id: u32,
     /// Transfer frames the client still takes before Azbus must wait for its next flow.
     pub(crate) client_window: u32,
-    /// What waits for the client's window, in order. Azbus takes no more messages from the
-    /// store until this is empty.
-    pub(crate) outgoing: VecDeque<Outgoing>,
     /// The link that was served last, so that links take turns.
     pub(crate) last_served: u32,
     pub(crate) next_delivery_id: u32,
@@ -308,7 +321,6 @@ impl SessionState {
             local_channel,
             next_incoming_id: client.next_outgoing_id,
             client_window: client.incoming_window,
-            outgoing: VecDeque::new(),
             last_served: 0,
             unannounced_frames: 0,
             next_outgoing_id: FIRST_OUTGOING_ID,
@@ -324,12 +336,6 @@ impl SessionState {
         let seen = flow.next_incoming_id.unwrap_or(FIRST_OUTGOING_ID);
         let on_the_way = self.next_outgoing_id.wrapping_sub(seen);
         self.client_window = flow.incoming_window.saturating_sub(on_the_way);
-    }
-
-    pub(crate) fn has_outgoing_for(&self, local_handle: u32) -> bool {
-        self.outgoing.iter().any(|next| {
-            matches!(next, Outgoing::Delivery(delivery, _) if delivery.handle == local_handle)
-        })
     }
 }
 
@@ -414,6 +420,7 @@ where
     let mut transactions: BTreeMap<Vec<u8>, Vec<StagedTxOp>> = BTreeMap::new();
     let mut next_txn_seq: u64 = 1;
     let mut next_delivery_tag_seq: u64 = 1;
+    let mut storing: Option<Storing> = None;
     let mut conn_granted = if broker.auth.as_ref().is_some_and(AuthContext::is_enforced) {
         GrantedAccess::default()
     } else {
@@ -424,8 +431,8 @@ where
         let notified = broker.notify.notified();
         tokio::pin!(notified);
 
-        // Drain any ready deliveries before waiting on the socket.
-        pump_deliveries(io, broker, &mut sessions, &mut next_delivery_tag_seq).await?;
+        // Send some ready deliveries before looking at the socket again.
+        let more = pump_deliveries(io, broker, &mut sessions, &mut next_delivery_tag_seq).await?;
 
         let has_waiting_receiver = sessions.values().any(|s| {
             s.links_by_remote
@@ -434,17 +441,16 @@ where
         });
 
         let frame_opt = tokio::select! {
-            res = io.read_frame_or_eof(negotiated_max_frame) => res?,
-            () = &mut notified => {
-                pump_deliveries(
-                    io,
-                    broker,
-                    &mut sessions,
-                    &mut next_delivery_tag_seq,
-                )
-                .await?;
+            biased;
+            result = Storing::result(&mut storing) => {
+                if let Some(stored) = storing.take() {
+                    stored.finish(io, broker, &mut sessions, result).await?;
+                }
                 continue;
             }
+            res = io.read_frame_or_eof(negotiated_max_frame) => res?,
+            () = std::future::ready(()), if more => continue,
+            () = &mut notified => continue,
             () = tokio::time::sleep(Duration::from_millis(250)), if has_waiting_receiver => {
                 // Re-check due scheduled messages and expired locks for waiting receivers.
                 continue;
@@ -459,6 +465,14 @@ where
             continue;
         }
         let perf = Performative::decode(&frame.body)?;
+        if storing.as_ref().is_some_and(|current| {
+            current.must_finish_before(frame.channel, &perf, sessions.get(&frame.channel))
+        }) {
+            let result = Storing::result(&mut storing).await;
+            if let Some(stored) = storing.take() {
+                stored.finish(io, broker, &mut sessions, result).await?;
+            }
+        }
         match perf {
             Performative::Open(client_open) => {
                 negotiated_max_frame = client_open
@@ -517,6 +531,7 @@ where
                         &mut transactions,
                         &mut next_txn_seq,
                         &mut conn_granted,
+                        &mut storing,
                     )
                     .await?;
                 }
@@ -530,10 +545,6 @@ where
                 if let Some(session) = sessions.get_mut(&frame.channel)
                     && let Some(link) = session.links_by_remote.remove(&detach.handle)
                 {
-                    session.outgoing.retain(|next| match next {
-                        Outgoing::Delivery(delivery, _) => delivery.handle != link.local_handle,
-                        Outgoing::Flow(flow) => flow.handle != Some(link.local_handle),
-                    });
                     if let LinkKind::QueueOutbound {
                         queue,
                         session_id: Some(sid),
@@ -764,7 +775,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                 } else {
                     None
                 },
-                max_message_size: Some(MAX_MESSAGE_SIZE as u64),
+                max_message_size: Some(broker.max_message_size as u64),
                 properties: client_attach.properties.clone(),
             });
             write_frame(stream, &Frame::amqp(session.local_channel, reply.encode())).await?;
@@ -784,6 +795,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                     credit,
                     kind,
                     pending: None,
+                    outgoing: VecDeque::new(),
                 },
             );
 
@@ -877,8 +889,11 @@ async fn handle_flow<S: AsyncWrite + Unpin>(
         reply.available = Some(0);
         reply.drain = true;
     }
-    if link.is_some_and(|(handle, _, _)| session.has_outgoing_for(handle)) {
-        session.outgoing.push_back(Outgoing::Flow(reply));
+    if let Some(remote_handle) = flow.handle
+        && let Some(link) = session.links_by_remote.get_mut(&remote_handle)
+        && !link.outgoing.is_empty()
+    {
+        link.outgoing.push_back(Outgoing::Flow(reply));
         return Ok(());
     }
     let reply = Performative::Flow(reply);

@@ -1,6 +1,6 @@
 //! Large messages arrive whole and separate, whatever else happens on the connection.
 
-use azbus::amqp_conn::{BrokerState, serve_connection};
+use azbus::amqp_conn::{BrokerState, DEFAULT_MAX_MESSAGE_SIZE, serve_connection};
 use azbus::store::BrokerStore;
 use azbus::wire::{EntityName, NewMessage, QueueConfig, SequenceNumber, SubQueue};
 use azbus_amqp::{
@@ -27,6 +27,10 @@ impl Client {
     /// and `other` (handle 1). The pipe holds only 64 bytes, so a finished write means the
     /// broker has read all but the last few.
     async fn connect() -> Self {
+        Self::connect_with_limit(DEFAULT_MAX_MESSAGE_SIZE).await
+    }
+
+    async fn connect_with_limit(max_message_size: usize) -> Self {
         let store = BrokerStore::open(Location::Memory, Arc::new(SystemClock), exec::spawner())
             .await
             .expect("store");
@@ -36,7 +40,8 @@ impl Client {
                 .await
                 .expect("queue");
         }
-        let broker = BrokerState::new(store, "partial-frames");
+        let broker =
+            BrokerState::new(store, "partial-frames").with_max_message_size(max_message_size);
         let (io, server) = tokio::io::duplex(64);
         let connection = exec::spawn(serve_connection(server, broker.clone()));
         let mut client = Self {
@@ -693,6 +698,114 @@ fn a_client_can_lower_its_credit_below_what_is_on_the_way() {
         for _ in 0..5 {
             client.transfer().await;
         }
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn a_higher_limit_is_announced_and_enforced() {
+    const LIMIT: usize = 1024 * 1024;
+    block_on_with(&BootOptions::new("azbus-higher-limit"), |_| async {
+        let mut client = Client::connect_with_limit(LIMIT).await;
+        client.write(&attach(2, Role::Sender, "orders")).await;
+        let Some(Performative::Attach(attached)) = client.read().await else {
+            panic!("expected an attach");
+        };
+        assert_eq!(attached.max_message_size, Some(LIMIT as u64));
+        client.read().await.expect("credit");
+
+        let overhead = message(&vec![0; 300_000]).len() - 300_000;
+        for (id, length) in [(1, LIMIT - overhead), (2, LIMIT - overhead + 1)] {
+            let wire = frames(2, id, &vec![b'x'; length]).concat();
+            client.write_interrupted(&wire).await;
+            let Some(Performative::Disposition(answer)) = client.read().await else {
+                panic!("expected an outcome");
+            };
+            let accepted = answer.state == Some(DeliveryState::Accepted);
+            assert_eq!((answer.first, accepted), (id, id == 1));
+        }
+        assert_eq!(client.stored("orders").await[0].len(), LIMIT - overhead);
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn messages_of_one_link_keep_their_order_after_a_large_one() {
+    block_on_with(&BootOptions::new("azbus-large-order"), |_| async {
+        let mut client = Client::connect_with_limit(4 * 1024 * 1024).await;
+        let large = vec![b'x'; 3 * 1024 * 1024];
+        let mut wire = send(1, &large);
+        wire.extend(send(2, b"small"));
+        wire.extend(frame(&Performative::Detach(Detach {
+            handle: 0,
+            closed: true,
+            error: None,
+        })));
+        client.write_interrupted(&wire).await;
+        assert_eq!(client.accepted().await, 1);
+        assert_eq!(client.accepted().await, 2);
+        let reply = client.read().await;
+        assert!(matches!(reply, Some(Performative::Detach(_))), "{reply:?}");
+        assert!(client.stored("orders").await == [large, b"small".to_vec()]);
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn a_small_delivery_does_not_wait_for_a_large_one_on_another_link() {
+    const LARGE: usize = 12 * 1024 * 1024;
+    block_on_with(
+        &BootOptions::new("azbus-deliveries-take-turns"),
+        |_| async {
+            let mut client = Client::connect_with_limit(LARGE + 1024).await;
+            client.receive_later(&[vec![b'x'; LARGE]]).await;
+            client
+                .write_interrupted(&frames(1, 2, b"small").concat())
+                .await;
+            assert_eq!(client.accepted().await, 2);
+            client.write(&attach(3, Role::Receiver, "other")).await;
+            client.read().await.expect("attached");
+            for handle in [2, 3] {
+                let credit = client_flow(0, 2048, Some((handle, 1)));
+                client.write(&Performative::Flow(credit)).await;
+            }
+            let (mut large, mut before_small) = (0, None);
+            while large < LARGE {
+                let part = client.transfer().await;
+                if part.payload.ends_with(b"small") {
+                    before_small = Some(large);
+                } else {
+                    large += part.payload.len();
+                }
+            }
+            // The pipe holds 64 bytes, so Azbus can't run ahead of the client.
+            let before_small = before_small.expect("the small message came last");
+            assert!(before_small < LARGE / 2, "after {before_small} bytes");
+        },
+    )
+    .expect("arty boot");
+}
+
+#[test]
+fn a_client_gets_all_it_asked_for_without_asking_again() {
+    block_on_with(&BootOptions::new("azbus-many-deliveries"), |_| async {
+        let mut client = Client::connect().await;
+        let waiting = vec![NewMessage::default(); 1600];
+        let stored = client.broker.store.enqueue(queue("orders"), waiting).await;
+        stored.expect("send");
+        client.write(&attach(2, Role::Receiver, "orders")).await;
+        client.read().await.expect("attached");
+        let credit = client_flow(0, 2048, Some((2, 1600)));
+        client.write(&Performative::Flow(credit)).await;
+        // With a pause after every 32 messages, this would take 12 seconds.
+        let all = async {
+            for _ in 0..1600 {
+                client.transfer().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(6), all)
+            .await
+            .expect("deliveries paused");
     })
     .expect("arty boot");
 }

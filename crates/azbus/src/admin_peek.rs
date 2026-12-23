@@ -108,11 +108,12 @@ async fn handle_admin_peek(
     let max_count = usize::try_from(count).unwrap_or(usize::try_from(MAX_PEEK_COUNT).unwrap_or(64));
 
     match store
-        .peek(
+        .peek_previews(
             storage_entity.clone(),
             sub_queue,
             SequenceNumber(from_seq),
             max_count,
+            MAX_PEEK_BODY_BYTES,
         )
         .await
     {
@@ -156,8 +157,7 @@ fn parse_subqueue(raw: Option<&str>) -> Result<(SubQueue, &'static str), String>
     }
 }
 
-fn format_peeked_message(msg: BrokerMessage) -> PeekedMessage {
-    let body_bytes = msg.body.len();
+fn format_peeked_message((msg, body_bytes): (BrokerMessage, usize)) -> PeekedMessage {
     let body_truncated = body_bytes > MAX_PEEK_BODY_BYTES;
     let body_slice = if body_truncated {
         &msg.body[..MAX_PEEK_BODY_BYTES]
@@ -165,15 +165,13 @@ fn format_peeked_message(msg: BrokerMessage) -> PeekedMessage {
         &msg.body
     };
     let body_base64 = STANDARD.encode(body_slice);
-    let body_utf8 = match std::str::from_utf8(&msg.body) {
-        Ok(full_text) if body_truncated => {
-            let mut end = MAX_PEEK_BODY_BYTES;
-            while end > 0 && !full_text.is_char_boundary(end) {
-                end -= 1;
-            }
-            Some(full_text[..end].to_owned())
+    let body_utf8 = match std::str::from_utf8(body_slice) {
+        Ok(text) => Some(text.to_owned()),
+        // The cut may be in the middle of a character.
+        Err(error) if body_truncated && error.error_len().is_none() => {
+            let whole = &body_slice[..error.valid_up_to()];
+            Some(String::from_utf8_lossy(whole).into_owned())
         }
-        Ok(full_text) => Some(full_text.to_owned()),
         Err(_) => None,
     };
 
