@@ -3,6 +3,8 @@
 //! SQLite rewrites a whole row to lock, release or dead-letter a message, and the store runs
 //! one write at a time. A body in its own table is written once, in short transactions, so a
 //! large message doesn't hold up small ones. Copies for several subscriptions share it.
+//!
+//! Triggers also keep the size of each queue and subscription, which every send checks.
 
 use crate::store::{BrokerStore, RawMessageRow, next_lock_token, sql_err, store_err};
 use crate::wire::{
@@ -35,6 +37,23 @@ WHEN OLD.large_body_id IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM messages WHERE large_body_id = OLD.large_body_id)
 BEGIN
     DELETE FROM large_bodies WHERE id = OLD.large_body_id;
+END;
+
+CREATE TABLE entity_sizes (
+    entity_path TEXT NOT NULL PRIMARY KEY,
+    bytes       INTEGER NOT NULL
+) WITHOUT ROWID;
+INSERT INTO entity_sizes
+    SELECT entity_path, SUM(LENGTH(body)) FROM messages GROUP BY entity_path;
+CREATE TRIGGER add_message_size AFTER INSERT ON messages
+BEGIN
+    INSERT INTO entity_sizes VALUES (NEW.entity_path, LENGTH(NEW.body) + NEW.large_body_size)
+        ON CONFLICT (entity_path) DO UPDATE SET bytes = bytes + excluded.bytes;
+END;
+CREATE TRIGGER subtract_message_size AFTER DELETE ON messages
+BEGIN
+    UPDATE entity_sizes SET bytes = bytes - LENGTH(OLD.body) - OLD.large_body_size
+        WHERE entity_path = OLD.entity_path;
 END;
 ";
 
@@ -417,6 +436,58 @@ mod tests {
                 assert!(received[0].body == large(3).body);
                 assert_eq!(stored_parts(&store).await, left);
             }
+        });
+    }
+
+    #[test]
+    fn the_size_of_a_queue_follows_its_messages() {
+        run(|| async {
+            let store = memory_store_with(QueueConfig::new(name("q"))).await;
+            let small = || NewMessage {
+                body: vec![1; 1000],
+                ..NewMessage::default()
+            };
+            let main = SubQueue::Main;
+            let size = |expected: usize| {
+                let store = store.clone();
+                async move {
+                    let read = store.store.read(|tx| {
+                        tx.query_row(
+                            "SELECT e.bytes, (SELECT COALESCE(SUM(LENGTH(body) + large_body_size), 0)
+                                              FROM messages)
+                             FROM entity_sizes e",
+                            [],
+                            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                        )
+                    });
+                    let (kept, counted) = read.await.expect("store").expect("size");
+                    let expected = i64::try_from(expected).expect("fits");
+                    assert_eq!((kept, counted), (expected, expected));
+                }
+            };
+            store
+                .enqueue(name("q"), vec![small(), large(1), small()])
+                .await
+                .expect("send");
+            size(LARGE + 2000).await;
+            let locked = store
+                .receive(name("q"), main, ReceiveMode::PeekLock, 2)
+                .await
+                .expect("receive");
+            size(LARGE + 2000).await;
+            for message in locked {
+                let token = message.lock_token.expect("lock");
+                store
+                    .complete(name("q"), main, token)
+                    .await
+                    .expect("complete");
+            }
+            size(1000).await;
+            store
+                .receive(name("q"), main, ReceiveMode::ReceiveAndDelete, 1)
+                .await
+                .expect("receive");
+            size(0).await;
         });
     }
 

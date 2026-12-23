@@ -1093,9 +1093,9 @@ fn load_topic_record(
         .map_err(sql_err)?;
     let size_bytes: i64 = tx
         .query_row(
-            "SELECT COALESCE(SUM(LENGTH(m.body) + m.large_body_size), 0)
-             FROM messages m
-             JOIN subscriptions s ON s.entity_path = m.entity_path
+            "SELECT COALESCE(SUM(e.bytes), 0)
+             FROM entity_sizes e
+             JOIN subscriptions s ON s.entity_path = e.entity_path
              WHERE s.topic = ?1",
             params![&name_raw],
             |r| r.get(0),

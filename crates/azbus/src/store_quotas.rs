@@ -33,12 +33,7 @@ pub(crate) fn check_queue_quota_and_touch_tx(
         .max(1)
         .saturating_mul(BYTES_PER_MIB);
     let current_bytes: i64 = tx
-        .prepare_cached(
-            "SELECT (SELECT COALESCE(SUM(LENGTH(body)), 0) FROM messages WHERE entity_path = ?1)
-                  + (SELECT COALESCE(SUM(large_body_size), 0)
-                     FROM messages INDEXED BY idx_messages_large_body
-                     WHERE large_body_id IS NOT NULL AND entity_path = ?1)",
-        )
+        .prepare_cached("SELECT COALESCE(SUM(bytes), 0) FROM entity_sizes WHERE entity_path = ?1")
         .map_err(sql_err)?
         .query_row(params![queue_name], |r| r.get(0))
         .map_err(sql_err)?;
@@ -83,14 +78,10 @@ pub(crate) fn check_topic_quota_and_touch_tx(
         .saturating_mul(BYTES_PER_MIB);
     let current_bytes: i64 = tx
         .prepare_cached(
-            "SELECT (SELECT COALESCE(SUM(LENGTH(m.body)), 0)
-                     FROM messages m
-                     JOIN subscriptions s ON s.entity_path = m.entity_path
-                     WHERE s.topic = ?1)
-                  + (SELECT COALESCE(SUM(large_body_size), 0)
-                     FROM messages INDEXED BY idx_messages_large_body
-                     WHERE large_body_id IS NOT NULL AND entity_path IN
-                        (SELECT entity_path FROM subscriptions WHERE topic = ?1))",
+            "SELECT COALESCE(SUM(e.bytes), 0)
+             FROM entity_sizes e
+             JOIN subscriptions s ON s.entity_path = e.entity_path
+             WHERE s.topic = ?1",
         )
         .map_err(sql_err)?
         .query_row(params![topic_name], |r| r.get(0))
