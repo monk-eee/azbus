@@ -153,10 +153,8 @@ async fn held(broker: &BrokerState) -> Vec<String> {
 }
 
 async fn select(broker: &BrokerState, queries: &'static [&'static str]) -> Vec<String> {
-    broker
-        .store
-        .store
-        .read(move |tx| {
+    let read = || {
+        broker.store.store.read(move |tx| {
             let mut found = Vec::new();
             for query in queries {
                 let mut statement = tx.prepare(query)?;
@@ -167,9 +165,15 @@ async fn select(broker: &BrokerState, queries: &'static [&'static str]) -> Vec<S
             }
             Ok::<_, azuniverse_store::rusqlite::Error>(found)
         })
-        .await
-        .expect("store")
-        .expect("contents")
+    };
+    // In memory, SQLite refuses a read that would deadlock with a write.
+    for _ in 0..100 {
+        if let Ok(found) = read().await.expect("store") {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("the store stays locked");
 }
 
 struct Client {
@@ -415,7 +419,7 @@ async fn run_amqp(client: &mut Client, operation: &str) {
         }
         "send a batch" => {
             client.attach(0, Role::Sender, "orders", false).await;
-            let parts = ["x", "y", "z"].map(|body| plain(body)).to_vec();
+            let parts = ["x", "y", "z"].map(plain).to_vec();
             let batch = AmqpMessage {
                 body: MessageBody::Data(parts),
                 ..AmqpMessage::default()
@@ -647,8 +651,8 @@ const HTTP: &[(&str, Requests)] = &[
     ),
 ];
 
-async fn http(broker: &BrokerState, requests: Requests, point: usize) -> (Vec<String>, bool) {
-    let state = HttpState {
+fn state(broker: &BrokerState) -> HttpState {
+    HttpState {
         store: broker.store.clone(),
         broker: broker.clone(),
         auth: None,
@@ -656,7 +660,11 @@ async fn http(broker: &BrokerState, requests: Requests, point: usize) -> (Vec<St
         namespace_name: "panics".to_owned(),
         is_tls: false,
         access: HttpAccess::default(),
-    };
+    }
+}
+
+async fn http(broker: &BrokerState, requests: Requests, point: usize) -> (Vec<String>, bool) {
+    let state = state(broker);
     let mut before = Vec::new();
     for (index, (method, path, body)) in requests.iter().enumerate() {
         let body = match *body {
@@ -882,6 +890,46 @@ fn a_waiting_receiver_gets_a_message_whose_sender_panicked_after_storing_it() {
         assert_eq!(sent.await, None::<()>);
         let got = waiting.read().await;
         assert!(matches!(got, Some(Performative::Transfer(_))), "{got:?}");
+    })
+    .expect("boot");
+}
+
+/// Without any panic: Azbus drops the request when the client closes the connection.
+#[test]
+fn a_client_that_leaves_during_a_large_send_leaves_nothing_behind() {
+    block_on_with(&BootOptions::new("azbus-client-leaves"), |_| async {
+        let (broker, _) = broker().await;
+        let router = crate::http_server::build_http_router(state(&broker));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let shutdown = azuniverse_runtime::Shutdown::new();
+        let serving = azuniverse_runtime::serve_arty(listener, router, shutdown.clone());
+        let serving = exec::spawn(serving);
+
+        const SIZE: usize = 4_000_000;
+        let mut stopped = 0;
+        for attempt in 0..40 {
+            let mut client = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("connect");
+            let head = format!(
+                "POST /orders/messages HTTP/1.1\r\nHost: {address}\r\nContent-Length: {SIZE}\r\n\r\n"
+            );
+            client.write_all(head.as_bytes()).await.expect("head");
+            client.write_all(&vec![b'x'; SIZE]).await.expect("body");
+            // Leaves at different moments while the message is being stored.
+            tokio::time::sleep(Duration::from_millis(attempt % 10)).await;
+            let before = messages(&contents(&broker).await).len();
+            drop(client);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            stopped += usize::from(messages(&contents(&broker).await).len() == before);
+        }
+        println!("{stopped} of 40 sends may have stopped halfway");
+        assert_eq!(left_behind(&broker).await, [""; 0]);
+        shutdown.trigger();
+        let _ = serving.await;
     })
     .expect("boot");
 }
