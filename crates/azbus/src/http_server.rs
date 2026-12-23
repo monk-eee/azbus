@@ -72,7 +72,10 @@ pub fn build_http_router(state: HttpState) -> Router {
     router.layer(from_fn_with_state(access, guard))
 }
 
-async fn handle_http_request(State(state): State<HttpState>, req: Request<Body>) -> Response<Body> {
+pub(crate) async fn handle_http_request(
+    State(state): State<HttpState>,
+    req: Request<Body>,
+) -> Response<Body> {
     let method = req.method().clone();
     let uri = req.uri().clone();
     let headers = req.headers().clone();

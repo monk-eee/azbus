@@ -2,6 +2,7 @@
 
 use crate::filter::evaluate_rule;
 use crate::store::{BrokerStore, sql_err, store_err};
+use crate::store_bodies::StoredBodies;
 use crate::wire::{
     EntityName, NewMessage, RuleConfig, RuleFilterSpec, SequenceNumber, ServiceBusError,
     SubscriptionConfig, TopicConfig, subscription_storage_path,
@@ -344,7 +345,8 @@ impl BrokerStore {
         if messages.is_empty() {
             return Ok(Vec::new());
         }
-        let bodies = self.store_large_bodies(&mut messages).await?;
+        let mut bodies = StoredBodies::new(self);
+        bodies.add(&mut messages).await?;
         let now_ms = self.clock.now_millis();
         let assigned = self
             .store
@@ -360,7 +362,7 @@ impl BrokerStore {
             .await
             .map_err(store_err)
             .flatten();
-        self.drop_unused_bodies(bodies).await;
+        bodies.finish().await;
         assigned
     }
 }

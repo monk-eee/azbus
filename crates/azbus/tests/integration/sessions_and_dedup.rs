@@ -281,21 +281,18 @@ lock_duration = "PT1M"
             .await;
             let _ = read_frame(&mut client).await;
 
-            write_frame(
-                &mut client,
-                &Frame::amqp(
-                    0,
-                    Performative::Begin(Begin {
-                        remote_channel: None,
-                        next_outgoing_id: 0,
-                        incoming_window: 100,
-                        outgoing_window: 100,
-                        handle_max: 64,
-                    })
-                    .encode(),
-                ),
-            )
-            .await;
+            let begin = Frame::amqp(
+                0,
+                Performative::Begin(Begin {
+                    remote_channel: None,
+                    next_outgoing_id: 0,
+                    incoming_window: 100,
+                    outgoing_window: 100,
+                    handle_max: 64,
+                })
+                .encode(),
+            );
+            write_frame(&mut client, &begin).await;
             let _ = read_frame(&mut client).await;
 
             let attach_session = |name: &str, handle: u32| {
@@ -364,9 +361,120 @@ lock_duration = "PT1M"
             let reply3 = Performative::decode(&read_frame(&mut client).await.body).expect("p3");
             assert!(matches!(reply3, Performative::Attach(_)));
 
+            // Ending the AMQP session ends its links, and with link 3 its lock.
+            let end = Frame::amqp(0, Performative::End { error: None }.encode());
+            write_frame(&mut client, &end).await;
+            let _ = read_frame(&mut client).await;
+            write_frame(&mut client, &begin).await;
+            let _ = read_frame(&mut client).await;
+            write_frame(&mut client, &attach_session("rx-link-4", 0)).await;
+            let _ = read_frame(&mut client).await;
+            // A refused link would be detached now. This one gets an answer to its flow instead.
+            let echo = Performative::Flow(azbus_amqp::Flow {
+                next_incoming_id: Some(1),
+                incoming_window: 100,
+                next_outgoing_id: 0,
+                outgoing_window: 100,
+                handle: Some(0),
+                delivery_count: Some(0),
+                link_credit: Some(0),
+                available: None,
+                drain: false,
+                echo: true,
+            });
+            write_frame(&mut client, &Frame::amqp(0, echo.encode())).await;
+            let reply4 = Performative::decode(&read_frame(&mut client).await.body).expect("p4");
+            assert!(matches!(reply4, Performative::Flow(_)), "{reply4:?}");
+
             drop(client);
             let _ = server_task.await;
         },
     )
     .expect("arty block_on");
+}
+
+/// The connection is dropped while the program stops, and its lock still has to be released.
+#[test]
+fn the_program_stops_normally_while_a_session_is_locked() {
+    use crate::partial_frames::frame;
+    use azbus_amqp::{Attach, Begin, Open, PROTOCOL_AMQP, Performative, Role, Terminus, Value};
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+    let folder = tempfile::tempdir().expect("folder");
+    let seed = folder.path().join("azbus.toml");
+    std::fs::write(
+        &seed,
+        "[[queues]]\nname = \"orders\"\nrequires_session = true\n",
+    )
+    .expect("seed");
+    let mut child = crate::http_guard::serve_command()
+        .arg("--seed")
+        .arg(&seed)
+        .spawn()
+        .expect("spawn azbus");
+    let mut banner = String::new();
+    BufReader::new(child.stdout.as_mut().expect("stdout"))
+        .read_line(&mut banner)
+        .expect("banner");
+    let address = banner
+        .split_once("AMQP 1.0: ")
+        .and_then(|(_, rest)| rest.split(',').next())
+        .expect("AMQP address in banner");
+    let mut client = std::net::TcpStream::connect(address).expect("connect");
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+        .expect("timeout");
+
+    let mut request = PROTOCOL_AMQP.to_vec();
+    for performative in [
+        Performative::Open(Open {
+            container_id: "client".to_owned(),
+            hostname: None,
+            max_frame_size: 65_536,
+            channel_max: 8,
+            idle_timeout_ms: None,
+        }),
+        Performative::Begin(Begin {
+            remote_channel: None,
+            next_outgoing_id: 1,
+            incoming_window: 100,
+            outgoing_window: 100,
+            handle_max: 8,
+        }),
+        Performative::Attach(Attach {
+            name: "link".to_owned(),
+            handle: 0,
+            role: Role::Receiver,
+            snd_settle_mode: None,
+            rcv_settle_mode: None,
+            source: Some(Terminus {
+                filter: vec![(
+                    Value::Symbol("com.microsoft:session-filter".to_owned()),
+                    Value::String("s".to_owned()),
+                )],
+                ..Terminus::with_address("orders")
+            }),
+            target: Some(Terminus::with_address("client")),
+            is_coordinator: false,
+            initial_delivery_count: None,
+            max_message_size: None,
+            properties: Vec::new(),
+        }),
+    ] {
+        request.extend(frame(&performative));
+    }
+    client.write_all(&request).expect("write");
+    client.read_exact(&mut [0; 8]).expect("header");
+    for _ in 0..3 {
+        let mut size = [0; 4];
+        client.read_exact(&mut size).expect("frame");
+        let size = usize::try_from(u32::from_be_bytes(size)).expect("size");
+        client.read_exact(&mut vec![0; size - 4]).expect("frame");
+    }
+
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("exit");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{:?}: {error}", output.status);
+    assert!(!error.contains("panicked"), "{error}");
 }

@@ -10,6 +10,7 @@ use crate::store::{BrokerStore, RawMessageRow, next_lock_token, sql_err, store_e
 use crate::wire::{
     BrokerMessage, EntityName, LargeBody, NewMessage, ReceiveMode, ServiceBusError, SubQueue,
 };
+use azuniverse_runtime::exec;
 use azuniverse_store::rusqlite::{self, OptionalExtension as _, Transaction, params};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
@@ -157,38 +158,58 @@ impl Claim<'_> {
     }
 }
 
-impl BrokerStore {
-    /// Moves large bodies out of `messages` into the store and returns their ids for
-    /// [`Self::drop_unused_bodies`].
-    pub(crate) async fn store_large_bodies(
-        &self,
-        messages: &mut [NewMessage],
-    ) -> Result<Vec<i64>, ServiceBusError> {
-        let mut ids = Vec::new();
+/// Large bodies that were stored for a send. If the send stops halfway, for example by a panic,
+/// those that no message uses are deleted in the background.
+pub(crate) struct StoredBodies {
+    store: BrokerStore,
+    ids: Vec<i64>,
+}
+
+impl StoredBodies {
+    pub(crate) fn new(store: &BrokerStore) -> Self {
+        Self {
+            store: store.clone(),
+            ids: Vec::new(),
+        }
+    }
+
+    /// Moves the large bodies out of `messages` into the store.
+    pub(crate) async fn add(&mut self, messages: &mut [NewMessage]) -> Result<(), ServiceBusError> {
         for message in messages {
             if message.body.len() <= MAX_INLINE_BODY {
                 continue;
             }
+            // Never used twice: a late clean-up or a slow peek may still refer to an old one.
+            let id = self.store.next_body_id.fetch_add(1, Ordering::Relaxed);
+            self.ids.push(id);
             let body = std::mem::take(&mut message.body);
-            match self.store_large_body(&body, &mut ids).await {
-                Ok(stored) => message.large_body = Some(stored),
-                Err(error) => {
-                    self.drop_unused_bodies(ids).await;
-                    return Err(error);
-                }
-            }
+            message.large_body = Some(self.store.store_large_body(id, &body).await?);
         }
-        Ok(ids)
+        Ok(())
     }
 
-    async fn store_large_body(
-        &self,
-        body: &[u8],
-        ids: &mut Vec<i64>,
-    ) -> Result<LargeBody, ServiceBusError> {
-        // Never used twice: a late clean-up or a slow peek may still refer to an old one.
-        let id = self.next_body_id.fetch_add(1, Ordering::Relaxed);
-        ids.push(id);
+    /// Deletes what no message uses. Call this when the send has ended.
+    pub(crate) async fn finish(mut self) {
+        self.store.drop_unused_bodies(&self.ids).await;
+        self.ids.clear();
+    }
+}
+
+impl Drop for StoredBodies {
+    fn drop(&mut self) {
+        let ids = std::mem::take(&mut self.ids);
+        if ids.is_empty() {
+            return;
+        }
+        let store = self.store.clone();
+        drop(exec::spawn(
+            async move { store.drop_unused_bodies(&ids).await },
+        ));
+    }
+}
+
+impl BrokerStore {
+    async fn store_large_body(&self, id: i64, body: &[u8]) -> Result<LargeBody, ServiceBusError> {
         for (part, data) in (0i64..).zip(body.chunks(PART_SIZE)) {
             let data = data.to_vec();
             self.store
@@ -210,10 +231,11 @@ impl BrokerStore {
 
     /// Deletes those of `ids` that no message uses, for example after a failed send. What an
     /// interrupted send leaves behind is deleted when the store is opened again.
-    pub(crate) async fn drop_unused_bodies(&self, ids: Vec<i64>) {
+    async fn drop_unused_bodies(&self, ids: &[i64]) {
         if ids.is_empty() {
             return;
         }
+        let ids = ids.to_vec();
         let dropped = self
             .store
             .write(move |tx| -> Result<(), ServiceBusError> {
@@ -518,9 +540,10 @@ mod tests {
     }
 
     /// Sends a large message and receives it, but holds back the clean-up after the send.
-    async fn send_with_late_clean_up(store: &BrokerStore) -> Vec<i64> {
+    async fn send_with_late_clean_up(store: &BrokerStore) -> StoredBodies {
         let mut first = vec![large(1)];
-        let late = store.store_large_bodies(&mut first).await.expect("body");
+        let mut late = StoredBodies::new(store);
+        late.add(&mut first).await.expect("body");
         store.enqueue_stored(name("q"), first).await.expect("send");
         store
             .receive(name("q"), SubQueue::Main, ReceiveMode::ReceiveAndDelete, 1)
@@ -545,8 +568,9 @@ mod tests {
             // While the next message is being stored.
             let late = send_with_late_clean_up(&store).await;
             let mut second = vec![large(2)];
-            store.store_large_bodies(&mut second).await.expect("body");
-            store.drop_unused_bodies(late).await;
+            let mut bodies = StoredBodies::new(&store);
+            bodies.add(&mut second).await.expect("body");
+            late.finish().await;
             store.enqueue_stored(name("q"), second).await.expect("send");
             assert!(only_message(&store).await == large(2).body);
 
@@ -556,7 +580,7 @@ mod tests {
                 .enqueue(name("q"), vec![large(3)])
                 .await
                 .expect("send");
-            store.drop_unused_bodies(late).await;
+            late.finish().await;
             assert!(only_message(&store).await == large(3).body);
         });
     }
@@ -762,9 +786,10 @@ mod tests {
                 .enqueue(name("q"), vec![large(5)])
                 .await
                 .expect("send");
-            // Stops before the message itself is stored.
-            let mut unsent = [large(6)];
-            store.store_large_bodies(&mut unsent).await.expect("body");
+            // The process stops before the message itself is stored.
+            let mut bodies = StoredBodies::new(&store);
+            bodies.add(&mut [large(6)]).await.expect("body");
+            std::mem::forget(bodies);
             assert_eq!(stored_parts(&store).await, 6);
             store.store.close().await.expect("close");
 

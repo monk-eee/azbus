@@ -14,11 +14,17 @@ pub mod conformance;
 pub mod events;
 pub mod faults;
 pub mod filter;
+mod held_sessions;
 pub mod host_reg;
 pub mod http_guard;
 pub mod http_server;
 pub mod management;
 pub mod ms_config;
+#[cfg(test)]
+mod panic_store;
+#[cfg(test)]
+#[allow(clippy::expect_used)] // Test assertions may panic on unexpected fixture failure.
+mod panic_tests;
 pub mod seed;
 pub mod sql_filter;
 pub mod store;

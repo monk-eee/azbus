@@ -189,12 +189,30 @@ impl BrokerStore {
         session_id: String,
         owner: String,
     ) -> Result<(), ServiceBusError> {
+        self.release(entity_path, Some(session_id), owner).await
+    }
+
+    /// Releases every session of `entity_path` that `owner` has locked.
+    pub(crate) async fn release_sessions(
+        &self,
+        entity_path: EntityName,
+        owner: String,
+    ) -> Result<(), ServiceBusError> {
+        self.release(entity_path, None, owner).await
+    }
+
+    async fn release(
+        &self,
+        entity_path: EntityName,
+        session_id: Option<String>,
+        owner: String,
+    ) -> Result<(), ServiceBusError> {
         self.store
             .write(move |tx| -> Result<(), ServiceBusError> {
                 tx.execute(
                     "UPDATE sessions
                      SET locked_by = NULL, locked_until_ms = NULL
-                     WHERE entity_path = ?1 AND session_id = ?2 AND locked_by = ?3",
+                     WHERE entity_path = ?1 AND (?2 IS NULL OR session_id = ?2) AND locked_by = ?3",
                     params![entity_path.as_str(), session_id, owner],
                 )
                 .map_err(sql_err)?;

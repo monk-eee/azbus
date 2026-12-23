@@ -1,6 +1,7 @@
 //! Atomic multi-entity AMQP local transaction commits on [`BrokerStore`] (ADR-0007).
 
 use crate::store::{BrokerStore, load_entity_settings, sql_err, store_err};
+use crate::store_bodies::StoredBodies;
 use crate::store_forward::{
     MAX_AUTO_FORWARD_HOPS, deliver_to_destination_tx, insert_message_row, move_or_forward_dlq_tx,
 };
@@ -60,20 +61,14 @@ impl BrokerStore {
         if ops.is_empty() {
             return Ok(());
         }
-        let mut bodies = Vec::new();
+        let mut bodies = StoredBodies::new(self);
         for op in &mut ops {
             let (StagedTxOp::EnqueueQueue { messages, .. }
             | StagedTxOp::PublishTopic { messages, .. }) = op
             else {
                 continue;
             };
-            match self.store_large_bodies(messages).await {
-                Ok(stored) => bodies.extend(stored),
-                Err(error) => {
-                    self.drop_unused_bodies(bodies).await;
-                    return Err(error);
-                }
-            }
+            bodies.add(messages).await?;
         }
         let now_ms = self.clock.now_millis();
         let committed = self
@@ -87,7 +82,7 @@ impl BrokerStore {
             .await
             .map_err(store_err)
             .flatten();
-        self.drop_unused_bodies(bodies).await;
+        bodies.finish().await;
         committed
     }
 }

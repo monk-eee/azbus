@@ -4,6 +4,7 @@ use crate::amqp_delivery::{Storing, handle_disposition, handle_transfer, pump_de
 use crate::auth::{AuthContext, GrantedAccess, Operation};
 use crate::cassette::{CassetteRecorder, ConnectionRecorder, FrameDir};
 use crate::events::EventEmitter;
+use crate::held_sessions::HeldSessions;
 use crate::store::BrokerStore;
 use crate::store_tx::StagedTxOp;
 use crate::wire::{
@@ -249,6 +250,15 @@ pub(crate) struct LinkState {
     pub(crate) outgoing: VecDeque<Outgoing>,
 }
 
+impl LinkState {
+    fn session_owner(&self) -> Option<&str> {
+        match &self.kind {
+            LinkKind::QueueOutbound { session_owner, .. } => session_owner.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PendingTransfer {
     pub(crate) delivery_id: u32,
@@ -355,11 +365,9 @@ where
         partial: Vec::new(),
         peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
     };
-    let mut held_sessions: Vec<(EntityName, String, String)> = Vec::new();
+    let mut held_sessions = HeldSessions::new(broker.store.clone());
     let result = serve_connection_inner(&mut io, &broker, &conn_owner, &mut held_sessions).await;
-    for (entity, sid, owner) in held_sessions {
-        let _ = broker.store.release_session_lock(entity, sid, owner).await;
-    }
+    held_sessions.release_all().await;
     if let Some(recorder) = &broker.recorder {
         let _ = recorder.flush();
     }
@@ -370,7 +378,7 @@ async fn serve_connection_inner<S>(
     io: &mut ConnIo<S>,
     broker: &BrokerState,
     conn_owner: &str,
-    held_sessions: &mut Vec<(EntityName, String, String)>,
+    held_sessions: &mut HeldSessions,
 ) -> Result<(), AmqpError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -545,18 +553,8 @@ where
                 if let Some(session) = sessions.get_mut(&frame.channel)
                     && let Some(link) = session.links_by_remote.remove(&detach.handle)
                 {
-                    if let LinkKind::QueueOutbound {
-                        queue,
-                        session_id: Some(sid),
-                        session_owner: Some(owner),
-                        ..
-                    } = &link.kind
-                    {
-                        let _ = broker
-                            .store
-                            .release_session_lock(queue.clone(), sid.clone(), owner.clone())
-                            .await;
-                        held_sessions.retain(|(q, s, o)| !(q == queue && s == sid && o == owner));
+                    if let Some(owner) = link.session_owner() {
+                        held_sessions.release(owner).await;
                     }
                     let reply = Performative::Detach(Detach {
                         handle: link.local_handle,
@@ -568,7 +566,14 @@ where
                 }
             }
             Performative::End { .. } => {
-                sessions.remove(&frame.channel);
+                // The links of the session end with it.
+                let ended = sessions.remove(&frame.channel);
+                let links = ended
+                    .iter()
+                    .flat_map(|session| session.links_by_remote.values());
+                for owner in links.filter_map(LinkState::session_owner) {
+                    held_sessions.release(owner).await;
+                }
                 let reply = Performative::End { error: None };
                 io.write_frame(&Frame::amqp(frame.channel, reply.encode()))
                     .await?;
@@ -588,7 +593,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
     session: &mut SessionState,
     mut client_attach: Attach,
     conn_owner: &str,
-    held_sessions: &mut Vec<(EntityName, String, String)>,
+    held_sessions: &mut HeldSessions,
     conn_granted: &GrantedAccess,
 ) -> Result<(), AmqpError> {
     let local_handle = session.next_local_handle;
@@ -914,7 +919,7 @@ async fn attach_outbound_entity(
     mode: ReceiveMode,
     client_attach: &mut Attach,
     conn_owner: &str,
-    held_sessions: &mut Vec<(EntityName, String, String)>,
+    held_sessions: &mut HeldSessions,
 ) -> Result<LinkKind, ServiceBusError> {
     let requires_session = if sub_queue == SubQueue::Main {
         broker
@@ -956,11 +961,12 @@ async fn attach_outbound_entity(
         }
     };
     let link_owner = format!("{conn_owner}:{}", client_attach.name);
+    held_sessions.add(entity.clone(), link_owner.clone());
     let (locked_sid, until_ms) = broker
         .store
         .acquire_session_lock(entity.clone(), requested, link_owner.clone())
-        .await?;
-    held_sessions.push((entity.clone(), locked_sid.clone(), link_owner.clone()));
+        .await
+        .inspect_err(|_| held_sessions.forget_last())?;
 
     // Echo resolved session_id in Attach.source.filter and locked-until ticks in Attach.properties.
     let dotnet_ticks = until_ms
