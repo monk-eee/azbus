@@ -36,8 +36,8 @@ From v0.1.4, the
 `ghcr.io/monk-eee/azbus` for amd64 and arm64. It uses the binaries from the
 Linux archives, runs as user `65532`, and is
 [tested](../packaging/smoke_image.py) on both architectures before it is
-published with signed build provenance. It doesn't wait for the macOS and
-Windows archives. `latest` moves only after the GitHub Release is out.
+published with signed build provenance. `latest` moves only after the GitHub
+Release is out.
 
 To build it yourself with the pinned [Dockerfile](../Dockerfile):
 
@@ -50,10 +50,10 @@ docker run --rm -p 127.0.0.1:10040:10040 -p 127.0.0.1:10041:10041 -p 127.0.0.1:1
 ## Cutting a release
 
 1. Add a curated `## [X.Y.Z] - YYYY-MM-DD` section to [CHANGELOG.md](../CHANGELOG.md).
-2. Preview the release pipeline via **Actions -> Release -> Run workflow** (`workflow_dispatch`) to build all 6 archives, verify the SPDX SBOM and `SHA256SUMS`, and generate `azbus.rb` without publishing.
-3. Push tag `vX.Y.Z` to trigger [release.yml](../.github/workflows/release.yml) and publish the signed GitHub Release.
+2. Preview the commit you will tag: **Actions -> Release -> Run workflow**. It runs all checks, builds the 6 archives and the image, tests them, verifies the SPDX SBOM and `SHA256SUMS`, and generates `azbus.rb`. Nothing is published. If a job fails, choose **Re-run failed jobs**. After **Re-run all jobs** it's unclear which files were tested, so a tag refuses them.
+3. Push tag `vX.Y.Z` on exactly that commit. [release.yml](../.github/workflows/release.yml) publishes the preview's files and image in a few minutes and needs no Mac. It stops if that commit has no passed preview, if the preview's files have expired (after 90 days) or if the version is already released. The release page links to the preview, because the signed provenance names the tag's run, which only fetched the files.
 4. When that Release run has finished, publish `azbus-amqp` and then `azbus` from the tag:
    `gh workflow run publish-crates.yml --ref vX.Y.Z -f dry_run=false`. The workflow stops unless the
    tag is on `main` and its own Release run succeeded. A dry run can start from any branch.
 
-To test only the container image, on Linux runners, start the Release workflow with `image_only`.
+To test only the container image, on Linux runners, start the Release workflow with `image_only`. Such a run doesn't count as a preview for a tag.

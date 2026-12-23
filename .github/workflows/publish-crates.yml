@@ -46,7 +46,8 @@ jobs:
     if: ${{ inputs.dry_run }}
     uses: ./.github/workflows/rust.yml
 
-  # A real publish relies on the checks that the tag's own release passed.
+  # A real publish relies on the tag's own release, which only publishes what a
+  # passed preview of the same commit tested.
   released:
     needs: [audits]
     if: ${{ !inputs.dry_run }}

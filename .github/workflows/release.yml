@@ -1,5 +1,7 @@
 name: Release
 
+# Started by hand, this is a preview: it builds and tests everything. A tag
+# publishes the exact files that a passed preview of the same commit tested.
 on:
   push:
     tags: ['v*']
@@ -41,6 +43,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   audits:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -58,11 +61,11 @@ jobs:
 
   verify:
     needs: [metadata, audits]
-    if: ${{ !inputs.image_only }}
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.image_only }}
     uses: ./.github/workflows/rust.yml
 
   # Separate from the other archives and checks so that the image never waits for a Mac.
-  # Nothing is published before `verify` passes.
+  # A preview has no release files unless `verify` passes.
   linux:
     needs: [metadata, audits]
     uses: ./.github/workflows/archive.yml
@@ -156,9 +159,55 @@ jobs:
       - name: Send and receive as a non-root user on a read-only filesystem
         run: python3 packaging/smoke_image.py --image azbus:smoke --arch "${{ matrix.arch }}" --version "${{ needs.metadata.outputs.version }}"
 
-  image-publish:
-    needs: [metadata, verify, image-smoke]
+  tested:
+    name: Fetch the files that a preview of this commit tested
     if: github.event_name == 'push'
+    needs: metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      by: ${{ steps.fetch.outputs.by }}
+    permissions:
+      actions: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - id: fetch
+        run: |
+          set -euo pipefail
+          by=$(python3 scripts/preview.py --repo "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" \
+            --version "$RELEASE_VERSION" --output dist --image azbus.oci.tar --unlisted azbus.rb)
+          echo "$by" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "by=$by" >> "$GITHUB_OUTPUT"
+      - name: Check the version inside the binary
+        run: |
+          tar -xzf "dist/azbus-$RELEASE_VERSION-x86_64-unknown-linux-gnu.tar.gz" azbus
+          test "$(./azbus --version)" = "azbus $RELEASE_VERSION"
+      - run: python3 scripts/extract-release-notes.py --version "$RELEASE_VERSION" --output release-notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-bundle
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: image-candidate
+          path: azbus.oci.tar
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
+  image-publish:
+    needs: [metadata, tested]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -174,7 +223,7 @@ jobs:
       - name: Stop if this version is already released
         run: |
           set -euo pipefail
-          # Rerunning every job makes a different build. A failed lookup stops here too.
+          # A later preview of this commit is a different build. A failed lookup stops here too.
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')
           if grep -Fxq "$GITHUB_REF_NAME" <<< "$releases"; then
             echo "::error::$GITHUB_REF_NAME is already released. Publish a new version instead"
@@ -252,19 +301,19 @@ jobs:
           python3 scripts/extract-release-notes.py --version "$RELEASE_VERSION" --output release-notes.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: ${{ github.event_name == 'workflow_dispatch' && 'release-preview' || 'release-bundle' }}
-          path: dist/*
-          if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
           name: release-notes
           path: release-notes.md
+          if-no-files-found: error
+      # Last, so that rerunning a failed job never uploads these files twice.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-preview
+          path: dist/*
           if-no-files-found: error
 
   publish:
     # The release goes out only with its image.
-    needs: [metadata, bundle, image-publish]
-    if: github.event_name == 'push'
+    needs: [metadata, tested, image-publish]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -289,6 +338,7 @@ jobs:
       - name: Publish tagged GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          TESTED_BY: ${{ needs.tested.outputs.by }}
         shell: bash
         run: |
           set -euo pipefail
@@ -296,7 +346,7 @@ jobs:
           if [[ "$RELEASE_VERSION" == *-* ]]; then
             flags+=(--prerelease)
           fi
-          notes=$(cat release-notes/release-notes.md)
+          notes=$(cat release-notes/release-notes.md; printf '\n%s\n' "$TESTED_BY")
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --notes "$notes" --generate-notes \
             --title "Azbus $RELEASE_VERSION" "${flags[@]}" dist/*
