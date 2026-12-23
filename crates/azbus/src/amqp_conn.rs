@@ -12,7 +12,7 @@ use crate::wire::{
 };
 use azbus_amqp::{
     AmqpError, Attach, Begin, DeliveryState, Detach, ErrorCondition, Flow, Frame, FrameType,
-    MAX_FRAME_SIZE, Open, Performative, ProtocolHeader, Role, SaslCode, SaslFrame, Value,
+    MAX_FRAME_SIZE, Open, Performative, ProtocolHeader, Role, SaslCode, SaslFrame, Transfer, Value,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -29,6 +29,8 @@ pub(crate) const MAX_MESSAGE_SIZE: usize = 256 * 1024;
 pub(crate) const INITIAL_RECEIVER_CREDIT: u32 = 1000;
 /// Transfer frames a client may send on one session before it must wait for a flow.
 pub(crate) const SESSION_WINDOW: u32 = 2048;
+
+const FIRST_OUTGOING_ID: u32 = 1;
 
 /// Shared broker state accessible by every AMQP connection task.
 #[derive(Clone)]
@@ -254,6 +256,14 @@ pub(crate) struct UnsettledDelivery {
     pub(crate) lock_token: LockToken,
 }
 
+#[derive(Debug)]
+pub(crate) enum Outgoing {
+    /// A delivery, and how many bytes of its payload were sent.
+    Delivery(Transfer, usize),
+    /// A flow that counts the deliveries before it.
+    Flow(Flow),
+}
+
 pub(crate) struct SessionState {
     pub(crate) local_channel: u16,
     pub(crate) next_incoming_id: u32,
@@ -261,6 +271,13 @@ pub(crate) struct SessionState {
     pub(crate) unannounced_frames: u32,
     /// Counts transfer frames; a large delivery uses several.
     pub(crate) next_outgoing_id: u32,
+    /// Transfer frames the client still takes before Azbus must wait for its next flow.
+    pub(crate) client_window: u32,
+    /// What waits for the client's window, in order. Azbus takes no more messages from the
+    /// store until this is empty.
+    pub(crate) outgoing: VecDeque<Outgoing>,
+    /// The link that was served last, so that links take turns.
+    pub(crate) last_served: u32,
     pub(crate) next_delivery_id: u32,
     pub(crate) next_local_handle: u32,
     pub(crate) links_by_remote: BTreeMap<u32, LinkState>,
@@ -286,17 +303,33 @@ impl SessionState {
         }
     }
 
-    fn new(local_channel: u16, remote_next_outgoing_id: u32) -> Self {
+    fn new(local_channel: u16, client: &Begin) -> Self {
         Self {
             local_channel,
-            next_incoming_id: remote_next_outgoing_id,
+            next_incoming_id: client.next_outgoing_id,
+            client_window: client.incoming_window,
+            outgoing: VecDeque::new(),
+            last_served: 0,
             unannounced_frames: 0,
-            next_outgoing_id: 1,
+            next_outgoing_id: FIRST_OUTGOING_ID,
             next_delivery_id: 1,
             next_local_handle: 0,
             links_by_remote: BTreeMap::new(),
             unsettled: BTreeMap::new(),
         }
+    }
+
+    /// The client's window counts from the last frame it had seen when it sent `flow`.
+    fn renew_client_window(&mut self, flow: &Flow) {
+        let seen = flow.next_incoming_id.unwrap_or(FIRST_OUTGOING_ID);
+        let on_the_way = self.next_outgoing_id.wrapping_sub(seen);
+        self.client_window = flow.incoming_window.saturating_sub(on_the_way);
+    }
+
+    pub(crate) fn has_outgoing_for(&self, local_handle: u32) -> bool {
+        self.outgoing.iter().any(|next| {
+            matches!(next, Outgoing::Delivery(delivery, _) if delivery.handle == local_handle)
+        })
     }
 }
 
@@ -444,13 +477,10 @@ where
             }
             Performative::Begin(client_begin) => {
                 let channel = frame.channel;
-                sessions.insert(
-                    channel,
-                    SessionState::new(channel, client_begin.next_outgoing_id),
-                );
+                sessions.insert(channel, SessionState::new(channel, &client_begin));
                 let reply = Performative::Begin(Begin {
                     remote_channel: Some(channel),
-                    next_outgoing_id: 1,
+                    next_outgoing_id: FIRST_OUTGOING_ID,
                     incoming_window: SESSION_WINDOW,
                     outgoing_window: SESSION_WINDOW,
                     handle_max: 255,
@@ -500,6 +530,10 @@ where
                 if let Some(session) = sessions.get_mut(&frame.channel)
                     && let Some(link) = session.links_by_remote.remove(&detach.handle)
                 {
+                    session.outgoing.retain(|next| match next {
+                        Outgoing::Delivery(delivery, _) => delivery.handle != link.local_handle,
+                        Outgoing::Flow(flow) => flow.handle != Some(link.local_handle),
+                    });
                     if let LinkKind::QueueOutbound {
                         queue,
                         session_id: Some(sid),
@@ -810,6 +844,7 @@ async fn handle_flow<S: AsyncWrite + Unpin>(
     session: &mut SessionState,
     flow: Flow,
 ) -> Result<(), AmqpError> {
+    session.renew_client_window(&flow);
     let mut drained = false;
     let link = match flow.handle {
         None => None,
@@ -839,6 +874,10 @@ async fn handle_flow<S: AsyncWrite + Unpin>(
     if drained {
         reply.available = Some(0);
         reply.drain = true;
+    }
+    if link.is_some_and(|(handle, _, _)| session.has_outgoing_for(handle)) {
+        session.outgoing.push_back(Outgoing::Flow(reply));
+        return Ok(());
     }
     let reply = Performative::Flow(reply);
     write_frame(stream, &Frame::amqp(session.local_channel, reply.encode())).await

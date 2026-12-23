@@ -1,7 +1,7 @@
 //! AMQP 1.0 message transfer, settlement, and credit-driven delivery handlers.
 
 use crate::amqp_conn::{
-    BrokerState, ConnIo, INITIAL_RECEIVER_CREDIT, LinkKind, LinkState, MAX_MESSAGE_SIZE,
+    BrokerState, ConnIo, INITIAL_RECEIVER_CREDIT, LinkKind, LinkState, MAX_MESSAGE_SIZE, Outgoing,
     PendingTransfer, SESSION_WINDOW, SessionState, UnsettledDelivery, write_frame,
 };
 use crate::amqp_convert::{amqp_to_new_message, broker_to_amqp_message};
@@ -578,33 +578,62 @@ fn extract_dlq_reason(error: Option<&ErrorCondition>) -> (String, String) {
     (reason, description)
 }
 
-/// Sends one delivery in as many frames as the client's maximum frame size requires.
-async fn write_delivery<S: AsyncWrite + Unpin>(
+/// Sends what waits while the client's window allows, each delivery in as many frames as the
+/// client's maximum frame size requires. The rest stays until the client's next flow.
+async fn send_outgoing<S: AsyncWrite + Unpin>(
     stream: &mut ConnIo<S>,
     session: &mut SessionState,
-    mut tx: Transfer,
 ) -> Result<(), AmqpError> {
-    let payload = std::mem::take(&mut tx.payload);
-    let header = 8 + Performative::Transfer(tx.clone()).encode().len();
-    let room = (stream.peer_max_frame_size as usize)
-        .saturating_sub(header)
-        .max(1);
-    let mut chunks = payload.chunks(room).peekable();
-    loop {
-        tx.payload = chunks.next().unwrap_or_default().to_vec();
-        tx.more = chunks.peek().is_some();
-        let more = tx.more;
-        let frame = Frame::amqp(
-            session.local_channel,
-            Performative::Transfer(tx.clone()).encode(),
-        );
-        write_frame(stream, &frame).await?;
-        session.next_outgoing_id = session.next_outgoing_id.wrapping_add(1);
-        if !more {
-            return Ok(());
+    while let Some(next) = session.outgoing.front_mut() {
+        let (performative, finished) = match next {
+            Outgoing::Flow(flow) => {
+                // It may have waited behind deliveries.
+                flow.next_outgoing_id = session.next_outgoing_id;
+                flow.next_incoming_id = Some(session.next_incoming_id);
+                (Performative::Flow(flow.clone()), true)
+            }
+            Outgoing::Delivery(..) if session.client_window == 0 => return Ok(()),
+            Outgoing::Delivery(delivery, sent) => {
+                let mut part = Transfer {
+                    payload: Vec::new(),
+                    delivery_tag: delivery.delivery_tag.clone(),
+                    state: delivery.state.clone(),
+                    ..*delivery
+                };
+                if *sent > 0 {
+                    // Only the first frame has to name the delivery's tag.
+                    part.delivery_tag = None;
+                }
+                let header = 8 + Performative::Transfer(part.clone()).encode().len();
+                let room = (stream.peer_max_frame_size as usize)
+                    .saturating_sub(header)
+                    .max(1);
+                let end = delivery.payload.len().min(*sent + room);
+                part.payload = delivery.payload[*sent..end].to_vec();
+                part.more = end < delivery.payload.len();
+                *sent = end;
+                session.client_window -= 1;
+                session.next_outgoing_id = session.next_outgoing_id.wrapping_add(1);
+                let finished = !part.more;
+                (Performative::Transfer(part), finished)
+            }
+        };
+        if finished {
+            session.outgoing.pop_front();
         }
-        // Only the first frame has to name the delivery's tag.
-        tx.delivery_tag = None;
+        let frame = Frame::amqp(session.local_channel, performative.encode());
+        write_frame(stream, &frame).await?;
+    }
+    Ok(())
+}
+
+/// How many messages to take from the store. Even large ones should fit in the client's
+/// window, so that messages aren't locked or deleted long before the client can get them.
+fn receive_limit(credit: u32, client_window: u32, peer_max_frame_size: u32) -> usize {
+    let frames = (MAX_MESSAGE_SIZE as u32).div_ceil(peer_max_frame_size) + 1;
+    match client_window {
+        0 => 0,
+        window => credit.min(32).min((window / frames).max(1)) as usize,
     }
 }
 
@@ -615,8 +644,15 @@ pub(crate) async fn pump_deliveries<S: AsyncWrite + Unpin>(
     next_tag: &mut u64,
 ) -> Result<(), AmqpError> {
     for session in sessions.values_mut() {
-        let remote_handles: Vec<u32> = session.links_by_remote.keys().copied().collect();
+        send_outgoing(stream, session).await?;
+        let mut remote_handles: Vec<u32> = session.links_by_remote.keys().copied().collect();
+        let next = remote_handles.partition_point(|handle| *handle <= session.last_served);
+        remote_handles.rotate_left(next);
         for remote_handle in remote_handles {
+            if !session.outgoing.is_empty() {
+                break;
+            }
+            session.last_served = remote_handle;
             // 1. Flush queued `$cbs` or `$management` responses whenever credit > 0.
             let reply_payloads: Vec<(u32, Vec<u8>)> = {
                 let mut out = Vec::new();
@@ -651,15 +687,22 @@ pub(crate) async fn pump_deliveries<S: AsyncWrite + Unpin>(
                     aborted: false,
                     payload,
                 };
-                write_delivery(stream, session, tx).await?;
+                session.outgoing.push_back(Outgoing::Delivery(tx, 0));
             }
+            send_outgoing(stream, session).await?;
 
             // 2. Deliver ready queue messages for QueueOutbound links with credit > 0.
+            let client_window = match session.outgoing.is_empty() {
+                true => session.client_window,
+                false => 0,
+            };
+            let peer_max_frame_size = stream.peer_max_frame_size;
             let queue_pull = session
                 .links_by_remote
                 .get(&remote_handle)
                 .and_then(|link| {
-                    if link.credit == 0 {
+                    let limit = receive_limit(link.credit, client_window, peer_max_frame_size);
+                    if limit == 0 {
                         return None;
                     }
                     if let LinkKind::QueueOutbound {
@@ -676,7 +719,7 @@ pub(crate) async fn pump_deliveries<S: AsyncWrite + Unpin>(
                             *sub_queue,
                             *mode,
                             session_id.clone(),
-                            (link.credit as usize).min(32),
+                            limit,
                         ))
                     } else {
                         None
@@ -736,8 +779,9 @@ pub(crate) async fn pump_deliveries<S: AsyncWrite + Unpin>(
                             aborted: false,
                             payload,
                         };
-                        write_delivery(stream, session, tx).await?;
+                        session.outgoing.push_back(Outgoing::Delivery(tx, 0));
                     }
+                    send_outgoing(stream, session).await?;
                 }
             }
         }

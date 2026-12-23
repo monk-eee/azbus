@@ -5,12 +5,12 @@
 //! A failure names its seed and shows where each connection stood. `AZBUS_FRAMING_SEED=<seed>` repeats that case, and
 //! `AZBUS_FRAMING_CASES=<count>` runs more, starting there or at 0.
 
-use super::partial_frames::{attach, credit, frame, message, queue};
+use super::partial_frames::{attach, frame, message, queue};
 use azbus::amqp_conn::{BrokerState, serve_connection};
 use azbus::store::BrokerStore;
 use azbus::wire::{QueueConfig, SequenceNumber, SubQueue};
 use azbus_amqp::{
-    AmqpMessage, Begin, DeliveryState, Detach, Disposition, Frame, MessageBody, Open,
+    AmqpMessage, Begin, DeliveryState, Detach, Disposition, Flow, Frame, MessageBody, Open,
     PROTOCOL_AMQP, Performative, Role, Transfer,
 };
 use azuniverse_clock::SystemClock;
@@ -559,17 +559,26 @@ async fn receive_all(
     };
     let served = exec::spawn(serve_connection(server, broker.clone()));
     let mut wire = open(frame_size);
+    let mut window = ClientWindow {
+        size: [1, 3, 50, 5000][random.range(0, 3)],
+        left: 0,
+        seen: 0,
+    };
+    window.left = window.size;
     let begin = Performative::Begin(Begin {
         remote_channel: None,
         next_outgoing_id: 0,
-        incoming_window: 1_000_000,
+        incoming_window: window.size,
         outgoing_window: 5000,
         handle_max: 16,
     });
     wire.extend(on_channel(0, &begin));
     wire.extend(on_channel(0, &attach(0, Role::Receiver, name)));
     let batch = u32::try_from(random.range(1, 9)).expect("fits");
-    wire.extend(on_channel(0, &credit(0, batch)));
+    wire.extend(on_channel(
+        0,
+        &Performative::Flow(window.flow(Some((0, 0, batch)))),
+    ));
 
     let (mut read, mut write) = tokio::io::split(io);
     // Write while reading, as clients do: either side may have a full pipe.
@@ -585,7 +594,9 @@ async fn receive_all(
         read.read_exact(&mut [0; 8]).await.expect("header");
         let mut bodies = Vec::new();
         while bodies.len() < count {
-            let Some((id, body)) = read_delivery(&mut read, frame_size).await else {
+            let Some((id, body)) =
+                read_delivery(&mut read, frame_size, &mut window, &requests).await
+            else {
                 continue;
             };
             bodies.push(body);
@@ -604,11 +615,10 @@ async fn receive_all(
             );
             let received = u32::try_from(bodies.len()).expect("fits");
             if received.is_multiple_of(batch) {
-                let Performative::Flow(mut flow) = credit(0, batch) else {
-                    unreachable!()
-                };
-                flow.delivery_count = Some(received);
-                reply.extend(on_channel(0, &Performative::Flow(flow)));
+                reply.extend(on_channel(
+                    0,
+                    &Performative::Flow(window.flow(Some((0, received, batch)))),
+                ));
             }
             requests.send(reply).expect("writer");
         }
@@ -625,20 +635,80 @@ async fn receive_all(
     bodies
 }
 
+/// How many more transfer frames the receiver takes. Once that is used up, it asks for a flow
+/// and renews only after the answer. A transfer before the answer is one too many.
+struct ClientWindow {
+    size: u32,
+    left: u32,
+    seen: u32,
+}
+
+type Requests = tokio::sync::mpsc::UnboundedSender<Vec<u8>>;
+
+impl ClientWindow {
+    fn flow(&self, link: Option<(u32, u32, u32)>) -> Flow {
+        Flow {
+            next_incoming_id: Some(1 + self.seen),
+            incoming_window: self.left,
+            next_outgoing_id: 0,
+            outgoing_window: 5000,
+            handle: link.map(|(handle, _, _)| handle),
+            delivery_count: link.map(|(_, count, _)| count),
+            link_credit: link.map(|(_, _, credit)| credit),
+            available: None,
+            drain: false,
+            echo: false,
+        }
+    }
+
+    /// The next transfer, or `None` for a frame that is neither a transfer nor a flow.
+    async fn transfer(
+        &mut self,
+        io: &mut (impl AsyncRead + Unpin),
+        frame_size: usize,
+        requests: &Requests,
+    ) -> Option<Transfer> {
+        loop {
+            match read_frame(io, frame_size).await.1 {
+                Performative::Flow(answer) => {
+                    assert_eq!(answer.next_outgoing_id, 1 + self.seen, "a frame is missing");
+                    self.left = self.size;
+                    self.send(self.flow(None), requests);
+                }
+                Performative::Transfer(transfer) => {
+                    self.seen += 1;
+                    self.left = self.left.checked_sub(1).expect("more frames than allowed");
+                    if self.left == 0 {
+                        let mut ask = self.flow(None);
+                        ask.echo = true;
+                        self.send(ask, requests);
+                    }
+                    return Some(transfer);
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn send(&self, flow: Flow, requests: &Requests) {
+        let wire = on_channel(0, &Performative::Flow(flow));
+        requests.send(wire).expect("writer");
+    }
+}
+
 /// One whole delivery and its id, or `None` for any other frame.
 async fn read_delivery(
     io: &mut (impl AsyncRead + Unpin),
     frame_size: usize,
+    window: &mut ClientWindow,
+    requests: &Requests,
 ) -> Option<(u32, Vec<u8>)> {
-    let (_, Performative::Transfer(mut part)) = read_frame(io, frame_size).await else {
-        return None;
-    };
+    let mut part = window.transfer(io, frame_size, requests).await?;
     let id = part.delivery_id.expect("the first frame has an id");
     let mut payload = std::mem::take(&mut part.payload);
     while part.more {
-        let (_, Performative::Transfer(next)) = read_frame(io, frame_size).await else {
-            panic!("a delivery was interrupted");
-        };
+        let next = window.transfer(io, frame_size, requests).await;
+        let next = next.expect("a delivery was interrupted");
         assert!(next.delivery_id.is_none_or(|other| other == id));
         payload.extend_from_slice(&next.payload);
         part = next;
