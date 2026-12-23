@@ -1,11 +1,11 @@
-//! Frames that arrive in pieces are read whole, whatever else the broker does meanwhile.
+//! Large messages arrive whole and separate, whatever else happens on the connection.
 
 use azbus::amqp_conn::{BrokerState, serve_connection};
 use azbus::store::BrokerStore;
-use azbus::wire::{EntityName, QueueConfig, SequenceNumber, SubQueue};
+use azbus::wire::{EntityName, NewMessage, QueueConfig, SequenceNumber, SubQueue};
 use azbus_amqp::{
-    AmqpError, AmqpMessage, Attach, Begin, DeliveryState, Frame, MessageBody, Open, PROTOCOL_AMQP,
-    Performative, Role, Terminus, Transfer,
+    AmqpError, AmqpMessage, Attach, Begin, DeliveryState, Detach, Flow, Frame, MessageBody, Open,
+    PROTOCOL_AMQP, Performative, Role, Terminus, Transfer,
 };
 use azuniverse_clock::SystemClock;
 use azuniverse_runtime::boot::{BootOptions, block_on_with};
@@ -23,16 +23,19 @@ struct Client {
 }
 
 impl Client {
-    /// Opens a connection with one sender link to the queue `orders`. The pipe holds only
-    /// 64 bytes, so a finished write means the broker has read all but the last few.
+    /// Opens a connection with one session and a sender link to each of `orders` (handle 0)
+    /// and `other` (handle 1). The pipe holds only 64 bytes, so a finished write means the
+    /// broker has read all but the last few.
     async fn connect() -> Self {
         let store = BrokerStore::open(Location::Memory, Arc::new(SystemClock), exec::spawner())
             .await
             .expect("store");
-        store
-            .ensure_queue(QueueConfig::new(orders()))
-            .await
-            .expect("queue");
+        for name in ["orders", "other"] {
+            store
+                .ensure_queue(QueueConfig::new(queue(name)))
+                .await
+                .expect("queue");
+        }
         let broker = BrokerState::new(store, "partial-frames");
         let (io, server) = tokio::io::duplex(64);
         let connection = exec::spawn(serve_connection(server, broker.clone()));
@@ -57,20 +60,12 @@ impl Client {
             outgoing_window: 2048,
             handle_max: 8,
         });
-        let attach = Performative::Attach(Attach {
-            name: "sender".to_owned(),
-            handle: 0,
-            role: Role::Sender,
-            snd_settle_mode: None,
-            rcv_settle_mode: None,
-            source: Some(Terminus::with_address("client")),
-            target: Some(Terminus::with_address("orders")),
-            is_coordinator: false,
-            initial_delivery_count: Some(0),
-            max_message_size: None,
-            properties: Vec::new(),
-        });
-        for (request, replies) in [(open, 1), (begin, 1), (attach, 2)] {
+        for (request, replies) in [
+            (open, 1),
+            (begin, 1),
+            (attach(0, Role::Sender, "orders"), 2),
+            (attach(1, Role::Sender, "other"), 2),
+        ] {
             client.io.write_all(&frame(&request)).await.expect("write");
             for _ in 0..replies {
                 client.read().await.expect("reply");
@@ -89,21 +84,40 @@ impl Client {
         }
     }
 
+    async fn write(&mut self, performative: &Performative) {
+        let wire = frame(performative);
+        self.io.write_all(&wire).await.expect("write");
+    }
+
+    /// The id of the next message the broker accepts.
+    async fn accepted(&mut self) -> u32 {
+        let reply = self.read().await;
+        let Some(Performative::Disposition(disposition)) = reply else {
+            panic!("expected the message to be accepted, got {reply:?}");
+        };
+        assert_eq!(disposition.state, Some(DeliveryState::Accepted));
+        disposition.first
+    }
+
     /// The next frame, or `None` when the broker closed the connection.
     async fn read(&mut self) -> Option<Performative> {
         let mut header = [0; 8];
-        self.io.read_exact(&mut header).await.ok()?;
-        let size = Frame::validate_header_size(header, 262_144).expect("size");
+        let limit = std::time::Duration::from_secs(20);
+        tokio::time::timeout(limit, self.io.read_exact(&mut header))
+            .await
+            .expect("the broker sent no reply")
+            .ok()?;
+        let size = Frame::validate_header_size(header, 65_536).expect("size");
         let mut body = vec![0; size - 8];
         self.io.read_exact(&mut body).await.ok()?;
-        let frame = Frame::decode_parts(header, &body, 262_144).expect("frame");
+        let frame = Frame::decode_parts(header, &body, 65_536).expect("frame");
         Some(Performative::decode(&frame.body).expect("performative"))
     }
 
-    async fn stored(&self) -> Vec<Vec<u8>> {
+    async fn stored(&self, name: &str) -> Vec<Vec<u8>> {
         self.broker
             .store
-            .peek(orders(), SubQueue::Main, SequenceNumber(0), 10)
+            .peek(queue(name), SubQueue::Main, SequenceNumber(0), 10)
             .await
             .expect("peek")
             .into_iter()
@@ -112,48 +126,91 @@ impl Client {
     }
 }
 
-fn orders() -> EntityName {
-    EntityName::parse("orders").expect("name")
+pub(crate) fn queue(name: &str) -> EntityName {
+    EntityName::parse(name).expect("name")
 }
 
-fn frame(performative: &Performative) -> Vec<u8> {
+pub(crate) fn attach(handle: u32, role: Role, name: &str) -> Performative {
+    let queue = Some(Terminus::with_address(name));
+    let (source, target) = match role {
+        Role::Sender => (None, queue),
+        Role::Receiver => (queue, None),
+    };
+    Performative::Attach(Attach {
+        name: format!("link-{handle}"),
+        handle,
+        role,
+        snd_settle_mode: None,
+        rcv_settle_mode: None,
+        source,
+        target,
+        is_coordinator: false,
+        initial_delivery_count: (role == Role::Sender).then_some(0),
+        max_message_size: None,
+        properties: Vec::new(),
+    })
+}
+
+pub(crate) fn credit(handle: u32, link_credit: u32) -> Performative {
+    Performative::Flow(Flow {
+        next_incoming_id: Some(1),
+        incoming_window: 2048,
+        next_outgoing_id: 1,
+        outgoing_window: 2048,
+        handle: Some(handle),
+        delivery_count: Some(0),
+        link_credit: Some(link_credit),
+        available: None,
+        drain: false,
+        echo: false,
+    })
+}
+
+pub(crate) fn frame(performative: &Performative) -> Vec<u8> {
     Frame::amqp(0, performative.encode())
         .encode()
         .expect("frame")
 }
 
-/// One message as the frames an SDK sends, split where the negotiated size requires.
-fn send(id: u32, body: &[u8]) -> Vec<u8> {
-    let message = AmqpMessage {
+pub(crate) fn message(body: &[u8]) -> Vec<u8> {
+    AmqpMessage {
         body: MessageBody::Data(vec![body.to_vec()]),
         ..AmqpMessage::default()
     }
-    .encode();
-    let mut wire = Vec::new();
+    .encode()
+}
+
+/// One message as the frames an SDK sends, split where the negotiated size requires.
+fn frames(handle: u32, id: u32, body: &[u8]) -> Vec<Vec<u8>> {
+    let message = message(body);
     let mut parts = message.chunks(65_000).peekable();
+    let mut frames = Vec::new();
     while let Some(part) = parts.next() {
-        wire.extend(frame(&Performative::Transfer(Transfer {
-            handle: 0,
+        frames.push(frame(&Performative::Transfer(Transfer {
+            handle,
             delivery_id: Some(id),
             delivery_tag: Some(id.to_be_bytes().to_vec()),
             message_format: 0,
             settled: false,
             more: parts.peek().is_some(),
             state: None,
+            aborted: false,
             payload: part.to_vec(),
         })));
     }
-    wire
+    frames
+}
+
+fn send(id: u32, body: &[u8]) -> Vec<u8> {
+    frames(0, id, body).concat()
 }
 
 async fn assert_accepted(mut client: Client, body: &[u8]) {
-    let reply = client.read().await;
-    let Some(Performative::Disposition(disposition)) = reply else {
-        panic!("expected the message to be accepted, got {reply:?}");
-    };
-    assert_eq!(disposition.first, 1);
-    assert_eq!(disposition.state, Some(DeliveryState::Accepted));
-    assert!(client.stored().await == [body], "stored something else");
+    assert_eq!(client.accepted().await, 1);
+    assert!(
+        client.stored("orders").await == [body],
+        "stored something else"
+    );
     drop(client.io);
     assert_eq!(client.connection.await.expect("task"), Ok(()));
 }
@@ -199,6 +256,165 @@ fn a_connection_that_ends_inside_a_frame_is_an_error() {
             drop(client.io);
             let result = client.connection.await.expect("task");
             assert_eq!(result, Err(AmqpError::Truncated), "{length} bytes");
+        }
+    })
+    .expect("arty boot");
+}
+
+/// The 250 ms check for waiting receivers interrupts reads too.
+#[test]
+fn a_slow_send_survives_a_waiting_receiver_on_the_same_connection() {
+    block_on_with(&BootOptions::new("azbus-slow-send"), |_| async {
+        let body = vec![b'x'; 5000];
+        let mut client = Client::connect().await;
+        client.write(&attach(2, Role::Receiver, "other")).await;
+        client.read().await.expect("attach");
+        client.write(&credit(2, 1)).await;
+        let wire = send(1, &body);
+        client.io.write_all(&wire[..3000]).await.expect("write");
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let _ = client.io.write_all(&wire[3000..]).await;
+        assert_accepted(client, &body).await;
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn large_messages_on_two_links_of_one_session_stay_apart() {
+    block_on_with(&BootOptions::new("azbus-two-links"), |_| async {
+        let (a, b) = (vec![b'a'; LARGE], vec![b'b'; LARGE]);
+        let mut client = Client::connect().await;
+        let (to_orders, to_other) = (frames(0, 1, &a), frames(1, 2, &b));
+        for (first, second) in to_orders.iter().zip(&to_other) {
+            for wire in [first, second] {
+                client.io.write_all(wire).await.expect("write");
+            }
+        }
+        assert_eq!(client.accepted().await, 1);
+        assert_eq!(client.accepted().await, 2);
+        assert!(client.stored("orders").await == [a]);
+        assert!(client.stored("other").await == [b]);
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn an_unfinished_message_ends_with_its_link() {
+    block_on_with(&BootOptions::new("azbus-closed-link"), |_| async {
+        let mut client = Client::connect().await;
+        let unfinished = &frames(0, 1, &vec![b'a'; LARGE])[0];
+        client.io.write_all(unfinished).await.expect("write");
+        let detach = Performative::Detach(Detach {
+            handle: 0,
+            closed: true,
+            error: None,
+        });
+        client.write(&detach).await;
+        assert!(matches!(client.read().await, Some(Performative::Detach(_))));
+
+        let next = frames(1, 2, b"next").concat();
+        client.io.write_all(&next).await.expect("write");
+        assert_eq!(client.accepted().await, 2);
+        assert!(client.stored("orders").await.is_empty());
+        assert_eq!(client.stored("other").await, [b"next"]);
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn a_cancelled_send_is_not_stored() {
+    block_on_with(&BootOptions::new("azbus-aborted"), |_| async {
+        let mut client = Client::connect().await;
+        let unfinished = &frames(0, 1, &vec![b'a'; LARGE])[0];
+        client.io.write_all(unfinished).await.expect("write");
+        let abort = Performative::Transfer(Transfer {
+            handle: 0,
+            delivery_id: Some(1),
+            delivery_tag: None,
+            message_format: 0,
+            settled: false,
+            more: false,
+            state: None,
+            aborted: true,
+            payload: b"ignored".to_vec(),
+        });
+        client.write(&abort).await;
+
+        client.io.write_all(&send(2, b"next")).await.expect("write");
+        assert_eq!(client.accepted().await, 2, "a cancelled send has no reply");
+        assert_eq!(client.stored("orders").await, [b"next"]);
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn a_message_may_reach_the_advertised_size_but_not_exceed_it() {
+    block_on_with(&BootOptions::new("azbus-size-limit"), |_| async {
+        let mut client = Client::connect().await;
+        let limit = 256 * 1024;
+        let overhead = message(&vec![b'x'; limit]).len() - limit;
+        let largest = vec![b'x'; limit - overhead];
+        client
+            .io
+            .write_all(&send(1, &largest))
+            .await
+            .expect("write");
+        assert_eq!(client.accepted().await, 1);
+
+        let too_large = vec![b'y'; limit - overhead + 1];
+        client
+            .io
+            .write_all(&send(2, &too_large))
+            .await
+            .expect("write");
+        let Some(Performative::Disposition(refused)) = client.read().await else {
+            panic!("expected the message to be rejected");
+        };
+        let Some(DeliveryState::Rejected { error: Some(error) }) = refused.state else {
+            panic!("expected an error, got {:?}", refused.state);
+        };
+        assert_eq!(error.condition, "amqp:link:message-size-exceeded");
+        assert!(client.stored("orders").await == [largest]);
+
+        client.io.write_all(&send(3, b"next")).await.expect("write");
+        assert_eq!(client.accepted().await, 3, "the link keeps working");
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn large_deliveries_fit_the_frame_size_of_the_client() {
+    block_on_with(&BootOptions::new("azbus-large-receive"), |_| async {
+        let mut client = Client::connect().await;
+        let bodies = [vec![b'a'; LARGE], b"small".to_vec(), vec![b'c'; 200_000]];
+        let waiting = bodies.iter().map(|body| NewMessage {
+            body: body.clone(),
+            ..NewMessage::default()
+        });
+        let store = &client.broker.store;
+        store
+            .enqueue(queue("orders"), waiting.collect())
+            .await
+            .expect("fill");
+        client.write(&attach(2, Role::Receiver, "orders")).await;
+        client.read().await.expect("attach");
+        client.write(&credit(2, 3)).await;
+
+        for (id, body) in (1..).zip(&bodies) {
+            let mut payload = Vec::new();
+            loop {
+                // `read` refuses frames above the 65,536 bytes this client announced.
+                let Some(Performative::Transfer(part)) = client.read().await else {
+                    panic!("expected a delivery");
+                };
+                assert_eq!(part.delivery_id, Some(id));
+                payload.extend(part.payload);
+                if !part.more {
+                    break;
+                }
+            }
+            let message = AmqpMessage::decode(&payload).expect("message");
+            assert!(message.body == MessageBody::Data(vec![body.clone()]));
         }
     })
     .expect("arty boot");

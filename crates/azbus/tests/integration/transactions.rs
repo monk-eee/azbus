@@ -252,6 +252,7 @@ fn amqp_coordinator_commit_rollback_disconnect_and_atomic_abort() {
                     settled: false,
                     more: false,
                     state: None,
+                    aborted: false,
                     payload: declare_payload.clone(),
                 })
                 .encode(),
@@ -287,6 +288,7 @@ fn amqp_coordinator_commit_rollback_disconnect_and_atomic_abort() {
                         txn_id: tx1.clone(),
                         outcome: None,
                     }),
+                    aborted: false,
                     payload: rolled_back_msg,
                 })
                 .encode(),
@@ -318,6 +320,7 @@ fn amqp_coordinator_commit_rollback_disconnect_and_atomic_abort() {
                     settled: false,
                     more: false,
                     state: None,
+                    aborted: false,
                     payload: rollback_payload,
                 })
                 .encode(),
@@ -346,6 +349,7 @@ fn amqp_coordinator_commit_rollback_disconnect_and_atomic_abort() {
                     settled: false,
                     more: false,
                     state: None,
+                    aborted: false,
                     payload: declare_payload,
                 })
                 .encode(),
@@ -402,6 +406,7 @@ fn amqp_coordinator_commit_rollback_disconnect_and_atomic_abort() {
                         txn_id: tx2.clone(),
                         outcome: None,
                     }),
+                    aborted: false,
                     payload: committed_msg,
                 })
                 .encode(),
@@ -434,6 +439,7 @@ fn amqp_coordinator_commit_rollback_disconnect_and_atomic_abort() {
                     settled: false,
                     more: false,
                     state: None,
+                    aborted: false,
                     payload: commit_payload,
                 })
                 .encode(),

@@ -20,6 +20,8 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
 SDK_DIR = ROOT / "tests" / "sdk"
+# On both sides of a 64 KB frame, several frames, and just under the 256 KB message limit.
+SIZES = "65000,66000,200000,261000"
 
 
 def free_port() -> int:
@@ -44,17 +46,23 @@ def wait_ready(admin_port: int, proc: subprocess.Popen[str], timeout_s: float = 
     raise RuntimeError(f"azbus did not become ready at {url} within {timeout_s}s")
 
 
-def websocket_probe(sdk: str, python_exe: str | None, ca: Path, env: dict[str, str]) -> tuple[list[str], Path]:
-    """Command and directory for the WebSocket probe; makes the SDK trust the local CA through env."""
-    env["AZBUS_CA"] = env["NODE_EXTRA_CA_CERTS"] = env["SSL_CERT_FILE"] = str(ca)
+def large_probe(sdk: str, python_exe: str | None, ca: Path | None, env: dict[str, str]) -> tuple[list[str], Path]:
+    """Command and directory for the large-message probe. With a CA it uses WebSockets and TLS."""
+    env["AZBUS_SIZES"] = SIZES
+    env["AZBUS_TRANSPORT"] = "websocket" if ca else "amqp"
+    if ca:
+        env["AZBUS_CA"] = env["NODE_EXTRA_CA_CERTS"] = env["SSL_CERT_FILE"] = str(ca)
     if sdk == "dotnet":
-        return ["dotnet", "run", "--file", str(SDK_DIR / "dotnet_websocket.cs")], ROOT
+        return ["dotnet", "run", "--file", str(SDK_DIR / "dotnet_large.cs")], ROOT
     if sdk == "python":
-        return [python_exe or sys.executable, str(SDK_DIR / "python" / "probe_websocket.py")], ROOT
+        return [python_exe or sys.executable, str(SDK_DIR / "python" / "probe_large.py")], ROOT
     if sdk == "js":
-        return ["node", "websocket.mjs"], SDK_DIR / "js"
+        return ["node", "large.mjs"], SDK_DIR / "js"
     if sdk == "go":
-        return ["go", "run", "./websocket"], SDK_DIR / "go"
+        return ["go", "run", "./large"], SDK_DIR / "go"
+    command = ["mvn", "-B", "-q", "compile", "exec:java", "-Dexec.mainClass=azbus.LargeProbe"]
+    if ca is None:
+        return command, SDK_DIR / "java"
     # Add the CA to a copy of the default trust store so that Maven can still download packages.
     java_home = Path(env["JAVA_HOME"])
     store = ca.parent / "cacerts"
@@ -65,10 +73,10 @@ def websocket_probe(sdk: str, python_exe: str | None, ca: Path, env: dict[str, s
         check=True,
     )
     env["MAVEN_OPTS"] = f"-Djavax.net.ssl.trustStore={store} -Djavax.net.ssl.trustStorePassword=changeit"
-    return ["mvn", "-B", "-q", "compile", "exec:java", "-Dexec.mainClass=azbus.WebSocketProbe"], SDK_DIR / "java"
+    return command, SDK_DIR / "java"
 
 
-def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Path | None = None, websocket: bool = False) -> int:
+def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Path | None = None, large: str | None = None) -> int:
     amqp_port = free_port()
     http_port = free_port()
     admin_port = free_port()
@@ -100,7 +108,7 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Pat
         seed_path = Path(seed.name)
 
     record_dir = Path(tempfile.mkdtemp(prefix="azbus-rec-")) if record_out else None
-    tls_dir = Path(tempfile.mkdtemp(prefix="azbus-tls-")) if websocket else None
+    tls_dir = Path(tempfile.mkdtemp(prefix="azbus-tls-")) if large == "websocket" else None
     cmd = [
         str(azbus_bin),
         "serve",
@@ -124,8 +132,9 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Pat
     )
     try:
         wait_ready(admin_port, proc)
-        if tls_dir is not None:
-            probe_cmd, cwd = websocket_probe(sdk, python_exe, tls_dir / "azbus-ca.pem", env)
+        if large:
+            ca = tls_dir / "azbus-ca.pem" if tls_dir else None
+            probe_cmd, cwd = large_probe(sdk, python_exe, ca, env)
         elif sdk == "dotnet":
             probe_cmd = ["dotnet", "run", "--file", str(SDK_DIR / "dotnet_spike.cs")]
             cwd = ROOT
@@ -184,9 +193,13 @@ def main() -> int:
     parser.add_argument("--sdk", required=True, choices=["dotnet", "python", "js", "go", "java"])
     parser.add_argument("--python", dest="python_exe", default=None, help="Python interpreter for --sdk python")
     parser.add_argument("--record-out", type=Path, default=None, help="Write sanitized AMQP cassette JSON here")
-    parser.add_argument("--websocket", action="store_true", help="Run the AMQP-over-WebSocket probe over TLS")
+    parser.add_argument(
+        "--large",
+        choices=["amqp", "websocket"],
+        help="Send and receive large messages over this transport (WebSocket uses TLS)",
+    )
     args = parser.parse_args()
-    return run_probe(args.sdk, args.azbus.resolve(), args.python_exe, args.record_out, args.websocket)
+    return run_probe(args.sdk, args.azbus.resolve(), args.python_exe, args.record_out, args.large)
 
 
 if __name__ == "__main__":

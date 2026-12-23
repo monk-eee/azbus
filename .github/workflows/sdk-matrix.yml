@@ -108,7 +108,9 @@ jobs:
           else
             python tests/sdk/run_sdk.py --azbus "$RUNNER_TEMP/azbus-bin/azbus" --sdk "${{ matrix.sdk }}"
           fi
-      - name: Run ${{ matrix.sdk }} probe over WebSocket and TLS
+      - name: Send and receive large messages with ${{ matrix.sdk }} over AMQP and WebSocket
         run: |
-          python tests/sdk/run_sdk.py --azbus "$RUNNER_TEMP/azbus-bin/azbus" --sdk "${{ matrix.sdk }}" \
-            --python "$RUNNER_TEMP/sdk-venv/bin/python" --websocket
+          for transport in amqp websocket; do
+            python tests/sdk/run_sdk.py --azbus "$RUNNER_TEMP/azbus-bin/azbus" --sdk "${{ matrix.sdk }}" \
+              --python "$RUNNER_TEMP/sdk-venv/bin/python" --large "$transport"
+          done

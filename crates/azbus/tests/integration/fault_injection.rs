@@ -240,6 +240,7 @@ fn fault_injection_applies_http_and_amqp_rules_deterministically() {
                     settled: false,
                     more: false,
                     state: None,
+                    aborted: false,
                     payload: msg.encode(),
                 })
                 .encode(),

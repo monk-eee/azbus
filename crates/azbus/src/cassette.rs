@@ -952,6 +952,7 @@ mod tests {
                 settled: false,
                 more: false,
                 state: None,
+                aborted: false,
                 payload: cbs_msg.encode(),
             })
             .encode(),

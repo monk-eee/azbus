@@ -105,6 +105,7 @@ fn all_transport_performatives_roundtrip() {
                 txn_id: b"tx-1".to_vec(),
                 outcome: Some(Box::new(DeliveryState::Accepted)),
             }),
+            aborted: false,
             payload: b"payload".to_vec(),
         }),
         Performative::Disposition(Disposition {

@@ -24,6 +24,8 @@ use tokio::sync::Notify;
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_MAX_FRAME_SIZE: u32 = 262_144;
+/// The Azure Service Bus Standard limit for one message or batch, including properties.
+pub(crate) const MAX_MESSAGE_SIZE: usize = 256 * 1024;
 pub(crate) const INITIAL_RECEIVER_CREDIT: u32 = 1000;
 pub(crate) const SESSION_WINDOW: u32 = 2048;
 
@@ -96,6 +98,8 @@ pub(crate) struct ConnIo<S> {
     pub(crate) rec: Option<ConnectionRecorder>,
     /// The start of a frame that has not fully arrived.
     partial: Vec<u8>,
+    /// The largest frame the client accepts.
+    pub(crate) peer_max_frame_size: u32,
 }
 
 impl<S: AsyncRead + Unpin> ConnIo<S> {
@@ -227,15 +231,18 @@ pub(crate) struct LinkState {
     pub(crate) delivery_count: u32,
     pub(crate) credit: u32,
     pub(crate) kind: LinkKind,
+    /// A message whose frames have not all arrived. It ends with its link.
+    pub(crate) pending: Option<PendingTransfer>,
 }
 
 #[derive(Debug)]
 pub(crate) struct PendingTransfer {
-    pub(crate) handle: u32,
     pub(crate) delivery_id: u32,
     pub(crate) message_format: u32,
     pub(crate) settled: bool,
     pub(crate) state: Option<DeliveryState>,
+    /// Bytes received so far. `payload` is dropped once this passes the limit.
+    pub(crate) size: usize,
     pub(crate) payload: Vec<u8>,
 }
 
@@ -249,10 +256,11 @@ pub(crate) struct UnsettledDelivery {
 pub(crate) struct SessionState {
     pub(crate) local_channel: u16,
     pub(crate) next_incoming_id: u32,
+    /// Counts transfer frames; a large delivery uses several.
     pub(crate) next_outgoing_id: u32,
+    pub(crate) next_delivery_id: u32,
     pub(crate) next_local_handle: u32,
     pub(crate) links_by_remote: BTreeMap<u32, LinkState>,
-    pub(crate) pending_transfer: Option<PendingTransfer>,
     pub(crate) unsettled: BTreeMap<u32, UnsettledDelivery>,
 }
 
@@ -262,9 +270,9 @@ impl SessionState {
             local_channel,
             next_incoming_id: remote_next_outgoing_id,
             next_outgoing_id: 1,
+            next_delivery_id: 1,
             next_local_handle: 0,
             links_by_remote: BTreeMap::new(),
-            pending_transfer: None,
             unsettled: BTreeMap::new(),
         }
     }
@@ -284,6 +292,7 @@ where
         stream,
         rec,
         partial: Vec::new(),
+        peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
     };
     let mut held_sessions: Vec<(EntityName, String, String)> = Vec::new();
     let result = serve_connection_inner(&mut io, &broker, &conn_owner, &mut held_sessions).await;
@@ -401,6 +410,7 @@ where
                     .max_frame_size
                     .clamp(512, MAX_FRAME_SIZE)
                     .min(DEFAULT_MAX_FRAME_SIZE);
+                io.peer_max_frame_size = negotiated_max_frame;
                 let reply = Performative::Open(Open {
                     container_id: broker.container_id.clone(),
                     hostname: None,
@@ -698,7 +708,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                 } else {
                     None
                 },
-                max_message_size: Some(262_144),
+                max_message_size: Some(MAX_MESSAGE_SIZE as u64),
                 properties: client_attach.properties.clone(),
             });
             write_frame(stream, &Frame::amqp(session.local_channel, reply.encode())).await?;
@@ -717,6 +727,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                     delivery_count: client_attach.initial_delivery_count.unwrap_or(0),
                     credit,
                     kind,
+                    pending: None,
                 },
             );
 

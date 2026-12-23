@@ -410,6 +410,7 @@ fn amqp_over_websockets_sends_and_receives_message() {
                 settled: false,
                 more: false,
                 state: None,
+                aborted: false,
                 payload: msg.encode(),
             })
             .encode(),
@@ -567,6 +568,7 @@ fn a_large_websocket_send_survives_activity_on_other_queues() {
                 settled: false,
                 more: false,
                 state: None,
+                aborted: false,
                 payload: data_msg("up", &body).encode(),
             }),
         ] {
@@ -666,6 +668,7 @@ fn websocket_carries_large_messages_both_ways_at_once() {
                     settled: false,
                     more: false,
                     state: None,
+                    aborted: false,
                     payload: data_msg("up", &vec![b'u'; SIZE]).encode(),
                 }));
                 write
@@ -855,6 +858,7 @@ fn tls_generate_serves_amqps_and_https_atompub_with_local_ca() {
                         settled: false,
                         more: false,
                         state: None,
+                        aborted: false,
                         payload: msg.encode(),
                     })
                     .encode(),
