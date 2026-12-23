@@ -72,7 +72,7 @@ curl --noproxy 127.0.0.1 --fail http://127.0.0.1:10042/readyz
 curl --noproxy 127.0.0.1 --fail 'http://127.0.0.1:10041/orders?api-version=2021-05'
 ```
 
-For durable state, pass `--location ./data`. Copy that directory before you upgrade to a new version: 0.2.0 changes its format, and older versions can't open it afterwards. To seed queues, topics, subscriptions, and SQL-92 rules declaratively, pass `--seed azbus.toml` (or `--import-ms-config Config.json` to reuse an existing Microsoft Service Bus emulator config).
+For durable state, pass `--location ./data`. Stop Azbus and copy that directory before you upgrade to a new version: 0.2.0 changes its format, and older versions can't open it afterwards. To seed queues, topics, subscriptions, and SQL-92 rules declaratively, pass `--seed azbus.toml` (or `--import-ms-config Config.json` to reuse an existing Microsoft Service Bus emulator config).
 
 ## Interoperability with Azuniverse
 
@@ -95,12 +95,12 @@ azbus serve --in-memory --queue orders \
 
 | Product | Azure service | Default ports | Latest |
 | --- | --- | --- | --- |
-| **[Azuniverse](https://github.com/monk-eee/azuniverse)** | Optional shared host, local CA, `TestClock` fan-out & Workbench `/ui` | `10010` admin/UI, `10011` identity | `v0.3.0` |
-| **[Azuifer](https://github.com/monk-eee/azuifer)** | Azure Storage (Blob, Queue, Table, DFS, Files) | `10000`–`10004` data, `10005` admin | `v0.5.2` |
-| **[Azcipher](https://github.com/monk-eee/azcipher)** | Azure Key Vault (Secrets, Keys, Certificates) | `10020` HTTPS, `10021` admin | `v0.2.0` |
+| **[Azuniverse](https://github.com/monk-eee/azuniverse)** | Optional shared host, local CA, `TestClock` fan-out & Workbench `/ui` | `10010` admin/UI, `10011` identity | `v0.3.7` |
+| **[Azuifer](https://github.com/monk-eee/azuifer)** | Azure Storage (Blob, Queue, Table, DFS, Files) | `10000`–`10004` data, `10005` admin | `v0.5.3` |
+| **[Azcipher](https://github.com/monk-eee/azcipher)** | Azure Key Vault (Secrets, Keys, Certificates) | `10020` HTTPS, `10021` admin | `v0.2.4` |
 | **Azbus** *(this repo)* | Azure Service Bus (AMQP 1.0, AtomPub, WebSockets) | `10040` AMQP, `10041` HTTP, `10042` admin | `v0.2.0` |
-| **[Azguard](https://github.com/monk-eee/azguard)** | Microsoft Entra ID (OIDC, OAuth 2.0, Managed Identity, MISE) | `10050` OIDC, `10051` admin | `v0.1.3` |
-| **[Azcrate](https://github.com/monk-eee/azcrate)** | Azure Container Registry (OCI v2 & `/acr/v1/*`) | `10060` HTTPS, `10061` admin | `v0.1.2` |
+| **[Azguard](https://github.com/monk-eee/azguard)** | Microsoft Entra ID (OIDC, OAuth 2.0, Managed Identity, MISE) | `10050` OIDC, `10051` admin | `v0.3.0` |
+| **[Azcrate](https://github.com/monk-eee/azcrate)** | Azure Container Registry (OCI v2 & `/acr/v1/*`) | `10060` HTTPS, `10061` admin | `v0.1.4` |
 
 ## Use in CI (GitHub Actions & Azure DevOps)
 
