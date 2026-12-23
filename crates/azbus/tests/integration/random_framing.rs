@@ -573,7 +573,13 @@ async fn receive_all(
         handle_max: 16,
     });
     wire.extend(on_channel(0, &begin));
-    wire.extend(on_channel(0, &attach(0, Role::Receiver, name)));
+    let mut receiver = attach(0, Role::Receiver, name);
+    let delete = random.chance(30);
+    if delete && let Performative::Attach(receiver) = &mut receiver {
+        // Receive-and-delete: Azbus settles, and the client only renews its credit.
+        receiver.snd_settle_mode = Some(1);
+    }
+    wire.extend(on_channel(0, &receiver));
     let batch = u32::try_from(random.range(1, 9)).expect("fits");
     wire.extend(on_channel(
         0,
@@ -594,25 +600,27 @@ async fn receive_all(
         read.read_exact(&mut [0; 8]).await.expect("header");
         let mut bodies = Vec::new();
         while bodies.len() < count {
-            let Some((id, body)) =
+            let Some((id, settled, body)) =
                 read_delivery(&mut read, frame_size, &mut window, &requests).await
             else {
                 continue;
             };
+            assert_eq!(settled, delete);
             bodies.push(body);
             let left = batch - u32::try_from(bodies.len()).expect("fits") % batch;
             let text = format!("delivery {id}, {} of {count}, credit {left}", bodies.len());
             progress.note(&label, "last received", text);
-            let mut reply = on_channel(
-                0,
-                &Performative::Disposition(Disposition {
+            let mut reply = Vec::new();
+            if !delete {
+                let accepted = Performative::Disposition(Disposition {
                     role: Role::Receiver,
                     first: id,
                     last: None,
                     settled: true,
                     state: Some(DeliveryState::Accepted),
-                }),
-            );
+                });
+                reply.extend(on_channel(0, &accepted));
+            }
             let received = u32::try_from(bodies.len()).expect("fits");
             if received.is_multiple_of(batch) {
                 reply.extend(on_channel(
@@ -696,15 +704,16 @@ impl ClientWindow {
     }
 }
 
-/// One whole delivery and its id, or `None` for any other frame.
+/// One whole delivery with its id and whether it is settled, or `None` for any other frame.
 async fn read_delivery(
     io: &mut (impl AsyncRead + Unpin),
     frame_size: usize,
     window: &mut ClientWindow,
     requests: &Requests,
-) -> Option<(u32, Vec<u8>)> {
+) -> Option<(u32, bool, Vec<u8>)> {
     let mut part = window.transfer(io, frame_size, requests).await?;
     let id = part.delivery_id.expect("the first frame has an id");
+    let settled = part.settled;
     let mut payload = std::mem::take(&mut part.payload);
     while part.more {
         let next = window.transfer(io, frame_size, requests).await;
@@ -716,7 +725,7 @@ async fn read_delivery(
     let MessageBody::Data(data) = AmqpMessage::decode(&payload).expect("message").body else {
         panic!("expected a data body");
     };
-    Some((id, data.concat()))
+    Some((id, settled, data.concat()))
 }
 
 async fn run_case(seed: u64, store: BrokerStore, progress: Arc<Progress>) {

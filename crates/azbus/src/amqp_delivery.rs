@@ -649,7 +649,8 @@ pub(crate) async fn pump_deliveries<S: AsyncWrite + Unpin>(
         let next = remote_handles.partition_point(|handle| *handle <= session.last_served);
         remote_handles.rotate_left(next);
         for remote_handle in remote_handles {
-            if !session.outgoing.is_empty() {
+            // A link that can't send yet keeps its turn.
+            if !session.outgoing.is_empty() || session.client_window == 0 {
                 break;
             }
             session.last_served = remote_handle;

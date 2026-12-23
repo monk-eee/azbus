@@ -855,8 +855,10 @@ async fn handle_flow<S: AsyncWrite + Unpin>(
             if link.role == Role::Sender {
                 if let Some(new_credit) = flow.link_credit {
                     let remote_dc = flow.delivery_count.unwrap_or(link.delivery_count);
-                    let limit = remote_dc.wrapping_add(new_credit);
-                    link.credit = limit.wrapping_sub(link.delivery_count);
+                    // Negative when the client lowered its credit below what is on the way.
+                    let on_the_way = link.delivery_count.wrapping_sub(remote_dc).cast_signed();
+                    let left = i64::from(new_credit) - i64::from(on_the_way);
+                    link.credit = u32::try_from(left.max(0)).unwrap_or(u32::MAX);
                 }
                 if flow.drain && link.credit > 0 {
                     link.delivery_count = link.delivery_count.wrapping_add(link.credit);

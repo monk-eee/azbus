@@ -629,3 +629,70 @@ fn a_link_that_closes_takes_its_waiting_delivery_with_it() {
     })
     .expect("arty boot");
 }
+
+#[test]
+fn two_busy_links_take_turns_when_the_window_opens_one_frame_at_a_time() {
+    block_on_with(&BootOptions::new("azbus-client-window-turns"), |_| async {
+        let mut client = Client::connect().await;
+        client.receive_later(&vec![b"orders".to_vec(); 5]).await;
+        for id in 6..=10 {
+            let wire = frames(1, id, b"other").concat();
+            client.write_interrupted(&wire).await;
+            assert_eq!(client.accepted().await, id);
+        }
+        client.write(&attach(3, Role::Receiver, "other")).await;
+        client.read().await.expect("attached");
+        for handle in [2, 3] {
+            let credit = client_flow(0, 0, Some((handle, 5)));
+            client.write(&Performative::Flow(credit)).await;
+        }
+        let mut received = Vec::new();
+        for seen in 0..6 {
+            let flow = client_flow(seen, 1, None);
+            client.write(&Performative::Flow(flow)).await;
+            received.push(body_of(&client.transfer().await.payload));
+        }
+        let from_orders = received.iter().filter(|body| *body == b"orders").count();
+        assert_eq!(from_orders, 3, "{received:?}");
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn a_client_can_lower_its_credit_below_what_is_on_the_way() {
+    block_on_with(&BootOptions::new("azbus-lower-credit"), |_| async {
+        let mut client = Client::connect().await;
+        client.receive_later(&vec![b"x".to_vec(); 10]).await;
+        let credit = client_flow(0, 100, Some((2, 5)));
+        client.write(&Performative::Flow(credit)).await;
+        for _ in 0..5 {
+            client.transfer().await;
+        }
+        // The client has seen two messages and wants one more, but five were sent.
+        let mut lower = client_flow(2, 100, Some((2, 1)));
+        lower.delivery_count = Some(2);
+        lower.echo = true;
+        for flow in [
+            lower,
+            Flow {
+                echo: true,
+                ..client_flow(5, 100, None)
+            },
+        ] {
+            client.write(&Performative::Flow(flow)).await;
+            let reply = client.read().await;
+            let Some(Performative::Flow(answer)) = reply else {
+                panic!("expected no message, got {reply:?}");
+            };
+            assert!(answer.link_credit.is_none_or(|credit| credit == 0));
+        }
+        // Without a limit, the rest arrives.
+        let mut more = client_flow(5, 100, Some((2, u32::MAX)));
+        more.delivery_count = Some(5);
+        client.write(&Performative::Flow(more)).await;
+        for _ in 0..5 {
+            client.transfer().await;
+        }
+    })
+    .expect("arty boot");
+}
