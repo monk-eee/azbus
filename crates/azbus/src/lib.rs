@@ -354,6 +354,8 @@ pub async fn start_server(
                         }
                         Err(err) => {
                             warn!(error = %err, "AMQP accept failed");
+                            // Out of open files, for example. An instant retry would fail again.
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
                         }
                     }
                 }
