@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -17,7 +17,7 @@ publish = ["crates-io"]
 
 [workspace.dependencies]
 # Internal workspace crate (exact versioned path pin for publish readiness).
-azbus-amqp = { version = "=0.1.4", path = "crates/azbus-amqp" }
+azbus-amqp = { version = "=0.1.5", path = "crates/azbus-amqp" }
 
 # Published Azuniverse platform crates (exact pins; never git dependencies).
 azuniverse-bench = { version = "=0.3.6" }
