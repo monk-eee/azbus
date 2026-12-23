@@ -172,6 +172,20 @@ Every port can be overridden via CLI flags (`--amqp-port`, `--http-port`, `--adm
 | `10041` | HTTP/HTTPS listener (AtomPub Administration REST, HTTP Data Plane, AMQP-over-WebSockets) |
 | `10042` | Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/metrics`) |
 
+## Host names and web apps
+
+The HTTP and WebSocket listener (`10041`) refuses requests from other websites with `403`. The check runs before authentication, so it applies in every `--auth` mode. AMQP on `10040` doesn't use HTTP and isn't affected.
+
+| How you reach Azbus | What to set |
+| --- | --- |
+| `localhost`, any IP address, a Compose or Kubernetes service name such as `azbus`, `host.docker.internal`, `host.containers.internal`, or a name ending in `.localhost`, `.internal`, `.local`, `.invalid`, `.test` or `.servicebus.windows.net` | Nothing. Any port works, so you can publish `10041` on another port. |
+| Another host name, such as `bus.example.com` | `--allow-host bus.example.com` |
+| A web app in the browser, such as one served from `http://localhost:3000` | `--allow-origin http://localhost:3000` |
+
+Repeat a flag for each value, or use the comma-separated environment variables `AZBUS_ALLOW_HOST` and `AZBUS_ALLOW_ORIGIN`. Flags and variables add up. Values are exact: no wildcards, no port in a host name, and `null` is never accepted as an origin.
+
+Only add names and web apps you trust. They get the same access as any local program. `--allow-origin` lets a web app open the WebSocket endpoint. Azbus doesn't send CORS headers, so browsers still block web apps from reading its HTTP responses.
+
 ## Workspace crates
 
 | Crate | Responsibility |

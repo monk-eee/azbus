@@ -42,6 +42,7 @@ fn base_options(tls: Option<azuniverse_tls::Settings>, queues: Vec<EntityName>) 
         record_sdk: None,
         tls,
         auth: azbus::auth::AuthOptions::default(),
+        http_access: azbus::http_guard::HttpAccess::default(),
         import_ms_config: None,
         events_endpoint: None,
         host_admin_url: None,

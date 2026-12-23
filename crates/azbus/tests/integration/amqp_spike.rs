@@ -65,6 +65,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             record_sdk: None,
             tls: None,
             auth: azbus::auth::AuthOptions::default(),
+            http_access: azbus::http_guard::HttpAccess::default(),
             import_ms_config: None,
             events_endpoint: None,
             host_admin_url: None,

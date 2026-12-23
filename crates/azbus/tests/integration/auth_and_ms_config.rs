@@ -110,6 +110,7 @@ fn server_opts(auth: AuthOptions, queues: Vec<EntityName>) -> ServerOptions {
         record_sdk: None,
         tls: None,
         auth,
+        http_access: azbus::http_guard::HttpAccess::default(),
         import_ms_config: None,
         events_endpoint: None,
         host_admin_url: None,

@@ -9,6 +9,7 @@ use crate::atompub_xml::{
     render_topic_feed,
 };
 use crate::auth::{AuthContext, AuthFailure, Operation};
+use crate::http_guard::{HttpAccess, guard};
 use crate::store::BrokerStore;
 use crate::wire::{
     BrokerMessage, EntityName, LockToken, NewMessage, PropertyValue, ReceiveMode, SequenceNumber,
@@ -21,6 +22,7 @@ use axum::extract::State;
 use axum::http::{
     HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header,
 };
+use axum::middleware::from_fn_with_state;
 use axum::routing::get;
 use ring::rand::{SecureRandom as _, SystemRandom};
 use serde_json::{Map, Value as JsonValue};
@@ -43,6 +45,7 @@ pub struct HttpState {
     pub faults: Option<std::sync::Arc<azuniverse_faults::Faults>>,
     pub namespace_name: String,
     pub is_tls: bool,
+    pub access: HttpAccess,
 }
 
 /// Builds the Axum router served by `azuniverse_runtime::serve_arty` on port `10041`.
@@ -52,14 +55,16 @@ pub fn build_http_router(state: HttpState) -> Router {
         .as_ref()
         .and_then(AuthContext::local_issuer)
         .map(azuniverse_identity::LocalIssuer::router);
+    let access = std::sync::Arc::new(state.access.clone());
     let router = Router::new()
         .route("/$servicebus/websocket", get(ws_amqp_handler))
         .fallback(handle_http_request)
         .with_state(state);
-    match issuer_router {
+    let router = match issuer_router {
         Some(issuer) => issuer.merge(router),
         None => router,
-    }
+    };
+    router.layer(from_fn_with_state(access, guard))
 }
 
 async fn handle_http_request(State(state): State<HttpState>, req: Request<Body>) -> Response<Body> {
@@ -977,7 +982,7 @@ fn xml_ok(status: StatusCode, content_type: &str, body: String) -> Response<Body
         .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
-fn xml_error(status: StatusCode, detail: &str) -> Response<Body> {
+pub(crate) fn xml_error(status: StatusCode, detail: &str) -> Response<Body> {
     xml_ok(
         status,
         CONTENT_TYPE_XML,
