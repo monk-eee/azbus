@@ -111,6 +111,7 @@ fn server_opts(auth: AuthOptions, queues: Vec<EntityName>) -> ServerOptions {
         tls: None,
         auth,
         http_access: azbus::http_guard::HttpAccess::default(),
+        admin_access: azuniverse_runtime::AdminAccess::new(),
         import_ms_config: None,
         events_endpoint: None,
         host_admin_url: None,

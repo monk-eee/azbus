@@ -42,6 +42,7 @@ fn options(auth: AuthOptions, http_access: HttpAccess) -> ServerOptions {
         tls: None,
         auth,
         http_access,
+        admin_access: azuniverse_runtime::AdminAccess::new(),
         import_ms_config: None,
         events_endpoint: None,
         host_admin_url: None,
@@ -252,6 +253,59 @@ fn the_rule_comes_before_authentication_and_covers_the_local_issuer() {
     .expect("arty boot");
 }
 
+#[test]
+fn the_admin_listener_refuses_other_websites_too() {
+    block_on_with(&BootOptions::new("azbus-guard-admin"), |_| async {
+        let mut options = options(AuthOptions::default(), HttpAccess::default());
+        options.runtime.fault_injection = true;
+        let server = start_server(&options, Arc::new(SystemClock))
+            .await
+            .expect("start");
+        let data = server.http_addr.to_string();
+        let (status, _) = send(
+            server.http_addr,
+            "POST /orders/messages",
+            &[("Host", &data)],
+            "private",
+        )
+        .await;
+        assert_eq!(status, 201);
+
+        let addr = server.admin_addr;
+        let own = addr.to_string();
+        let rule =
+            r#"{"service":"servicebus","method":"POST","path_prefix":"/orders","status":503}"#;
+        for (headers, _) in foreign(&own) {
+            let mut headers = borrowed(&headers);
+            headers.push(("Content-Type", "text/plain"));
+            for (line, body) in [
+                ("GET /admin/peek/orders", ""),
+                ("GET /status", ""),
+                ("POST /faults", rule),
+                ("GET /faults", ""),
+            ] {
+                let (status, text) = send(addr, line, &headers, body).await;
+                assert_eq!(status, 403, "{line} {headers:?}: {text}");
+                assert!(!text.contains("private"), "{line} {headers:?}: {text}");
+            }
+        }
+
+        let local = [("Host", own.as_str())];
+        let (status, rules) = send(addr, "GET /faults", &local, "").await;
+        assert_eq!(status, 200);
+        assert!(!rules.contains("503"), "a rule was added: {rules}");
+        let (status, text) = send(addr, "GET /admin/peek/orders", &local, "").await;
+        assert_eq!(status, 200, "{text}");
+        let (status, text) = send(addr, "POST /faults", &local, rule).await;
+        assert_eq!(status, 201, "{text}");
+        // Container probes send their own host name.
+        let probe = [("Host", FOREIGN_HOST)];
+        assert_eq!(send(addr, "GET /readyz", &probe, "").await.0, 200);
+        server.stop().await;
+    })
+    .expect("arty boot");
+}
+
 fn serve_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_azbus"));
     command
@@ -269,6 +323,8 @@ fn flags_and_environment_add_names_together() {
     let mut child = serve_command()
         .args(["--allow-host", "flag.example"])
         .args(["--allow-origin", "http://localhost:3000"])
+        .args(["--allow-admin-host", "admin-flag.example"])
+        .env("AZBUS_ALLOW_ADMIN_HOST", "admin-env.example")
         .env("AZBUS_ALLOW_HOST", "env1.example, env2.example")
         .env("AZBUS_ALLOW_ORIGIN", "http://localhost:4000")
         .spawn()
@@ -282,18 +338,24 @@ fn flags_and_environment_add_names_together() {
         .and_then(|(_, rest)| rest.split(',').next())
         .and_then(|addr| addr.parse().ok())
         .expect("HTTP address in banner");
+    let admin: SocketAddr = banner
+        .rsplit_once("Admin: http://")
+        .and_then(|(_, addr)| addr.trim().parse().ok())
+        .expect("admin address in banner");
 
-    let status = |host: &str, origin: &str| {
+    let status_at = |addr: SocketAddr, path: &str, host: &str, origin: &str| {
         let mut stream = std::net::TcpStream::connect(addr).expect("connect");
         write!(
             stream,
-            "GET /$namespaceinfo HTTP/1.1\r\nHost: {host}\r\n{origin}Connection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\n{origin}Connection: close\r\n\r\n"
         )
         .expect("write");
         let mut text = String::new();
         stream.read_to_string(&mut text).expect("read");
         text.split_whitespace().nth(1).map(str::to_owned)
     };
+    let status = |host: &str, origin: &str| status_at(addr, "/$namespaceinfo", host, origin);
+    let admin_status = |host: &str| status_at(admin, "/status", host, "");
     let results = [
         status("flag.example", ""),
         status("env1.example", ""),
@@ -302,10 +364,17 @@ fn flags_and_environment_add_names_together() {
         status("localhost", "Origin: http://localhost:4000\r\n"),
         status("other.example", ""),
         status("localhost", "Origin: http://localhost:5000\r\n"),
+        admin_status("admin-flag.example"),
+        admin_status("admin-env.example"),
+        // Each listener has its own names.
+        admin_status("flag.example"),
+        status("admin-flag.example", ""),
     ];
     drop(child.stdin.take());
     assert!(child.wait().expect("exit").success());
-    let expected = ["200", "200", "200", "200", "200", "403", "403"];
+    let expected = [
+        "200", "200", "200", "200", "200", "403", "403", "200", "200", "403", "403",
+    ];
     assert_eq!(results.map(|s| s.expect("status")), expected);
 }
 
@@ -314,6 +383,7 @@ fn an_invalid_setting_stops_startup_and_is_named() {
     for (name, value) in [
         ("AZBUS_ALLOW_HOST", "*.example"),
         ("AZBUS_ALLOW_ORIGIN", "null"),
+        ("AZBUS_ALLOW_ADMIN_HOST", "http://admin.example"),
     ] {
         let output = serve_command()
             .env(name, value)

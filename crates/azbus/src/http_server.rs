@@ -9,7 +9,7 @@ use crate::atompub_xml::{
     render_topic_feed,
 };
 use crate::auth::{AuthContext, AuthFailure, Operation};
-use crate::http_guard::{HttpAccess, guard};
+use crate::http_guard::{Guard, HttpAccess, guard};
 use crate::store::BrokerStore;
 use crate::wire::{
     BrokerMessage, EntityName, LockToken, NewMessage, PropertyValue, ReceiveMode, SequenceNumber,
@@ -55,7 +55,7 @@ pub fn build_http_router(state: HttpState) -> Router {
         .as_ref()
         .and_then(AuthContext::local_issuer)
         .map(azuniverse_identity::LocalIssuer::router);
-    let access = std::sync::Arc::new(state.access.clone());
+    let access = std::sync::Arc::new(Guard::new(&state.access));
     let router = Router::new()
         .route("/$servicebus/websocket", get(ws_amqp_handler))
         // The .NET SDK adds a trailing slash.

@@ -3,23 +3,21 @@
 use crate::auth::{AuthMode, AuthOptions, AuthzMode, SasRule};
 use crate::conformance;
 use crate::http_guard::{
-    ALLOW_HOST_ENV, ALLOW_ORIGIN_ENV, AllowedHost, AllowedOrigin, HttpAccess, InvalidSetting,
-    parse_list,
+    ALLOW_ADMIN_HOST_ENV, ALLOW_HOST_ENV, ALLOW_ORIGIN_ENV, HttpAccess, parse_origins,
 };
 use crate::store::BROKER_SCHEMA;
 use crate::wire::EntityName;
 use crate::{DEFAULT_ADMIN_PORT, DEFAULT_AMQP_PORT, DEFAULT_HTTP_PORT, ServerOptions, run_serve};
 use azuniverse_runtime::boot::{BootOptions, block_on_with, disable_seismograph_recording};
 use azuniverse_runtime::{
-    ConformanceCommand, ConformanceFormat, RuntimeArgs, RuntimeDefaults, admin_get, init_logging,
-    validate_bind_safety,
+    AdminAccessArgs, AllowedHost, ConformanceCommand, ConformanceFormat, RuntimeArgs,
+    RuntimeDefaults, WebOrigin, admin_get, init_logging, validate_bind_safety,
 };
 use azuniverse_store::{DiskLayout, inspect, require_directory};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ohno::{AppError, IntoAppError as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::str::FromStr;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -74,7 +72,9 @@ struct ServeCmd {
     allow_hosts: Vec<AllowedHost>,
     /// Accept HTTP and WebSocket requests from a web app at this origin, e.g. `http://localhost:3000` (repeatable; also `AZBUS_ALLOW_ORIGIN`, comma-separated).
     #[arg(long = "allow-origin", value_name = "ORIGIN")]
-    allow_origins: Vec<AllowedOrigin>,
+    allow_origins: Vec<WebOrigin>,
+    #[command(flatten)]
+    admin_access: AdminAccessArgs,
     /// Pre-create one or more queues at startup (repeatable).
     #[arg(long = "queue", value_name = "NAME")]
     queues: Vec<String>,
@@ -259,8 +259,18 @@ fn run() -> Result<(), AppError> {
                 hosts: args.allow_hosts,
                 origins: args.allow_origins,
             };
-            http_access.hosts.extend(env_list(ALLOW_HOST_ENV)?);
-            http_access.origins.extend(env_list(ALLOW_ORIGIN_ENV)?);
+            http_access.hosts.extend(
+                AllowedHost::parse_list(&env_value(ALLOW_HOST_ENV)?)
+                    .into_app_err(format!("invalid {ALLOW_HOST_ENV}"))?,
+            );
+            http_access.origins.extend(
+                parse_origins(&env_value(ALLOW_ORIGIN_ENV)?)
+                    .into_app_err(format!("invalid {ALLOW_ORIGIN_ENV}"))?,
+            );
+            let admin_access = args
+                .admin_access
+                .resolve(Some(&env_value(ALLOW_ADMIN_HOST_ENV)?))
+                .into_app_err(format!("invalid {ALLOW_ADMIN_HOST_ENV}"))?;
 
             let host_admin_url = std::env::var(crate::host_reg::ADMIN_URL_ENV)
                 .ok()
@@ -278,6 +288,7 @@ fn run() -> Result<(), AppError> {
                 tls,
                 auth,
                 http_access,
+                admin_access,
                 import_ms_config: args.import_ms_config,
                 events_endpoint: args.events_endpoint,
                 host_admin_url,
@@ -359,11 +370,11 @@ fn run() -> Result<(), AppError> {
     }
 }
 
-/// Reads a comma-separated list from the environment; unset means empty.
-fn env_list<T: FromStr<Err = InvalidSetting>>(name: &str) -> Result<Vec<T>, AppError> {
+/// Reads an environment variable; unset means empty.
+fn env_value(name: &str) -> Result<String, AppError> {
     match std::env::var(name) {
-        Ok(raw) => parse_list(&raw).into_app_err(format!("invalid {name}")),
-        Err(std::env::VarError::NotPresent) => Ok(Vec::new()),
+        Ok(value) => Ok(value),
+        Err(std::env::VarError::NotPresent) => Ok(String::new()),
         Err(err) => Err(err).into_app_err(format!("invalid {name}")),
     }
 }

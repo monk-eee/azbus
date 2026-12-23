@@ -91,6 +91,7 @@ fn make_opts(fault_injection: bool, queues: Vec<EntityName>) -> ServerOptions {
         tls: None,
         auth: AuthOptions::default(),
         http_access: azbus::http_guard::HttpAccess::default(),
+        admin_access: azuniverse_runtime::AdminAccess::new(),
         import_ms_config: None,
         events_endpoint: None,
         host_admin_url: None,

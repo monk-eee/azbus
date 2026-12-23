@@ -42,7 +42,8 @@ use crate::wire::{EntityName, QueueConfig};
 use axum::serve::ListenerExt as _;
 use azuniverse_clock::{Clock, SystemClock};
 use azuniverse_runtime::{
-    Admin, RuntimeConfig, Shutdown, bind_admin, exec, serve_admin, serve_arty, shutdown_on_signal,
+    Admin, AdminAccess, RuntimeConfig, Shutdown, bind_admin, exec, serve_admin, serve_arty,
+    shutdown_on_signal,
 };
 use azuniverse_store::{DiskLayout, Location};
 use ohno::{AppError, IntoAppError as _};
@@ -72,6 +73,8 @@ pub struct ServerOptions {
     pub auth: AuthOptions,
     /// Extra host names and web origins the HTTP listener answers to.
     pub http_access: HttpAccess,
+    /// Which requests the admin listener answers.
+    pub admin_access: AdminAccess,
     pub import_ms_config: Option<PathBuf>,
     pub events_endpoint: Option<String>,
     /// Optional supervising `azuniverse` host admin URL (`AZUNIVERSE_ADMIN_URL`).
@@ -303,6 +306,7 @@ pub async fn start_server(
         .into_app_err("failed to inspect Azuniverse admin listener address")?;
     let mut admin = Admin::new("azbus", env!("CARGO_PKG_VERSION"))
         .with_clock(clock)
+        .with_access(options.admin_access.clone())
         .with_routes(crate::admin_peek::admin_peek_router(store.clone()));
     if let Some(f) = &faults {
         admin = admin.with_routes(crate::faults::faults_admin_router(Arc::clone(f)));
