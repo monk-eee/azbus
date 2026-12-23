@@ -182,8 +182,12 @@ pub(crate) fn message(body: &[u8]) -> Vec<u8> {
 
 /// One message as the frames an SDK sends, split where the negotiated size requires.
 fn frames(handle: u32, id: u32, body: &[u8]) -> Vec<Vec<u8>> {
+    frames_of(65_000, handle, id, body)
+}
+
+fn frames_of(size: usize, handle: u32, id: u32, body: &[u8]) -> Vec<Vec<u8>> {
     let message = message(body);
-    let mut parts = message.chunks(65_000).peekable();
+    let mut parts = message.chunks(size).peekable();
     let mut frames = Vec::new();
     while let Some(part) = parts.next() {
         frames.push(frame(&Performative::Transfer(Transfer {
@@ -415,6 +419,73 @@ fn large_deliveries_fit_the_frame_size_of_the_client() {
             }
             let message = AmqpMessage::decode(&payload).expect("message");
             assert!(message.body == MessageBody::Data(vec![body.clone()]));
+        }
+    })
+    .expect("arty boot");
+}
+
+/// Clients stop when the session's window is used up, until the broker renews it.
+#[test]
+fn a_session_can_send_more_frames_than_its_window() {
+    block_on_with(&BootOptions::new("azbus-session-window"), |_| async {
+        let mut client = Client::connect().await;
+        // The first transfer has number 1, and the broker announced a window of 2,048.
+        let (mut next, mut limit) = (1, 1 + 2048);
+        for id in 1..=900 {
+            let frames = frames_of(100, 0, id, &[b'x'; 250]);
+            assert_eq!(frames.len(), 3);
+            for wire in frames {
+                while next == limit {
+                    if let Some(Performative::Flow(flow)) = client.read().await {
+                        limit = flow.next_incoming_id.expect("id") + flow.incoming_window;
+                    }
+                }
+                client.io.write_all(&wire).await.expect("write");
+                next += 1;
+            }
+            loop {
+                match client.read().await.expect("closed") {
+                    Performative::Flow(flow) => {
+                        limit = flow.next_incoming_id.expect("id") + flow.incoming_window;
+                    }
+                    Performative::Disposition(done) => {
+                        assert_eq!(
+                            (done.first, done.state),
+                            (id, Some(DeliveryState::Accepted))
+                        );
+                        break;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+        }
+        assert!(next > 2 * 1024 + 1);
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn a_client_that_asks_for_a_flow_gets_one() {
+    block_on_with(&BootOptions::new("azbus-echo"), |_| async {
+        let mut client = Client::connect().await;
+        client.io.write_all(&send(1, b"one")).await.expect("write");
+        assert_eq!(client.accepted().await, 1);
+        for handle in [Some(0), None] {
+            let Performative::Flow(mut ask) = credit(0, 0) else {
+                unreachable!()
+            };
+            ask.handle = handle;
+            ask.link_credit = None;
+            ask.delivery_count = None;
+            ask.echo = true;
+            client.write(&Performative::Flow(ask)).await;
+            let Some(Performative::Flow(reply)) = client.read().await else {
+                panic!("expected a flow");
+            };
+            assert_eq!(reply.handle, handle);
+            assert_eq!(reply.next_incoming_id, Some(2));
+            assert_eq!(reply.incoming_window, 2048);
+            assert_eq!(reply.link_credit, handle.map(|_| 999));
         }
     })
     .expect("arty boot");

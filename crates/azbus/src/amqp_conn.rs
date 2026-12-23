@@ -27,6 +27,7 @@ const DEFAULT_MAX_FRAME_SIZE: u32 = 262_144;
 /// The Azure Service Bus Standard limit for one message or batch, including properties.
 pub(crate) const MAX_MESSAGE_SIZE: usize = 256 * 1024;
 pub(crate) const INITIAL_RECEIVER_CREDIT: u32 = 1000;
+/// Transfer frames a client may send on one session before it must wait for a flow.
 pub(crate) const SESSION_WINDOW: u32 = 2048;
 
 /// Shared broker state accessible by every AMQP connection task.
@@ -256,6 +257,8 @@ pub(crate) struct UnsettledDelivery {
 pub(crate) struct SessionState {
     pub(crate) local_channel: u16,
     pub(crate) next_incoming_id: u32,
+    /// Transfer frames received since the last flow that renewed the client's window.
+    pub(crate) unannounced_frames: u32,
     /// Counts transfer frames; a large delivery uses several.
     pub(crate) next_outgoing_id: u32,
     pub(crate) next_delivery_id: u32,
@@ -265,10 +268,29 @@ pub(crate) struct SessionState {
 }
 
 impl SessionState {
+    /// A flow for the session, or for one link when `link` holds its handle, delivery count
+    /// and credit. Every flow renews the client's window.
+    pub(crate) fn flow(&mut self, link: Option<(u32, u32, u32)>) -> Flow {
+        self.unannounced_frames = 0;
+        Flow {
+            next_incoming_id: Some(self.next_incoming_id),
+            incoming_window: SESSION_WINDOW,
+            next_outgoing_id: self.next_outgoing_id,
+            outgoing_window: SESSION_WINDOW,
+            handle: link.map(|(handle, _, _)| handle),
+            delivery_count: link.map(|(_, delivery_count, _)| delivery_count),
+            link_credit: link.map(|(_, _, credit)| credit),
+            available: None,
+            drain: false,
+            echo: false,
+        }
+    }
+
     fn new(local_channel: u16, remote_next_outgoing_id: u32) -> Self {
         Self {
             local_channel,
             next_incoming_id: remote_next_outgoing_id,
+            unannounced_frames: 0,
             next_outgoing_id: 1,
             next_delivery_id: 1,
             next_local_handle: 0,
@@ -733,18 +755,12 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
 
             // Grant credit immediately when the server is the Receiver.
             if server_role == Role::Receiver {
-                let flow = Performative::Flow(Flow {
-                    next_incoming_id: Some(session.next_incoming_id),
-                    incoming_window: SESSION_WINDOW,
-                    next_outgoing_id: session.next_outgoing_id,
-                    outgoing_window: SESSION_WINDOW,
-                    handle: Some(local_handle),
-                    delivery_count: Some(client_attach.initial_delivery_count.unwrap_or(0)),
-                    link_credit: Some(INITIAL_RECEIVER_CREDIT),
-                    available: None,
-                    drain: false,
-                    echo: false,
-                });
+                let delivery_count = client_attach.initial_delivery_count.unwrap_or(0);
+                let flow = Performative::Flow(session.flow(Some((
+                    local_handle,
+                    delivery_count,
+                    INITIAL_RECEIVER_CREDIT,
+                ))));
                 write_frame(stream, &Frame::amqp(session.local_channel, flow.encode())).await?;
             }
         }
@@ -794,51 +810,38 @@ async fn handle_flow<S: AsyncWrite + Unpin>(
     session: &mut SessionState,
     flow: Flow,
 ) -> Result<(), AmqpError> {
-    let Some(remote_handle) = flow.handle else {
-        return Ok(());
-    };
-    let Some(link) = session.links_by_remote.get_mut(&remote_handle) else {
-        return Ok(());
-    };
-    if link.role == Role::Sender {
-        if let Some(new_credit) = flow.link_credit {
-            let remote_dc = flow.delivery_count.unwrap_or(link.delivery_count);
-            let limit = remote_dc.wrapping_add(new_credit);
-            link.credit = limit.wrapping_sub(link.delivery_count);
+    let mut drained = false;
+    let link = match flow.handle {
+        None => None,
+        Some(remote_handle) => {
+            let Some(link) = session.links_by_remote.get_mut(&remote_handle) else {
+                return Ok(());
+            };
+            if link.role == Role::Sender {
+                if let Some(new_credit) = flow.link_credit {
+                    let remote_dc = flow.delivery_count.unwrap_or(link.delivery_count);
+                    let limit = remote_dc.wrapping_add(new_credit);
+                    link.credit = limit.wrapping_sub(link.delivery_count);
+                }
+                if flow.drain && link.credit > 0 {
+                    link.delivery_count = link.delivery_count.wrapping_add(link.credit);
+                    link.credit = 0;
+                    drained = true;
+                }
+            }
+            Some((link.local_handle, link.delivery_count, link.credit))
         }
-        if flow.drain && link.credit > 0 {
-            link.delivery_count = link.delivery_count.wrapping_add(link.credit);
-            link.credit = 0;
-            let echo = Performative::Flow(Flow {
-                next_incoming_id: Some(session.next_incoming_id),
-                incoming_window: SESSION_WINDOW,
-                next_outgoing_id: session.next_outgoing_id,
-                outgoing_window: SESSION_WINDOW,
-                handle: Some(link.local_handle),
-                delivery_count: Some(link.delivery_count),
-                link_credit: Some(0),
-                available: Some(0),
-                drain: true,
-                echo: false,
-            });
-            write_frame(stream, &Frame::amqp(session.local_channel, echo.encode())).await?;
-        } else if flow.echo {
-            let echo = Performative::Flow(Flow {
-                next_incoming_id: Some(session.next_incoming_id),
-                incoming_window: SESSION_WINDOW,
-                next_outgoing_id: session.next_outgoing_id,
-                outgoing_window: SESSION_WINDOW,
-                handle: Some(link.local_handle),
-                delivery_count: Some(link.delivery_count),
-                link_credit: Some(link.credit),
-                available: None,
-                drain: false,
-                echo: false,
-            });
-            write_frame(stream, &Frame::amqp(session.local_channel, echo.encode())).await?;
-        }
+    };
+    if !drained && !flow.echo {
+        return Ok(());
     }
-    Ok(())
+    let mut reply = session.flow(link);
+    if drained {
+        reply.available = Some(0);
+        reply.drain = true;
+    }
+    let reply = Performative::Flow(reply);
+    write_frame(stream, &Frame::amqp(session.local_channel, reply.encode())).await
 }
 
 pub(crate) async fn write_frame<S: AsyncWrite + Unpin>(

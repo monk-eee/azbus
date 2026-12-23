@@ -1,8 +1,9 @@
 //! Random message sizes, frame sizes, splits and interleavings across links, sessions and
 //! connections. Every accepted message must come back once, in order and byte for byte.
 //!
-//! A failure names its seed. `AZBUS_FRAMING_SEED=<seed>` repeats that case, and
-//! `AZBUS_FRAMING_CASES=<count>` runs more than the default.
+//! A case fails when no byte moves for ten seconds, however long it takes in total.
+//! A failure names its seed and shows where each connection stood. `AZBUS_FRAMING_SEED=<seed>` repeats that case, and
+//! `AZBUS_FRAMING_CASES=<count>` runs more, starting there or at 0.
 
 use super::partial_frames::{attach, credit, frame, message, queue};
 use azbus::amqp_conn::{BrokerState, serve_connection};
@@ -17,13 +18,91 @@ use azuniverse_runtime::boot::{BootOptions, block_on_with};
 use azuniverse_runtime::exec;
 use azuniverse_store::Location;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::io::{
+    AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf,
+};
+use tokio::sync::Notify;
 
-const DEFAULT_CASES: u64 = 40;
+const DEFAULT_CASES: u64 = 60;
+const STALL: Duration = Duration::from_secs(10);
 const QUEUES: [&str; 3] = ["q0", "q1", "q2"];
 const MESSAGE_LIMIT: usize = 256 * 1024;
+
+/// What a case has done so far, to tell a slow one from a stuck one.
+#[derive(Default)]
+struct Progress {
+    moved: AtomicU64,
+    connections: Mutex<BTreeMap<String, String>>,
+}
+
+impl Progress {
+    fn note(&self, connection: &str, side: &str, text: String) {
+        let mut connections = self.connections.lock().expect("lock");
+        connections.insert(format!("{connection}, {side}"), text);
+    }
+}
+
+/// Counts every byte the client side of a pipe reads or writes.
+struct Counted {
+    pipe: DuplexStream,
+    progress: Arc<Progress>,
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.pipe).poll_read(cx, buf);
+        let read = buf.filled().len() - before;
+        self.progress.moved.fetch_add(read as u64, Relaxed);
+        result
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.pipe).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = result {
+            self.progress.moved.fetch_add(written as u64, Relaxed);
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.pipe).poll_shutdown(cx)
+    }
+}
+
+/// The frame without its content, for the report.
+fn describe(channel: u16, performative: &Performative) -> String {
+    let text = match performative {
+        Performative::Transfer(part) => format!(
+            "transfer handle={} id={:?} more={} bytes={}",
+            part.handle,
+            part.delivery_id,
+            part.more,
+            part.payload.len()
+        ),
+        other => format!("{other:?}").chars().take(200).collect(),
+    };
+    format!("channel {channel}: {text}")
+}
 
 /// SplitMix64: small, and the same on every platform.
 struct Random(u64);
@@ -44,6 +123,15 @@ impl Random {
 
     fn chance(&mut self, percent: usize) -> bool {
         self.range(1, 100) <= percent
+    }
+
+    /// Now and then a pipe of a few bytes, which splits everything everywhere.
+    fn pipe(&mut self, tiny: bool) -> usize {
+        if tiny {
+            self.range(1, 16)
+        } else {
+            self.range(64, 70_000)
+        }
     }
 
     fn frame_size(&mut self) -> usize {
@@ -94,14 +182,19 @@ impl Random {
 /// What one sender link still has to put on the wire.
 struct Sender {
     channel: u16,
-    handle: u32,
-    frames: VecDeque<Vec<u8>>,
+    frames: VecDeque<Outgoing>,
+}
+
+/// One frame, and the channel whose window it uses if it is a transfer.
+struct Outgoing {
+    transfer_on: Option<u16>,
+    wire: Vec<u8>,
 }
 
 /// Everything one connection sends, and what must come of it.
 #[derive(Default)]
 struct Plan {
-    wire: Vec<u8>,
+    frames: Vec<Outgoing>,
     /// Ids that must be accepted, by channel.
     replies: BTreeSet<(u16, u32)>,
     detaches: usize,
@@ -109,16 +202,44 @@ struct Plan {
     stored: Vec<(&'static str, Vec<Vec<u8>>)>,
 }
 
+impl Plan {
+    fn push(&mut self, channel: u16, performative: &Performative) {
+        self.frames.push(Outgoing {
+            transfer_on: None,
+            wire: on_channel(channel, performative),
+        });
+    }
+}
+
+/// How many transfers each session may send in total, as its last flow allows.
+#[derive(Default)]
+struct Windows {
+    limits: Mutex<BTreeMap<u16, u32>>,
+    renewed: Notify,
+}
+
+impl Windows {
+    fn renew(&self, channel: u16, limit: u32) {
+        self.limits.lock().expect("lock").insert(channel, limit);
+        self.renewed.notify_one();
+    }
+
+    fn allows(&self, channel: u16, sent: u32) -> bool {
+        let limits = self.limits.lock().expect("lock");
+        limits.get(&channel).is_some_and(|limit| sent < *limit)
+    }
+}
+
 fn on_channel(channel: u16, performative: &Performative) -> Vec<u8> {
     let frame = Frame::amqp(channel, performative.encode());
     frame.encode().expect("frame")
 }
 
-fn plan_connection(random: &mut Random, connection: usize, frame_size: usize) -> Plan {
+fn plan_connection(random: &mut Random, connection: usize, frame_size: usize, tiny: bool) -> Plan {
     let mut plan = Plan::default();
     let mut senders = Vec::new();
     for channel in 0..u16::try_from(random.range(1, 3)).expect("fits") {
-        plan.wire.extend(on_channel(
+        plan.push(
             channel,
             &Performative::Begin(Begin {
                 remote_channel: None,
@@ -127,17 +248,25 @@ fn plan_connection(random: &mut Random, connection: usize, frame_size: usize) ->
                 outgoing_window: 5000,
                 handle_max: 16,
             }),
-        ));
+        );
         let mut next_id = 0;
         for handle in 0..u32::try_from(random.range(1, 3)).expect("fits") {
             let target = QUEUES[random.range(0, QUEUES.len() - 1)];
-            plan.wire
-                .extend(on_channel(channel, &attach(handle, Role::Sender, target)));
+            plan.push(channel, &attach(handle, Role::Sender, target));
+            let transfer = |wire| Outgoing {
+                transfer_on: Some(channel),
+                wire,
+            };
             let (mut frames, mut bodies) = (VecDeque::new(), Vec::new());
             for number in 0..random.range(1, 5) {
                 let id = next_id;
                 next_id += 1;
-                let length = random.body_length(frame_size);
+                let length = if tiny {
+                    // Small messages, or a case would take minutes.
+                    random.range(0, 900)
+                } else {
+                    random.body_length(frame_size)
+                };
                 let name = format!("<{connection}.{channel}.{handle}.{number}>");
                 let body = random.body(&name, length);
                 let settled = random.chance(20);
@@ -146,22 +275,25 @@ fn plan_connection(random: &mut Random, connection: usize, frame_size: usize) ->
                 if fate <= 10 && parts.len() > 1 {
                     // Cancelled partway: never stored, no reply.
                     let kept = random.range(1, parts.len() - 1);
-                    frames.extend(parts.into_iter().take(kept));
-                    frames.push_back(on_channel(channel, &aborted(handle, id)));
+                    frames.extend(parts.into_iter().take(kept).map(transfer));
+                    frames.push_back(transfer(on_channel(channel, &aborted(handle, id))));
                 } else if fate <= 15 && parts.len() > 1 {
                     // The link closes partway and sends nothing more.
                     let kept = random.range(1, parts.len() - 1);
-                    frames.extend(parts.into_iter().take(kept));
+                    frames.extend(parts.into_iter().take(kept).map(transfer));
                     let detach = Performative::Detach(Detach {
                         handle,
                         closed: true,
                         error: None,
                     });
-                    frames.push_back(on_channel(channel, &detach));
+                    frames.push_back(Outgoing {
+                        transfer_on: None,
+                        wire: on_channel(channel, &detach),
+                    });
                     plan.detaches += 1;
                     break;
                 } else {
-                    frames.extend(parts);
+                    frames.extend(parts.into_iter().map(transfer));
                     bodies.push(body);
                     if !settled {
                         plan.replies.insert((channel, id));
@@ -169,27 +301,25 @@ fn plan_connection(random: &mut Random, connection: usize, frame_size: usize) ->
                 }
             }
             plan.stored.push((target, bodies));
-            senders.push(Sender {
-                channel,
-                handle,
-                frames,
-            });
+            senders.push(Sender { channel, frames });
         }
     }
     // Links take turns at random; frames of one link stay in order.
     while !senders.is_empty() {
         let turn = random.range(0, senders.len() - 1);
         match senders[turn].frames.pop_front() {
-            Some(frame) => plan.wire.extend(frame),
+            Some(frame) => plan.frames.push(frame),
             None => {
                 let done = senders.swap_remove(turn);
-                debug_assert!(done.frames.is_empty(), "{}/{}", done.channel, done.handle);
+                debug_assert!(done.frames.is_empty(), "channel {}", done.channel);
             }
         }
         if random.chance(5) {
             // An empty frame is a heartbeat.
-            plan.wire
-                .extend(Frame::amqp(0, Vec::new()).encode().expect("frame"));
+            plan.frames.push(Outgoing {
+                transfer_on: None,
+                wire: Frame::amqp(0, Vec::new()).encode().expect("frame"),
+            });
         }
     }
     plan
@@ -312,24 +442,53 @@ async fn write_in_pieces(
     }
 }
 
-async fn run_sender(mut random: Random, connection: usize, broker: BrokerState) -> Plan {
-    let frame_size = random.frame_size();
-    let plan = plan_connection(&mut random, connection, frame_size);
-    let (io, server) = tokio::io::duplex(random.range(1, 70_000));
+async fn run_sender(
+    mut random: Random,
+    connection: usize,
+    broker: BrokerState,
+    progress: Arc<Progress>,
+) -> Plan {
+    let name = format!("sender {connection}");
+    let tiny = random.chance(15);
+    let frame_size = if tiny { 512 } else { random.frame_size() };
+    let plan = plan_connection(&mut random, connection, frame_size, tiny);
+    let pipe = random.pipe(tiny);
+    let total: usize = plan.frames.iter().map(|frame| frame.wire.len()).sum();
+    let shape = format!("pipe={pipe} frame={frame_size} bytes={total}");
+    progress.note(&name, "shape", shape);
+    let (io, server) = tokio::io::duplex(pipe);
+    let io = Counted {
+        pipe: io,
+        progress: progress.clone(),
+    };
     let served = exec::spawn(serve_connection(server, broker.clone()));
     let (mut read, mut write) = tokio::io::split(io);
-    let wire = [open(frame_size), plan.wire.clone()].concat();
+    let windows = Windows::default();
 
     let replies = async {
         read.read_exact(&mut [0; 8]).await.expect("header");
         let (mut waiting, mut detaches) = (plan.replies.clone(), plan.detaches);
         while !waiting.is_empty() || detaches > 0 {
-            match read_frame(&mut read, frame_size).await {
+            let (channel, received) = read_frame(&mut read, frame_size).await;
+            let text = format!(
+                "{}; {} replies missing",
+                describe(channel, &received),
+                waiting.len()
+            );
+            progress.note(&name, "last received", text);
+            match (channel, received) {
                 (channel, Performative::Disposition(done)) => {
                     assert_eq!(done.state, Some(DeliveryState::Accepted));
                     for id in done.first..=done.last.unwrap_or(done.first) {
                         assert!(waiting.remove(&(channel, id)), "unexpected reply to {id}");
                     }
+                }
+                (channel, Performative::Begin(begin)) => {
+                    windows.renew(channel, begin.incoming_window)
+                }
+                (channel, Performative::Flow(flow)) => {
+                    let next = flow.next_incoming_id.expect("id");
+                    windows.renew(channel, next + flow.incoming_window);
                 }
                 (_, Performative::Detach(detach)) => {
                     assert_eq!(detach.error, None);
@@ -339,15 +498,40 @@ async fn run_sender(mut random: Random, connection: usize, broker: BrokerState) 
             }
         }
         // Everything before the close is handled once the close is answered.
-        while !matches!(
-            read_frame(&mut read, frame_size).await.1,
-            Performative::Close { .. }
-        ) {}
+        loop {
+            match read_frame(&mut read, frame_size).await {
+                (_, Performative::Close { .. }) => break,
+                (channel, Performative::Flow(flow)) => {
+                    let next = flow.next_incoming_id.expect("id");
+                    windows.renew(channel, next + flow.incoming_window);
+                }
+                _ => {}
+            }
+        }
     };
     let requests = async {
+        let mut wire = open(frame_size);
+        let mut sent = BTreeMap::new();
+        for frame in &plan.frames {
+            if let Some(channel) = frame.transfer_on {
+                let sent = sent.entry(channel).or_insert(0);
+                while !windows.allows(channel, *sent) {
+                    let ready = std::mem::take(&mut wire);
+                    write_in_pieces(&mut write, &ready, &mut random, &broker).await;
+                    if !windows.allows(channel, *sent) {
+                        let text = format!("channel {channel} after {sent} transfers");
+                        progress.note(&name, "waiting for window", text);
+                        windows.renewed.notified().await;
+                    }
+                }
+                *sent += 1;
+            }
+            wire.extend_from_slice(&frame.wire);
+        }
+        wire.extend(on_channel(0, &Performative::Close { error: None }));
         write_in_pieces(&mut write, &wire, &mut random, &broker).await;
-        let close = on_channel(0, &Performative::Close { error: None });
-        write.write_all(&close).await.expect("close");
+        let text = format!("everything, transfers by channel {sent:?}");
+        progress.note(&name, "sent", text);
     };
     tokio::join!(replies, requests);
     assert_eq!(served.await.expect("task"), Ok(()));
@@ -358,11 +542,21 @@ async fn run_sender(mut random: Random, connection: usize, broker: BrokerState) 
 async fn receive_all(
     random: &mut Random,
     name: &str,
-    count: usize,
+    (count, total): (usize, usize),
     broker: &BrokerState,
+    progress: &Arc<Progress>,
 ) -> Vec<Vec<u8>> {
+    let label = format!("receiver of {name}");
+    let tiny = total < 20_000 && random.chance(50);
     let frame_size = random.frame_size();
-    let (io, server) = tokio::io::duplex(random.range(1, 70_000));
+    let pipe = random.pipe(tiny);
+    let shape = format!("pipe={pipe} frame={frame_size} messages={count} bytes={total}");
+    progress.note(&label, "shape", shape);
+    let (io, server) = tokio::io::duplex(pipe);
+    let io = Counted {
+        pipe: io,
+        progress: progress.clone(),
+    };
     let served = exec::spawn(serve_connection(server, broker.clone()));
     let mut wire = open(frame_size);
     let begin = Performative::Begin(Begin {
@@ -395,6 +589,9 @@ async fn receive_all(
                 continue;
             };
             bodies.push(body);
+            let left = batch - u32::try_from(bodies.len()).expect("fits") % batch;
+            let text = format!("delivery {id}, {} of {count}, credit {left}", bodies.len());
+            progress.note(&label, "last received", text);
             let mut reply = on_channel(
                 0,
                 &Performative::Disposition(Disposition {
@@ -452,22 +649,18 @@ async fn read_delivery(
     Some((id, data.concat()))
 }
 
-async fn run_case(seed: u64) {
+async fn run_case(seed: u64, store: BrokerStore, progress: Arc<Progress>) {
     let mut random = Random(seed);
-    let store = BrokerStore::open(Location::Memory, Arc::new(SystemClock), exec::spawner())
-        .await
-        .expect("store");
-    for name in QUEUES {
-        store
-            .ensure_queue(QueueConfig::new(queue(name)))
-            .await
-            .expect("queue");
-    }
     let broker = BrokerState::new(store.clone(), "random-framing");
     let senders: Vec<_> = (0..random.range(1, 3))
         .map(|connection| {
             let random = Random(random.next());
-            exec::spawn(run_sender(random, connection, broker.clone()))
+            exec::spawn(run_sender(
+                random,
+                connection,
+                broker.clone(),
+                progress.clone(),
+            ))
         })
         .collect();
     let mut expected: BTreeMap<&str, Vec<Vec<Vec<u8>>>> = BTreeMap::new();
@@ -477,8 +670,9 @@ async fn run_case(seed: u64) {
         }
     }
     for (name, links) in expected {
-        let count = links.iter().map(Vec::len).sum();
-        let mut received = receive_all(&mut random, name, count, &broker).await;
+        let bodies = || links.iter().flatten();
+        let size = (bodies().count(), bodies().map(Vec::len).sum());
+        let mut received = receive_all(&mut random, name, size, &broker, &progress).await;
         for link in links {
             // Messages of one link keep their order between those of other links.
             let mut from = 0;
@@ -504,19 +698,45 @@ fn every_accepted_message_comes_back_whole() {
             .ok()
             .map(|value| value.parse::<u64>().expect("a number"))
     };
-    let seeds: Vec<u64> = match number("AZBUS_FRAMING_SEED") {
-        Some(seed) => vec![seed],
-        None => (0..number("AZBUS_FRAMING_CASES").unwrap_or(DEFAULT_CASES)).collect(),
-    };
+    let first = number("AZBUS_FRAMING_SEED");
+    let default = if first.is_some() { 1 } else { DEFAULT_CASES };
+    let count = number("AZBUS_FRAMING_CASES").unwrap_or(default);
+    let first = first.unwrap_or(0);
+    let seeds = first..first + count;
+    println!("{count} cases from seed {first}");
     block_on_with(&BootOptions::new("azbus-random-framing"), |_| async {
+        // One store for every case, as in a server: a store that is dropped but not closed keeps
+        // its thread and its memory. Each case leaves the queues empty.
+        let store = BrokerStore::open(Location::Memory, Arc::new(SystemClock), exec::spawner())
+            .await
+            .expect("store");
+        for name in QUEUES {
+            store
+                .ensure_queue(QueueConfig::new(queue(name)))
+                .await
+                .expect("queue");
+        }
         for seed in seeds {
-            let case = exec::spawn(run_case(seed));
-            let result = tokio::time::timeout(Duration::from_secs(60), case).await;
-            assert!(
-                matches!(result, Ok(Ok(()))),
-                "failed or stuck; repeat with AZBUS_FRAMING_SEED={seed}: {:?}",
-                result.map(|joined| joined.map_err(|error| error.to_string()))
-            );
+            let progress = Arc::new(Progress::default());
+            let mut case = pin!(exec::spawn(run_case(seed, store.clone(), progress.clone())));
+            let mut moved = 0;
+            let failure = loop {
+                match tokio::time::timeout(STALL, &mut case).await {
+                    Ok(Ok(())) => break None,
+                    Ok(Err(error)) => break Some(error.to_string()),
+                    Err(_) => {
+                        let now = progress.moved.load(Relaxed);
+                        if now == moved {
+                            break Some(format!("no byte moved for {STALL:?}"));
+                        }
+                        moved = now;
+                    }
+                }
+            };
+            if let Some(failure) = failure {
+                let connections = progress.connections.lock().expect("lock").clone();
+                panic!("{failure}; repeat with AZBUS_FRAMING_SEED={seed}\n{connections:#?}");
+            }
         }
     })
     .expect("arty boot");

@@ -10,8 +10,8 @@ use crate::management::handle_management_request;
 use crate::store_tx::StagedTxOp;
 use crate::wire::{ReceiveMode, ServiceBusError};
 use azbus_amqp::{
-    AmqpError, AmqpMessage, CbsRequest, DeliveryState, Detach, Disposition, ErrorCondition, Flow,
-    Frame, MessageBody, Performative, Role, TransactionCommand, Transfer, Value,
+    AmqpError, AmqpMessage, CbsRequest, DeliveryState, Detach, Disposition, ErrorCondition, Frame,
+    MessageBody, Performative, Role, TransactionCommand, Transfer, Value,
 };
 use std::collections::BTreeMap;
 use tokio::io::AsyncWrite;
@@ -27,6 +27,12 @@ pub(crate) async fn handle_transfer<S: AsyncWrite + Unpin>(
     conn_granted: &mut GrantedAccess,
 ) -> Result<(), AmqpError> {
     session.next_incoming_id = session.next_incoming_id.wrapping_add(1);
+    session.unannounced_frames += 1;
+    if session.unannounced_frames >= SESSION_WINDOW / 2 {
+        // Large messages use up the window long before they use up the link's credit.
+        let flow = Performative::Flow(session.flow(None));
+        write_frame(stream, &Frame::amqp(session.local_channel, flow.encode())).await?;
+    }
 
     let Some(link) = session.links_by_remote.get_mut(&tx.handle) else {
         return Ok(());
@@ -345,7 +351,7 @@ async fn check_amqp_send_fault(
 
 async fn send_transfer_reply<S: AsyncWrite + Unpin>(
     stream: &mut ConnIo<S>,
-    session: &SessionState,
+    session: &mut SessionState,
     completed: &PendingTransfer,
     outcome: DeliveryState,
     local_handle: u32,
@@ -379,27 +385,16 @@ fn use_credit(link: &mut LinkState) -> Option<(u32, u32)> {
 
 async fn send_replenish_flow<S: AsyncWrite + Unpin>(
     stream: &mut ConnIo<S>,
-    session: &SessionState,
+    session: &mut SessionState,
     local_handle: u32,
     replenish_flow: Option<(u32, u32)>,
 ) -> Result<(), AmqpError> {
-    if let Some((dc, credit)) = replenish_flow {
-        let flow = Performative::Flow(Flow {
-            next_incoming_id: Some(session.next_incoming_id),
-            incoming_window: SESSION_WINDOW,
-            next_outgoing_id: session.next_outgoing_id,
-            outgoing_window: SESSION_WINDOW,
-            handle: Some(local_handle),
-            delivery_count: Some(dc),
-            link_credit: Some(credit),
-            available: None,
-            drain: false,
-            echo: false,
-        });
-        write_frame(stream, &Frame::amqp(session.local_channel, flow.encode())).await?;
-    }
-
-    Ok(())
+    let Some((delivery_count, credit)) = replenish_flow else {
+        return Ok(());
+    };
+    let flow = session.flow(Some((local_handle, delivery_count, credit)));
+    let flow = Performative::Flow(flow);
+    write_frame(stream, &Frame::amqp(session.local_channel, flow.encode())).await
 }
 
 pub(crate) async fn handle_disposition<S: AsyncWrite + Unpin>(
