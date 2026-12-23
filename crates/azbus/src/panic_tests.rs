@@ -233,11 +233,25 @@ impl Client {
     }
 
     async fn attach(&mut self, handle: u32, role: Role, address: &str, settled: bool) {
+        let name = format!("link-{handle}");
+        self.attach_as(&name, "s", handle, role, address, settled)
+            .await;
+    }
+
+    async fn attach_as(
+        &mut self,
+        name: &str,
+        session: &str,
+        handle: u32,
+        role: Role,
+        address: &str,
+        settled: bool,
+    ) {
         let mut end = Terminus::with_address(address);
         if address == "by-session" {
             end.filter = vec![(
                 Value::Symbol("com.microsoft:session-filter".to_owned()),
-                Value::String("s".to_owned()),
+                Value::String(session.to_owned()),
             )];
         }
         let (source, target) = match role {
@@ -245,7 +259,7 @@ impl Client {
             Role::Receiver => (Some(end), Some(Terminus::with_address("replies"))),
         };
         self.write(Performative::Attach(Attach {
-            name: format!("link-{handle}"),
+            name: name.to_owned(),
             handle,
             role,
             snd_settle_mode: Some(u8::from(settled)),
@@ -930,6 +944,114 @@ fn a_client_that_leaves_during_a_large_send_leaves_nothing_behind() {
         assert_eq!(left_behind(&broker).await, [""; 0]);
         shutdown.trigger();
         let _ = serving.await;
+    })
+    .expect("boot");
+}
+
+/// `by-session` with three messages of session `s`, of which the receiver takes the first two.
+async fn half_done_session() -> (BrokerState, TestClock, Client) {
+    let (broker, clock) = broker().await;
+    let more = ["second", "third"]
+        .map(|body| text(body, Some("s")))
+        .to_vec();
+    broker
+        .store
+        .enqueue(name("by-session"), more)
+        .await
+        .expect("send");
+    let mut first = client(&broker).await;
+    first.attach(1, Role::Receiver, "by-session", false).await;
+    first.credit(1, 1).await;
+    assert_eq!(first.message().await, ("in-session".to_owned(), 0));
+    // The second lock runs out later than the first one and the session's.
+    clock.advance(Duration::from_secs(30));
+    first.credit(1, 2).await;
+    assert_eq!(first.message().await, ("second".to_owned(), 0));
+    (broker, clock, first)
+}
+
+impl Client {
+    /// The id of the next message, and how often it was delivered before.
+    async fn message(&mut self) -> (String, u32) {
+        let reply = self.read().await;
+        let Some(Performative::Transfer(transfer)) = reply else {
+            panic!("expected a message, got {reply:?}");
+        };
+        let message = AmqpMessage::decode(&transfer.payload).expect("message");
+        let id = message.properties.and_then(|p| p.message_id).expect("id");
+        let count = message.header.map_or(0, |header| header.delivery_count);
+        (id.as_str().expect("text").to_owned(), count)
+    }
+
+    /// Opens a receiver on `by-session` and takes everything.
+    async fn whole_session(&mut self) -> [(String, u32); 3] {
+        self.attach(1, Role::Receiver, "by-session", false).await;
+        self.credit(1, 10).await;
+        [
+            self.message().await,
+            self.message().await,
+            self.message().await,
+        ]
+    }
+}
+
+fn in_order(delivered_before: [u32; 3]) -> [(String, u32); 3] {
+    let [first, second, third] = delivered_before;
+    [("in-session", first), ("second", second), ("third", third)]
+        .map(|(id, count)| (id.to_owned(), count))
+}
+
+#[test]
+fn the_next_receiver_of_a_closed_session_gets_every_message_in_order() {
+    block_on_with(&BootOptions::new("azbus-session-order"), |_| async {
+        for way in ["detach", "end", "disconnect"] {
+            let (broker, _, mut first) = half_done_session().await;
+            match way {
+                "detach" => {
+                    let (handle, closed) = (1, true);
+                    let detach = Detach {
+                        handle,
+                        closed,
+                        error: None,
+                    };
+                    first.write(Performative::Detach(detach)).await;
+                    first.read().await;
+                }
+                "end" => {
+                    first.write(Performative::End { error: None }).await;
+                    first.read().await;
+                }
+                _ => {
+                    drop(first);
+                    assert_eq!(left_behind(&broker).await, [""; 0]);
+                }
+            }
+            // Closing a session isn't a delivery.
+            let got = client(&broker).await.whole_session().await;
+            assert_eq!(got, in_order([0, 0, 0]), "{way}");
+        }
+    })
+    .expect("boot");
+}
+
+#[test]
+fn a_receiver_that_takes_a_session_over_gets_every_message_in_order() {
+    block_on_with(&BootOptions::new("azbus-session-takeover"), |_| async {
+        let (broker, clock, mut first) = half_done_session().await;
+        clock.advance(Duration::from_secs(31));
+        let mut second = client(&broker).await;
+        second.attach(1, Role::Receiver, "by-session", false).await;
+        // The first receiver still asks for more, but the session isn't its own any longer.
+        first.credit(1, 5).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        second.credit(1, 10).await;
+        let got = [
+            second.message().await,
+            second.message().await,
+            second.message().await,
+        ];
+        // A lock that ran out counts as a delivery.
+        assert_eq!(got, in_order([1, 1, 0]));
     })
     .expect("boot");
 }

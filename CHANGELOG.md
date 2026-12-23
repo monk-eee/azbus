@@ -11,6 +11,7 @@ Upgrade if you use sessions, send large messages, or use `--test-clock` together
 ### Fixes
 
 - **A session is free again as soon as its receiver is gone.** It could stay locked until the lock ran out: after Azbus restarted with `--location`, or when a client ended its AMQP session but kept the connection open.
+- **The messages of a session stay in order when the receiver changes.** The next receiver could get later messages before those that the first one took but didn't settle. A receiver that had lost its session could also keep taking messages from it. As in Azure, closing a session doesn't raise the delivery count of its messages.
 - **A queue or subscription with sessions never delivers without locking the session.** Azbus did so if its check of the queue failed. It now refuses the receiver, and the client can try again.
 - **A send that stops halfway leaves nothing behind.** When a client disconnected while it sent a message above 256 KB over HTTP, parts of the message could take up space until the next start.
 - **HTTPS and AMQPS work with a moved test clock.** The certificate got the date of `--test-clock`. With a date far in the future, clients refused it, and Azbus didn't start again with the real time.

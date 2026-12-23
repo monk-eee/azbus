@@ -427,14 +427,39 @@ fn a_restart_frees_sessions_that_were_locked() {
             .acquire_session_lock(queue.clone(), session(), "conn-8:two".to_owned())
             .await
             .expect_err("locked by another link");
+        let ids = ["1", "2", "3"];
+        let messages = ids.map(|id| NewMessage {
+            message_id: Some(id.to_owned()),
+            session_id: session(),
+            ..NewMessage::default()
+        });
+        store
+            .enqueue(queue.clone(), messages.to_vec())
+            .await
+            .expect("send");
+        let (main, lock) = (SubQueue::Main, ReceiveMode::PeekLock);
+        let taken = store
+            .receive_for_session(queue.clone(), main, "s".to_owned(), lock, 2)
+            .await
+            .expect("receive");
+        assert_eq!(taken.len(), 2);
         drop(store);
 
-        // No link survived, so nobody else can hold the session.
+        // No link survived, so nobody else can hold the session or its messages.
         let store = open().await.expect("open again");
         store
-            .acquire_session_lock(queue, session(), "conn-8:two".to_owned())
+            .acquire_session_lock(queue.clone(), session(), "conn-8:two".to_owned())
             .await
             .expect("lock after the restart");
+        let taken = store
+            .receive_for_session(queue, main, "s".to_owned(), lock, 10)
+            .await
+            .expect("receive");
+        let taken: Vec<_> = taken
+            .iter()
+            .map(|message| (message.message_id.as_deref(), message.delivery_count))
+            .collect();
+        assert_eq!(taken, ids.map(|id| (Some(id), 1)));
     })
     .expect("arty block_on");
 }

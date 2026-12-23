@@ -186,16 +186,13 @@ impl BrokerStore {
         let store = Store::open_with(location, BROKER_SCHEMA, StoreOptions::default(), spawner)
             .await
             .map_err(store_err)?;
+        let now_ms = clock.now_millis();
         let next_body_id = store
-            .write(|tx| {
+            .write(move |tx| {
                 // Every statement of a send, receive and settle, so none is parsed again.
                 tx.set_prepared_statement_cache_capacity(64);
                 // The links that held sessions ended with the previous process.
-                tx.execute(
-                    "UPDATE sessions SET locked_by = NULL, locked_until_ms = NULL
-                     WHERE locked_by IS NOT NULL",
-                    [],
-                )?;
+                crate::store_sessions::release_all_sessions_tx(tx, now_ms)?;
                 tx.execute(
                     "DELETE FROM large_bodies WHERE id NOT IN
                      (SELECT large_body_id FROM messages WHERE large_body_id IS NOT NULL)",

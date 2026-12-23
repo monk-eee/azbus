@@ -51,6 +51,32 @@ pub(crate) fn is_duplicate_tx(
     Ok(false)
 }
 
+/// What becomes of a locked message whose receiver is gone, but never gave it back.
+const RETURNED_UNSEEN: &str = "state = 'active', lock_token = NULL, locked_until_ms = NULL,
+     delivery_count = MAX(delivery_count - 1, 0)";
+
+/// Frees every session, and its messages, for the first start after another process held them.
+pub(crate) fn release_all_sessions_tx(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+) -> Result<(), azuniverse_store::rusqlite::Error> {
+    tx.execute(
+        &format!(
+            "UPDATE messages SET {RETURNED_UNSEEN}
+             WHERE sub_queue = 'main' AND state = 'locked' AND locked_until_ms > ?1
+               AND entity_path IN (
+                   SELECT name FROM queues WHERE requires_session <> 0
+                   UNION SELECT entity_path FROM subscriptions WHERE requires_session <> 0)"
+        ),
+        params![now_ms],
+    )?;
+    tx.execute(
+        "UPDATE sessions SET locked_by = NULL, locked_until_ms = NULL WHERE locked_by IS NOT NULL",
+        [],
+    )?;
+    Ok(())
+}
+
 impl BrokerStore {
     /// Returns whether a queue or subscription requires sessions.
     ///
@@ -110,6 +136,16 @@ impl BrokerStore {
         self.store
             .write(move |tx| -> Result<(String, i64), ServiceBusError> {
                 let settings = load_entity_settings(tx, entity_path.as_str())?;
+                // Messages are locked with their session. If its lock has run out, so have theirs.
+                tx.execute(
+                    "UPDATE messages SET locked_until_ms = ?2
+                     WHERE entity_path = ?1 AND sub_queue = 'main' AND state = 'locked'
+                       AND locked_until_ms > ?2
+                       AND session_id IN (SELECT session_id FROM sessions
+                                          WHERE entity_path = ?1 AND locked_until_ms <= ?2)",
+                    params![entity_path.as_str(), now_ms],
+                )
+                .map_err(sql_err)?;
                 sweep_queue(
                     tx,
                     entity_path.as_str(),
@@ -182,7 +218,8 @@ impl BrokerStore {
             .map_err(store_err)?
     }
 
-    /// Releases a session lock held by `owner` (called on link detach or connection close).
+    /// Releases a session lock held by `owner` (called on link detach or connection close), and
+    /// makes the messages its receiver didn't settle available again in their order.
     pub async fn release_session_lock(
         &self,
         entity_path: EntityName,
@@ -192,7 +229,8 @@ impl BrokerStore {
         self.release(entity_path, Some(session_id), owner).await
     }
 
-    /// Releases every session of `entity_path` that `owner` has locked.
+    /// Like [`Self::release_session_lock`], for an owner that may have locked a session of
+    /// `entity_path`, but stopped before it knew which one.
     pub(crate) async fn release_sessions(
         &self,
         entity_path: EntityName,
@@ -207,12 +245,40 @@ impl BrokerStore {
         session_id: Option<String>,
         owner: String,
     ) -> Result<(), ServiceBusError> {
+        let now_ms = self.clock.now_millis();
         self.store
             .write(move |tx| -> Result<(), ServiceBusError> {
+                let held =
+                    "entity_path = ?1 AND (?2 IS NULL OR session_id = ?2) AND locked_by = ?3";
+                // As in Azure, closing a session doesn't count as a delivery, but letting its lock
+                // run out does. The next sweep returns those messages.
                 tx.execute(
-                    "UPDATE sessions
-                     SET locked_by = NULL, locked_until_ms = NULL
-                     WHERE entity_path = ?1 AND (?2 IS NULL OR session_id = ?2) AND locked_by = ?3",
+                    &format!(
+                        "UPDATE messages
+                         SET locked_until_ms = ?4
+                         WHERE entity_path = ?1 AND sub_queue = 'main' AND state = 'locked'
+                           AND locked_until_ms > ?4
+                           AND session_id IN (SELECT session_id FROM sessions
+                                              WHERE {held} AND locked_until_ms <= ?4)"
+                    ),
+                    params![entity_path.as_str(), session_id, owner, now_ms],
+                )
+                .map_err(sql_err)?;
+                tx.execute(
+                    &format!(
+                        "UPDATE messages
+                         SET {RETURNED_UNSEEN}
+                         WHERE entity_path = ?1 AND sub_queue = 'main' AND state = 'locked'
+                           AND locked_until_ms > ?4
+                           AND session_id IN (SELECT session_id FROM sessions WHERE {held})"
+                    ),
+                    params![entity_path.as_str(), session_id, owner, now_ms],
+                )
+                .map_err(sql_err)?;
+                tx.execute(
+                    &format!(
+                        "UPDATE sessions SET locked_by = NULL, locked_until_ms = NULL WHERE {held}"
+                    ),
                     params![entity_path.as_str(), session_id, owner],
                 )
                 .map_err(sql_err)?;
@@ -246,6 +312,32 @@ impl BrokerStore {
         .await
     }
 
+    /// Like [`Self::receive_for_session_up_to`], but returns nothing once another owner has
+    /// taken the session over.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn receive_for_session_owner(
+        &self,
+        entity_path: EntityName,
+        sub_queue: SubQueue,
+        session_id: String,
+        owner: String,
+        mode: ReceiveMode,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<BrokerMessage>, ServiceBusError> {
+        let owner = Some(owner);
+        self.take_for_session(
+            entity_path,
+            sub_queue,
+            session_id,
+            owner,
+            mode,
+            max_count,
+            max_bytes,
+        )
+        .await
+    }
+
     /// Like [`Self::receive_for_session`], but stops before the bodies exceed `max_bytes`.
     /// Returns at least one message if there is one.
     ///
@@ -257,6 +349,29 @@ impl BrokerStore {
         entity_path: EntityName,
         sub_queue: SubQueue,
         session_id: String,
+        mode: ReceiveMode,
+        max_count: usize,
+        max_bytes: usize,
+    ) -> Result<Vec<BrokerMessage>, ServiceBusError> {
+        self.take_for_session(
+            entity_path,
+            sub_queue,
+            session_id,
+            None,
+            mode,
+            max_count,
+            max_bytes,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn take_for_session(
+        &self,
+        entity_path: EntityName,
+        sub_queue: SubQueue,
+        session_id: String,
+        owner: Option<String>,
         mode: ReceiveMode,
         max_count: usize,
         max_bytes: usize,
@@ -285,13 +400,23 @@ impl BrokerStore {
                         "SELECT {MESSAGE_COLUMNS} FROM messages
                          WHERE entity_path = ?1 AND sub_queue = ?2
                            AND state = 'active' AND session_id = ?3
+                           AND (?5 IS NULL OR EXISTS (
+                               SELECT 1 FROM sessions
+                               WHERE entity_path = ?1 AND session_id = ?3
+                                 AND locked_by = ?5))
                          ORDER BY sequence_number ASC
                          LIMIT ?4"
                     ))
                     .map_err(sql_err)?;
                 let rows = stmt
                     .query_map(
-                        params![entity_path.as_str(), sub_queue.as_tag(), session_id, limit],
+                        params![
+                            entity_path.as_str(),
+                            sub_queue.as_tag(),
+                            session_id,
+                            limit,
+                            owner
+                        ],
                         RawMessageRow::from_row,
                     )
                     .map_err(sql_err)?;
