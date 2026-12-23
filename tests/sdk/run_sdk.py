@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -43,7 +44,31 @@ def wait_ready(admin_port: int, proc: subprocess.Popen[str], timeout_s: float = 
     raise RuntimeError(f"azbus did not become ready at {url} within {timeout_s}s")
 
 
-def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Path | None = None) -> int:
+def websocket_probe(sdk: str, python_exe: str | None, ca: Path, env: dict[str, str]) -> tuple[list[str], Path]:
+    """Command and directory for the WebSocket probe; makes the SDK trust the local CA through env."""
+    env["AZBUS_CA"] = env["NODE_EXTRA_CA_CERTS"] = env["SSL_CERT_FILE"] = str(ca)
+    if sdk == "dotnet":
+        return ["dotnet", "run", "--file", str(SDK_DIR / "dotnet_websocket.cs")], ROOT
+    if sdk == "python":
+        return [python_exe or sys.executable, str(SDK_DIR / "python" / "probe_websocket.py")], ROOT
+    if sdk == "js":
+        return ["node", "websocket.mjs"], SDK_DIR / "js"
+    if sdk == "go":
+        return ["go", "run", "./websocket"], SDK_DIR / "go"
+    # Add the CA to a copy of the default trust store so that Maven can still download packages.
+    java_home = Path(env["JAVA_HOME"])
+    store = ca.parent / "cacerts"
+    shutil.copyfile(java_home / "lib" / "security" / "cacerts", store)
+    subprocess.run(
+        [str(java_home / "bin" / "keytool"), "-importcert", "-noprompt", "-alias", "azbus", "-file", str(ca),
+         "-keystore", str(store), "-storepass", "changeit"],
+        check=True,
+    )
+    env["MAVEN_OPTS"] = f"-Djavax.net.ssl.trustStore={store} -Djavax.net.ssl.trustStorePassword=changeit"
+    return ["mvn", "-B", "-q", "compile", "exec:java", "-Dexec.mainClass=azbus.WebSocketProbe"], SDK_DIR / "java"
+
+
+def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Path | None = None, websocket: bool = False) -> int:
     amqp_port = free_port()
     http_port = free_port()
     admin_port = free_port()
@@ -75,10 +100,11 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Pat
         seed_path = Path(seed.name)
 
     record_dir = Path(tempfile.mkdtemp(prefix="azbus-rec-")) if record_out else None
+    tls_dir = Path(tempfile.mkdtemp(prefix="azbus-tls-")) if websocket else None
     cmd = [
         str(azbus_bin),
         "serve",
-        "--in-memory",
+        *(["--location", str(tls_dir), "--tls-generate"] if tls_dir else ["--in-memory"]),
         "--seed",
         str(seed_path),
         "--amqp-port",
@@ -98,7 +124,9 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Pat
     )
     try:
         wait_ready(admin_port, proc)
-        if sdk == "dotnet":
+        if tls_dir is not None:
+            probe_cmd, cwd = websocket_probe(sdk, python_exe, tls_dir / "azbus-ca.pem", env)
+        elif sdk == "dotnet":
             probe_cmd = ["dotnet", "run", "--file", str(SDK_DIR / "dotnet_spike.cs")]
             cwd = ROOT
         elif sdk == "python":
@@ -142,6 +170,8 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Pat
                 proc.kill()
                 proc.wait(timeout=5)
         seed_path.unlink(missing_ok=True)
+        if tls_dir is not None:
+            shutil.rmtree(tls_dir, ignore_errors=True)
         if record_dir is not None:
             for child in record_dir.glob("*"):
                 child.unlink(missing_ok=True)
@@ -154,8 +184,9 @@ def main() -> int:
     parser.add_argument("--sdk", required=True, choices=["dotnet", "python", "js", "go", "java"])
     parser.add_argument("--python", dest="python_exe", default=None, help="Python interpreter for --sdk python")
     parser.add_argument("--record-out", type=Path, default=None, help="Write sanitized AMQP cassette JSON here")
+    parser.add_argument("--websocket", action="store_true", help="Run the AMQP-over-WebSocket probe over TLS")
     args = parser.parse_args()
-    return run_probe(args.sdk, args.azbus.resolve(), args.python_exe, args.record_out)
+    return run_probe(args.sdk, args.azbus.resolve(), args.python_exe, args.record_out, args.websocket)
 
 
 if __name__ == "__main__":

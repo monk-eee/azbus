@@ -12,6 +12,13 @@ connection string and `--seed` startup configuration.
 3. `$management` `peek-message`, `renew-lock`, `defer` + `receive-by-sequence-number`, `schedule-message`, and `cancel-scheduled-message`.
 4. `PeekLock` receive, `complete`, `dead-letter` (with reason + description), and `$deadletterqueue` receive.
 
+## WebSocket contract (every SDK row)
+
+`--websocket` starts Azbus with `--tls-generate` and sends, receives and completes one message with the SDK's
+AMQP-over-WebSocket transport on the HTTP port. The runner passes the generated CA through `SSL_CERT_FILE`,
+`NODE_EXTRA_CA_CERTS`, `connection_verify` (Python) or a Java trust store (needs `JAVA_HOME`). .NET and Go
+read `SSL_CERT_FILE` on Linux only.
+
 ## Running locally
 
 Build `azbus`, then run any SDK row through [run_sdk.py](run_sdk.py) (stdlib-only Python):
@@ -23,8 +30,9 @@ python tests/sdk/run_sdk.py --azbus target/debug/azbus --sdk python --python /pa
 python tests/sdk/run_sdk.py --azbus target/debug/azbus --sdk js
 python tests/sdk/run_sdk.py --azbus target/debug/azbus --sdk go
 python tests/sdk/run_sdk.py --azbus target/debug/azbus --sdk java
+python tests/sdk/run_sdk.py --azbus target/debug/azbus --sdk js --websocket
 ```
 
-For JavaScript, run `npm install` inside `tests/sdk/js` first. For Python, install `azure-servicebus>=7.14.0` inside a virtualenv.
+For JavaScript, run `npm install` inside `tests/sdk/js` first. For Python, install `azure-servicebus>=7.14.0` and `websocket-client` inside a virtualenv.
 
 CI runs all five rows automatically in [sdk-matrix.yml](../../.github/workflows/sdk-matrix.yml).

@@ -5,6 +5,7 @@ All notable changes to Azbus will be documented in this file.
 ## Unreleased
 
 - **Security: the HTTP and WebSocket listener (port `10041`) refuses requests from other websites.** Everyone who runs Azbus should upgrade, even if it only listens on `127.0.0.1`. Requests to a host name Azbus doesn't know, and browser requests from another web origin, now get `403`. Local addresses, IP addresses, Compose service names, `*.internal`, `*.local`, `*.invalid`, `*.test` and `*.servicebus.windows.net` need no setting. For any other host name, add `--allow-host NAME` or set `AZBUS_ALLOW_HOST`. For a web app that calls Azbus from the browser, add `--allow-origin ORIGIN` or set `AZBUS_ALLOW_ORIGIN`. This covers port `10041`; AMQP on port `10040` is unchanged.
+- **WebSockets work with the official .NET, Python, JavaScript and Java SDKs.** Azbus now accepts the trailing slash that .NET adds to the path and the `AMQPWSB10` protocol name that the others ask for. Before this, WebSocket connections from .NET, Python and JavaScript failed. CI now tests all five SDKs over WebSocket and TLS.
 - `ServerOptions` and `HttpState` have a new field for these settings. This only affects Rust code that builds them directly.
 
 ## [0.1.3] - 2026-12-19

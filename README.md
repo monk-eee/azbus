@@ -186,6 +186,12 @@ Repeat a flag for each value, or use the comma-separated environment variables `
 
 Only add names and web apps you trust. They get the same access as any local program. `--allow-origin` lets a web app open the WebSocket endpoint. Azbus doesn't send CORS headers, so browsers still block web apps from reading its HTTP responses.
 
+### AMQP over WebSocket
+
+Every official SDK can use `AmqpWebSockets` (or its equivalent) on port `10041`. The SDKs use `wss://`, so start Azbus with `--tls-generate` and trust the CA file it prints. The JavaScript SDK takes the port from `Endpoint`, Go connects in your `NewWebSocketConn` function, and the others take a custom endpoint address such as `https://localhost:10041`. See the [SDK probes](tests/sdk) for a working example in each language.
+
+In a browser, the JavaScript SDK always uses WebSockets, and the browser adds the page's own `Origin`. Allow that page, for example with `--allow-origin http://localhost:3000`, and trust the CA in the browser or operating system. The Python SDK sends the Azbus address as its `Origin`, so it needs no setting. Neither do the other SDKs outside a browser.
+
 ## Workspace crates
 
 | Crate | Responsibility |

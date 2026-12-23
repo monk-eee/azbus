@@ -58,6 +58,8 @@ pub fn build_http_router(state: HttpState) -> Router {
     let access = std::sync::Arc::new(state.access.clone());
     let router = Router::new()
         .route("/$servicebus/websocket", get(ws_amqp_handler))
+        // The .NET SDK adds a trailing slash.
+        .route("/$servicebus/websocket/", get(ws_amqp_handler))
         .fallback(handle_http_request)
         .with_state(state);
     let router = match issuer_router {
