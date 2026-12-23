@@ -4,6 +4,22 @@ All notable changes to Azbus will be documented in this file.
 
 ## Unreleased
 
+Upgrade if you send messages over HTTP with `BrokerProperties`, or use `--test-clock`.
+
+### What may break
+
+- **Azbus now answers `400` to a value in `BrokerProperties` that it can't use,** and names the property. It used to ignore the value and accept the message. Examples are a number as `MessageId`, or `0` or text as `TimeToLive`.
+- **Azbus now answers `400` to a batch over HTTP** (`Content-Type: application/vnd.microsoft.servicebus.json`). It used to store the whole batch as one message.
+
+### Added
+
+- **`--test-clock` can be moved while Azbus runs,** through `/clock` on the admin port. An `azuniverse` host passes on changes of its own clock. Until now, the flag only set the time at the start, although the README said otherwise.
+
+### Fixes
+
+- **`ScheduledEnqueueTimeUtc` works over HTTP.** Azbus ignored it and delivered the message at once.
+- **Messages received over HTTP now show** `ScheduledEnqueueTimeUtc`, `PartitionKey` and `ReplyToSessionId`.
+
 ## [0.2.0] - Unreleased
 
 **This version upgrades your data directory, and older versions can't open it afterwards.** Copy the directory first if you may need to go back.

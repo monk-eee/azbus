@@ -307,7 +307,7 @@ fn the_admin_listener_refuses_other_websites_too() {
     .expect("arty boot");
 }
 
-fn serve_command() -> Command {
+pub(crate) fn serve_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_azbus"));
     command
         .args(["serve", "--in-memory", "--shutdown-on-stdin-eof"])

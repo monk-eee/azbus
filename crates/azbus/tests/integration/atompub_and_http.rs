@@ -12,13 +12,13 @@ use std::time::{Duration, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
-struct HttpResp {
-    status: u16,
-    headers: BTreeMap<String, String>,
-    body: String,
+pub(crate) struct HttpResp {
+    pub(crate) status: u16,
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) body: String,
 }
 
-async fn http_call(
+pub(crate) async fn http_call(
     addr: SocketAddr,
     method: &str,
     path: &str,
@@ -64,7 +64,7 @@ async fn http_call(
     }
 }
 
-fn test_server_options() -> ServerOptions {
+pub(crate) fn test_server_options() -> ServerOptions {
     ServerOptions {
         runtime: RuntimeConfig {
             bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
