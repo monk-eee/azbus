@@ -1,6 +1,6 @@
 # ADR-0011: Store large message bodies apart
 
-- **Status:** Proposed
+- **Status:** Accepted
 
 ## Context
 

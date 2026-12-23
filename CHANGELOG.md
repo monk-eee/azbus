@@ -4,20 +4,28 @@ All notable changes to Azbus will be documented in this file.
 
 ## Unreleased
 
+## [0.2.0] - Unreleased
+
+**This version upgrades your data directory, and older versions can't open it afterwards.** Copy the directory first if you may need to go back.
+
+Upgrade if receiving is slow, or if sending gets slower as a queue fills. It also adds a setting for messages of up to 100 MB.
+
 ### What may break
 
-- **An older Azbus can't open a data directory that this version has used.** Keep a copy if you may need to go back.
+- **There is no way back for an upgraded data directory.** Before you start 0.2.0 with `--location`, stop Azbus and copy the whole directory. If you start 0.1.5 or older with an upgraded directory, it stops and says that the data was written by a newer Azbus. Nothing changes for `--in-memory`.
 - **Rust code:** `ServerOptions` and `NewMessage` have a new field. `AmqpMessage::decode_transfer_payload`, `amqp_to_new_message` and `broker_to_amqp_message` take their input by value.
 
 ### Added
 
-- **A setting for the largest message:** `--max-message-size-kb` or `AZBUS_MAX_MESSAGE_SIZE_KB`, up to 102400 (100 MB) as in Azure Service Bus Premium. The default stays 256 KB. The README says how much memory large messages need ([#40](https://github.com/monk-eee/azbus/issues/40)).
+- **A setting for the largest message:** `--max-message-size-kb` or `AZBUS_MAX_MESSAGE_SIZE_KB`, up to 102400 (100 MB) as in Azure Service Bus Premium. The default stays 256 KB. Large messages need memory: with the data on disk about their own size while they are sent or received, and twice that with `--in-memory`. See the README for measurements ([#40](https://github.com/monk-eee/azbus/issues/40)).
 
 ### Fixes
 
-- **Receiving many messages at once is much faster.** After every 32 messages, Azbus waited up to 250 ms unless the client sent something. A client that asked for many messages and settled them later got only about 128 a second.
+- **Receiving many messages at once is much faster.** After every 32 messages, Azbus waited up to 250 ms unless the client sent something. A client that asked for many messages and settled them later got only about 128 a second. In our test it's now about 30,000.
+- **Sending stays fast when a queue fills up.** For every message, Azbus used to add up the sizes of all messages in the queue. With 30,000 messages waiting, one send took 3 ms, and now takes less than 0.1 ms.
 - **A large message no longer holds up small ones,** neither in the store nor on the same connection.
-- **Sending stays fast when a queue fills up.** For every message, Azbus used to add up the sizes of all messages in the queue.
+- **A large message that can't be read no longer takes others with it.** Azbus skips it and writes a warning to the log.
+- **A large message in receive-and-delete mode is deleted only after it was read.** If Azbus stops in between, it's delivered again instead of being lost.
 - Uses azuniverse 0.3.7. A slow read from the store no longer makes others wait.
 
 ## [0.1.5] - 2026-12-24
