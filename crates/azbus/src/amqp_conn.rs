@@ -94,6 +94,8 @@ impl BrokerState {
 pub(crate) struct ConnIo<S> {
     pub(crate) stream: S,
     pub(crate) rec: Option<ConnectionRecorder>,
+    /// The start of a frame that has not fully arrived.
+    partial: Vec<u8>,
 }
 
 impl<S: AsyncRead + Unpin> ConnIo<S> {
@@ -116,33 +118,48 @@ impl<S: AsyncRead + Unpin> ConnIo<S> {
             .ok_or(AmqpError::Truncated)
     }
 
+    /// Reads one frame, or `None` when the peer closed the connection between frames.
+    ///
+    /// Safe to cancel in `select!`: bytes already read stay in `partial` for the next call.
     async fn read_frame_or_eof(&mut self, max_frame_size: u32) -> Result<Option<Frame>, AmqpError> {
+        if !self.fill_partial(8).await? {
+            return if self.partial.is_empty() {
+                Ok(None)
+            } else {
+                Err(AmqpError::Truncated)
+            };
+        }
         let mut header = [0u8; 8];
-        let first = self
-            .stream
-            .read(&mut header[..1])
-            .await
-            .map_err(|_| AmqpError::Truncated)?;
-        if first == 0 {
-            return Ok(None);
-        }
-        self.stream
-            .read_exact(&mut header[1..])
-            .await
-            .map_err(|_| AmqpError::Truncated)?;
+        header.copy_from_slice(&self.partial[..8]);
         let total_size = Frame::validate_header_size(header, max_frame_size)?;
-        let mut payload = vec![0u8; total_size - 8];
-        if !payload.is_empty() {
-            self.stream
-                .read_exact(&mut payload)
-                .await
-                .map_err(|_| AmqpError::Truncated)?;
+        if !self.fill_partial(total_size).await? {
+            return Err(AmqpError::Truncated);
         }
-        let frame = Frame::decode_parts(header, &payload, max_frame_size)?;
+        let wire = std::mem::take(&mut self.partial);
+        let frame = Frame::decode_parts(header, &wire[8..], max_frame_size)?;
         if let Some(rec) = &self.rec {
             rec.record_frame(FrameDir::C2s, &frame);
         }
         Ok(Some(frame))
+    }
+
+    /// Reads until `partial` holds `len` bytes and never more. Returns `false` at the end of
+    /// the stream.
+    async fn fill_partial(&mut self, len: usize) -> Result<bool, AmqpError> {
+        while self.partial.len() < len {
+            let missing = len - self.partial.len();
+            self.partial.reserve_exact(missing);
+            // One `read_buf` either adds what it read or, when cancelled, has read nothing.
+            let read = (&mut self.stream)
+                .take(missing as u64)
+                .read_buf(&mut self.partial)
+                .await
+                .map_err(|_| AmqpError::Truncated)?;
+            if read == 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -263,7 +280,11 @@ where
         .recorder
         .as_ref()
         .map(|recorder| recorder.open_connection());
-    let mut io = ConnIo { stream, rec };
+    let mut io = ConnIo {
+        stream,
+        rec,
+        partial: Vec::new(),
+    };
     let mut held_sessions: Vec<(EntityName, String, String)> = Vec::new();
     let result = serve_connection_inner(&mut io, &broker, &conn_owner, &mut held_sessions).await;
     for (entity, sid, owner) in held_sessions {
