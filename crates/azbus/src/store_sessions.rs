@@ -312,8 +312,31 @@ impl BrokerStore {
         .await
     }
 
-    /// Like [`Self::receive_for_session_up_to`], but returns nothing once another owner has
-    /// taken the session over.
+    /// Whether `owner` holds the session and its lock hasn't run out.
+    pub(crate) async fn holds_session(
+        &self,
+        entity_path: EntityName,
+        session_id: String,
+        owner: String,
+    ) -> Result<bool, ServiceBusError> {
+        let now_ms = self.clock.now_millis();
+        self.store
+            .read(move |tx| {
+                tx.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM sessions
+                         WHERE entity_path = ?1 AND session_id = ?2
+                           AND locked_by = ?3 AND locked_until_ms > ?4)",
+                    params![entity_path.as_str(), session_id, owner, now_ms],
+                    |row| row.get(0),
+                )
+                .map_err(sql_err)
+            })
+            .await
+            .map_err(store_err)?
+    }
+
+    /// Like [`Self::receive_for_session_up_to`], but returns nothing once `owner` has lost the
+    /// session.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn receive_for_session_owner(
         &self,
@@ -403,7 +426,7 @@ impl BrokerStore {
                            AND (?5 IS NULL OR EXISTS (
                                SELECT 1 FROM sessions
                                WHERE entity_path = ?1 AND session_id = ?3
-                                 AND locked_by = ?5))
+                                 AND locked_by = ?5 AND locked_until_ms > ?6))
                          ORDER BY sequence_number ASC
                          LIMIT ?4"
                     ))
@@ -415,7 +438,8 @@ impl BrokerStore {
                             sub_queue.as_tag(),
                             session_id,
                             limit,
-                            owner
+                            owner,
+                            now_ms
                         ],
                         RawMessageRow::from_row,
                     )

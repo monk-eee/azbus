@@ -47,7 +47,33 @@ await a.CloseAsync();
 a = await Accept("a");
 foreach (var message in await Receive(a, "4", "5")) await a.CompleteMessageAsync(message);
 await a.CloseAsync();
+foreach (var waits in new[] { true, false }) await LoseSession(waits);
 Console.WriteLine("DOTNET_SESSIONS_OK");
+
+// The receiver doesn't renew its lock. It finds out while it waits for a message, or later.
+async Task LoseSession(bool waits)
+{
+    const string queue = "short-sessions";
+    await using var shortSender = client.CreateSender(queue);
+    await shortSender.SendMessageAsync(new ServiceBusMessage("only") { SessionId = $"{waits}" });
+    await using (var loser = await client.AcceptSessionAsync(queue, $"{waits}"))
+    {
+        await Receive(loser, "only");
+        if (!waits) await Task.Delay(TimeSpan.FromSeconds(7));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            while (watch.Elapsed < TimeSpan.FromSeconds(30)) await loser.ReceiveMessageAsync(TimeSpan.FromSeconds(20));
+            throw new InvalidOperationException("The receiver was never told that it lost its session");
+        }
+        catch (ServiceBusException error) when (error.Reason == ServiceBusFailureReason.SessionLockLost)
+        {
+            Console.WriteLine($"dotnet lost its session, waits={waits}: told after {watch.Elapsed.TotalSeconds:F1} s");
+        }
+    }
+    await using var next = await client.AcceptSessionAsync(queue, $"{waits}");
+    foreach (var message in await Receive(next, "only")) await next.CompleteMessageAsync(message);
+}
 
 async Task Send(string session, params string[] bodies)
 {

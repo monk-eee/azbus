@@ -22,6 +22,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::Notify;
 use tokio::time::Instant;
+use tracing::warn;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -35,6 +36,7 @@ pub(crate) const SESSION_WINDOW: u32 = 2048;
 const FIRST_OUTGOING_ID: u32 = 1;
 /// Keeps a client with a tiny idle timeout from getting a flood of empty frames.
 const MIN_SILENCE: Duration = Duration::from_millis(100);
+const RECHECK: Duration = Duration::from_millis(250);
 
 /// Shared broker state accessible by every AMQP connection task.
 #[derive(Clone)]
@@ -258,6 +260,18 @@ pub(crate) struct LinkState {
 }
 
 impl LinkState {
+    /// In receive-and-delete mode, what waits to be sent is no longer in the store.
+    fn owes_deleted_messages(&self) -> bool {
+        let deletes = matches!(
+            self.kind,
+            LinkKind::QueueOutbound {
+                mode: ReceiveMode::ReceiveAndDelete,
+                ..
+            }
+        );
+        deletes && !self.outgoing.is_empty()
+    }
+
     fn held_session(&self) -> Option<HeldSession> {
         match &self.kind {
             LinkKind::QueueOutbound {
@@ -446,6 +460,7 @@ where
     let mut next_txn_seq: u64 = 1;
     let mut next_delivery_tag_seq: u64 = 1;
     let mut storing: Option<Storing> = None;
+    let mut sessions_checked = Instant::now();
     let mut conn_granted = if broker.auth.as_ref().is_some_and(AuthContext::is_enforced) {
         GrantedAccess::default()
     } else {
@@ -456,13 +471,20 @@ where
         let notified = broker.notify.notified();
         tokio::pin!(notified);
 
+        if sessions_checked.elapsed() >= RECHECK {
+            close_lost_sessions(io, broker, &mut sessions, held_sessions).await?;
+            sessions_checked = Instant::now();
+        }
+
         // Send some ready deliveries before looking at the socket again.
         let more = pump_deliveries(io, broker, &mut sessions, &mut next_delivery_tag_seq).await?;
 
-        let has_waiting_receiver = sessions.values().any(|s| {
-            s.links_by_remote
-                .values()
-                .any(|l| l.credit > 0 && matches!(l.kind, LinkKind::QueueOutbound { .. }))
+        // Scheduled messages become due and locks run out without any event.
+        let must_recheck = sessions.values().any(|s| {
+            s.links_by_remote.values().any(|l| match &l.kind {
+                LinkKind::QueueOutbound { session_id, .. } => l.credit > 0 || session_id.is_some(),
+                _ => false,
+            })
         });
 
         let sign_of_life = io.max_silence.map(|silence| io.last_write + silence);
@@ -481,10 +503,7 @@ where
             res = io.read_frame_or_eof(negotiated_max_frame) => res?,
             () = std::future::ready(()), if more => continue,
             () = &mut notified => continue,
-            () = tokio::time::sleep(Duration::from_millis(250)), if has_waiting_receiver => {
-                // Re-check due scheduled messages and expired locks for waiting receivers.
-                continue;
-            }
+            () = tokio::time::sleep(RECHECK), if must_recheck => continue,
         };
 
         let Some(frame) = frame_opt else {
@@ -603,6 +622,50 @@ where
             }
         }
     }
+}
+
+/// Closes each receiver whose session lock ran out or went to another receiver, as Azure does.
+/// It would otherwise wait for messages that it can't get any more.
+async fn close_lost_sessions<S: AsyncWrite + Unpin>(
+    io: &mut ConnIo<S>,
+    broker: &BrokerState,
+    sessions: &mut BTreeMap<u16, SessionState>,
+    held_sessions: &mut HeldSessions,
+) -> Result<(), AmqpError> {
+    for session in sessions.values_mut() {
+        let mut lost = Vec::new();
+        for link in session.links_by_remote.values() {
+            if let Some(held) = link.held_session()
+                && let Some(id) = held.session.clone()
+                && !link.owes_deleted_messages()
+            {
+                let (entity, owner) = (held.entity.clone(), held.owner.clone());
+                match broker.store.holds_session(entity, id.clone(), owner).await {
+                    Ok(true) => {}
+                    Ok(false) => lost.push((link.remote_handle, held, id)),
+                    Err(error) => warn!(%error, "could not check a session lock"),
+                }
+            }
+        }
+        for (remote_handle, held, id) in lost {
+            held_sessions.release(&held).await;
+            let Some(link) = session.links_by_remote.remove(&remote_handle) else {
+                continue;
+            };
+            let error = ServiceBusError::SessionLockLost(id);
+            let detach = Performative::Detach(Detach {
+                handle: link.local_handle,
+                closed: true,
+                error: Some(ErrorCondition::new(
+                    error.amqp_condition(),
+                    error.to_string(),
+                )),
+            });
+            io.write_frame(&Frame::amqp(session.local_channel, detach.encode()))
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn sleep_until(deadline: Option<Instant>) {

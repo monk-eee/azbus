@@ -54,6 +54,31 @@ function cut() {
   });
 }
 
+// The receiver doesn't renew its lock. It finds out while it waits for a message, or later.
+async function loseSession(sessionId, waits) {
+  const shortQueue = "short-sessions";
+  const shortSender = client.createSender(shortQueue);
+  await shortSender.sendMessages({ body: "only", sessionId });
+  await shortSender.close();
+  const loser = await client.acceptSession(shortQueue, sessionId, { maxAutoLockRenewalDurationInMs: 0 });
+  await receive(loser, "only");
+  if (!waits) await sleep(7000);
+  const start = Date.now();
+  await assert.rejects(
+    async () => {
+      while (Date.now() - start < 30000) await loser.receiveMessages(1, { maxWaitTimeInMs: 20000 });
+    },
+    (error) => {
+      console.log(`js lost its session, waits=${waits}: ${error.code} after ${(Date.now() - start) / 1000} s`);
+      return error.code === "SessionLockLost";
+    },
+  );
+  await close(loser);
+  const next = await client.acceptSession(shortQueue, sessionId);
+  for (const message of await receive(next, "only")) await next.completeMessage(message);
+  await next.close();
+}
+
 try {
   await send("a", "1", "2", "3");
   await send("b", "x");
@@ -83,6 +108,8 @@ try {
   a = await accept("a");
   for (const message of await receive(a, "4", "5")) await a.completeMessage(message);
   await a.close();
+  await loseSession("waiting", true);
+  await loseSession("busy", false);
 } finally {
   await client.close();
 }

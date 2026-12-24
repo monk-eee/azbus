@@ -157,6 +157,9 @@ def run_probe(
             '[[queues]]\nname = "session-orders"\n'
             "requires_session = true\n"
             'lock_duration = "PT1M"\n\n'
+            '[[queues]]\nname = "short-sessions"\n'
+            "requires_session = true\n"
+            'lock_duration = "PT5S"\n\n'
             '[[topics]]\nname = "events"\ndefault_message_ttl = "P14D"\n\n'
             '  [[topics.subscriptions]]\n  name = "all"\n\n'
             '  [[topics.subscriptions]]\n  name = "urgent"\n\n'

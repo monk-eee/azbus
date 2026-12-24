@@ -24,7 +24,8 @@ Go read `SSL_CERT_FILE` on Linux only.
 
 `--sessions amqp` and `--sessions websocket` take messages from two sessions and break the connection before they are
 settled. The same client must then get the unsettled messages in order, the session state and the next free session. The
-last part closes a receiver without settling and takes the same messages again.
+next part closes a receiver without settling and takes the same messages again. The .NET, JavaScript and Go rows also let a
+session lock run out and expect the SDK's own error for it.
 
 ## Running locally
 

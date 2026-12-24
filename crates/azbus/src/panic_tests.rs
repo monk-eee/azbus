@@ -1065,23 +1065,53 @@ fn the_next_receiver_of_a_closed_session_gets_every_message_in_order() {
 }
 
 #[test]
-fn a_receiver_that_takes_a_session_over_gets_every_message_in_order() {
-    block_on_with(&BootOptions::new("azbus-session-takeover"), |_| async {
-        let (broker, clock, mut first) = half_done_session().await;
-        clock.advance(Duration::from_secs(31));
-        let mut second = client(&broker).await;
-        second.attach(1, Role::Receiver, "by-session", false).await;
-        // The first receiver still asks for more, but the session isn't its own any longer.
-        first.credit(1, 5).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        second.credit(1, 10).await;
-        let got = [
-            second.message().await,
-            second.message().await,
-            second.message().await,
-        ];
-        // A lock that ran out counts as a delivery.
-        assert_eq!(got, in_order([1, 1, 0]));
+fn a_receiver_is_closed_when_it_loses_its_session() {
+    block_on_with(&BootOptions::new("azbus-session-lost"), |_| async {
+        for (asks_for_more, taken_over) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let (broker, clock, mut first) = half_done_session().await;
+            if asks_for_more {
+                // Three are left to take, but only one is there.
+                first.credit(1, 5).await;
+                assert_eq!(first.message().await, ("third".to_owned(), 0));
+            }
+            clock.advance(Duration::from_millis(29_999));
+            let early = tokio::time::timeout(Duration::from_millis(600), first.read()).await;
+            assert!(early.is_err(), "closed too early: {early:?}");
+
+            clock.advance(Duration::from_millis(1));
+            let mut second = client(&broker).await;
+            if taken_over {
+                second.attach(1, Role::Receiver, "by-session", false).await;
+            }
+            let reply = first.read().await;
+            let Some(Performative::Detach(Detach {
+                closed: true,
+                error: Some(error),
+                ..
+            })) = reply
+            else {
+                panic!("expected to be closed, got {reply:?}");
+            };
+            assert_eq!(error.condition, "com.microsoft:session-lock-lost");
+            // Too late: it isn't its session any longer.
+            first.credit(1, 5).await;
+
+            if !taken_over {
+                assert_eq!(left_behind(&broker).await, [""; 0]);
+                second.attach(1, Role::Receiver, "by-session", false).await;
+            }
+            second.credit(1, 10).await;
+            let got = [
+                second.message().await,
+                second.message().await,
+                second.message().await,
+            ];
+            // A lock that ran out counts as a delivery.
+            let third = u32::from(asks_for_more);
+            assert_eq!(got, in_order([1, 1, third]), "{asks_for_more} {taken_over}");
+        }
     })
     .expect("boot");
 }
