@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -50,21 +51,67 @@ def wait_ready(admin_port: int, proc: subprocess.Popen[str], timeout_s: float = 
     raise RuntimeError(f"azbus did not become ready at {url} within {timeout_s}s")
 
 
-def large_probe(sdk: str, python_exe: str | None, ca: Path | None, env: dict[str, str]) -> tuple[list[str], Path]:
-    """Command and directory for the large-message probe. With a CA it uses WebSockets and TLS."""
+def relay(target: int) -> tuple[int, int]:
+    """Forward a new port to `target`. A connection to the second port breaks all forwarded ones."""
+    front, control = (socket.create_server(("127.0.0.1", 0)) for _ in range(2))
+    open_now: list[socket.socket] = []
+
+    def copy(source: socket.socket, sink: socket.socket) -> None:
+        try:
+            while data := source.recv(65536):
+                sink.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for side in (source, sink):
+                try:
+                    side.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def forward() -> None:
+        while True:
+            client, _ = front.accept()
+            server = socket.create_connection(("127.0.0.1", target))
+            open_now.extend((client, server))
+            for pair in ((client, server), (server, client)):
+                threading.Thread(target=copy, args=pair, daemon=True).start()
+
+    def cut() -> None:
+        while True:
+            caller, _ = control.accept()
+            print(f"relay: breaking {len(open_now) // 2} connections", flush=True)
+            for side in open_now:
+                try:
+                    side.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            open_now.clear()
+            time.sleep(0.5)
+            caller.close()
+
+    for job in (forward, cut):
+        threading.Thread(target=job, daemon=True).start()
+    return front.getsockname()[1], control.getsockname()[1]
+
+
+def transport_probe(
+    sdk: str, kind: str, python_exe: str | None, ca: Path | None, env: dict[str, str]
+) -> tuple[list[str], Path]:
+    """Command and directory for the `large` or `sessions` probe. With a CA it uses WebSockets and TLS."""
     env["AZBUS_SIZES"] = JAVA_SIZES if sdk == "java" else SIZES
     env["AZBUS_TRANSPORT"] = "websocket" if ca else "amqp"
     if ca:
         env["AZBUS_CA"] = env["NODE_EXTRA_CA_CERTS"] = env["SSL_CERT_FILE"] = str(ca)
     if sdk == "dotnet":
-        return ["dotnet", "run", "--file", str(SDK_DIR / "dotnet_large.cs")], ROOT
+        return ["dotnet", "run", "--file", str(SDK_DIR / f"dotnet_{kind}.cs")], ROOT
     if sdk == "python":
-        return [python_exe or sys.executable, str(SDK_DIR / "python" / "probe_large.py")], ROOT
+        return [python_exe or sys.executable, str(SDK_DIR / "python" / f"probe_{kind}.py")], ROOT
     if sdk == "js":
-        return ["node", "large.mjs"], SDK_DIR / "js"
+        return ["node", f"{kind}.mjs"], SDK_DIR / "js"
     if sdk == "go":
-        return ["go", "run", "./large"], SDK_DIR / "go"
-    command = ["mvn", "-B", "-q", "compile", "exec:java", "-Dexec.mainClass=azbus.LargeProbe"]
+        return ["go", "run", f"./{kind}"], SDK_DIR / "go"
+    command = ["mvn", "-B", "-q", "compile", "exec:java", f"-Dexec.mainClass=azbus.{kind.capitalize()}Probe"]
     if ca is None:
         return command, SDK_DIR / "java"
     # Add the CA to a copy of the default trust store so that Maven can still download packages.
@@ -80,7 +127,15 @@ def large_probe(sdk: str, python_exe: str | None, ca: Path | None, env: dict[str
     return command, SDK_DIR / "java"
 
 
-def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Path | None = None, large: str | None = None) -> int:
+def run_probe(
+    sdk: str,
+    azbus_bin: Path,
+    python_exe: str | None,
+    record_out: Path | None = None,
+    large: str | None = None,
+    sessions: str | None = None,
+) -> int:
+    transport = large or sessions
     amqp_port = free_port()
     http_port = free_port()
     admin_port = free_port()
@@ -112,7 +167,7 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Pat
         seed_path = Path(seed.name)
 
     record_dir = Path(tempfile.mkdtemp(prefix="azbus-rec-")) if record_out else None
-    tls_dir = Path(tempfile.mkdtemp(prefix="azbus-tls-")) if large == "websocket" else None
+    tls_dir = Path(tempfile.mkdtemp(prefix="azbus-tls-")) if transport == "websocket" else None
     cmd = [
         str(azbus_bin),
         "serve",
@@ -136,9 +191,12 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Pat
     )
     try:
         wait_ready(admin_port, proc)
-        if large:
+        if transport:
             ca = tls_dir / "azbus-ca.pem" if tls_dir else None
-            probe_cmd, cwd = large_probe(sdk, python_exe, ca, env)
+            if sessions:
+                port, env["AZBUS_CUT_PORT"] = map(str, relay(http_port if ca else amqp_port))
+                env["AZBUS_AMQP_PORT"] = env["AZBUS_HTTP_PORT"] = port
+            probe_cmd, cwd = transport_probe(sdk, "sessions" if sessions else "large", python_exe, ca, env)
         elif sdk == "dotnet":
             probe_cmd = ["dotnet", "run", "--file", str(SDK_DIR / "dotnet_spike.cs")]
             cwd = ROOT
@@ -163,6 +221,9 @@ def run_probe(sdk: str, azbus_bin: Path, python_exe: str | None, record_out: Pat
         except subprocess.TimeoutExpired:
             print(f"{sdk} probe did not finish within {PROBE_TIMEOUT_S}s", file=sys.stderr)
             returncode = 1
+        if sessions:
+            with urlopen(f"http://127.0.0.1:{admin_port}/admin/peek/session-orders", timeout=5) as resp:
+                print("left in the queue:", resp.read().decode()[:400])
         if returncode != 0:
             proc.terminate()
             out, err = proc.communicate(timeout=5)
@@ -206,8 +267,13 @@ def main() -> int:
         choices=["amqp", "websocket"],
         help="Send and receive large messages over this transport (WebSocket uses TLS)",
     )
+    parser.add_argument(
+        "--sessions",
+        choices=["amqp", "websocket"],
+        help="Use sessions over this transport and break the connection in the middle",
+    )
     args = parser.parse_args()
-    return run_probe(args.sdk, args.azbus.resolve(), args.python_exe, args.record_out, args.large)
+    return run_probe(args.sdk, args.azbus.resolve(), args.python_exe, args.record_out, args.large, args.sessions)
 
 
 if __name__ == "__main__":
