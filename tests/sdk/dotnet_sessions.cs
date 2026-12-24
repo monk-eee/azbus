@@ -50,7 +50,8 @@ await a.CloseAsync();
 foreach (var waits in new[] { true, false }) await LoseSession(waits);
 Console.WriteLine("DOTNET_SESSIONS_OK");
 
-// The receiver doesn't renew its lock. It finds out while it waits for a message, or later.
+// The receiver doesn't renew its lock. If it's waiting for a message at that moment, the SDK first
+// waits a minute for an answer on the closed link.
 async Task LoseSession(bool waits)
 {
     const string queue = "short-sessions";
@@ -63,7 +64,7 @@ async Task LoseSession(bool waits)
         var watch = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            while (watch.Elapsed < TimeSpan.FromSeconds(30)) await loser.ReceiveMessageAsync(TimeSpan.FromSeconds(20));
+            while (watch.Elapsed < TimeSpan.FromSeconds(100)) await loser.ReceiveMessageAsync(TimeSpan.FromSeconds(20));
             throw new InvalidOperationException("The receiver was never told that it lost its session");
         }
         catch (ServiceBusException error) when (error.Reason == ServiceBusFailureReason.SessionLockLost)

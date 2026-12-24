@@ -3,7 +3,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -104,31 +103,23 @@ func cut() {
 	fmt.Println("connection cut")
 }
 
-// loseSession takes a session and doesn't renew its lock. The receiver finds out while it waits
-// for a message, or after it was busy.
+// loseSession takes a session and doesn't renew its lock. The SDK then takes the session again by
+// itself, and gets the unsettled message a second time.
 func loseSession(ctx context.Context, client *azservicebus.Client, session string, busy time.Duration) {
 	const shortQueue = "short-sessions"
 	sender, err := client.NewSender(shortQueue, nil)
 	must(err, "sender")
 	must(sender.SendMessage(ctx, &azservicebus.Message{Body: []byte("only"), SessionID: &session}, nil), "send")
-	loser, err := client.AcceptSessionForQueue(ctx, shortQueue, session, nil)
+	receiver, err := client.AcceptSessionForQueue(ctx, shortQueue, session, nil)
 	must(err, "accept")
-	receive(ctx, loser, "only")
+	receive(ctx, receiver, "only")
 	time.Sleep(busy)
-	start := time.Now()
-	wait, stop := context.WithTimeout(ctx, 30*time.Second)
-	_, err = loser.ReceiveMessages(wait, 1, nil)
-	stop()
-	var lost *azservicebus.Error
-	if !errors.As(err, &lost) || lost.Code != azservicebus.CodeLockLost {
-		must(fmt.Errorf("expected a lost lock, got %v", err), "lose session")
+	again := receive(ctx, receiver, "only")
+	if again[0].DeliveryCount != 2 {
+		must(fmt.Errorf("got %d", again[0].DeliveryCount), "delivery count")
 	}
-	fmt.Printf("go lost its session, %s: told after %.1f s\n", session, time.Since(start).Seconds())
-	_ = loser.Close(ctx)
-	next, err := client.AcceptSessionForQueue(ctx, shortQueue, session, nil)
-	must(err, "accept again")
-	complete(ctx, next, receive(ctx, next, "only"))
-	must(next.Close(ctx), "close")
+	complete(ctx, receiver, again)
+	must(receiver.Close(ctx), "close")
 }
 
 func main() {
