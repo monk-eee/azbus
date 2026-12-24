@@ -50,8 +50,8 @@ use crate::tls::{TlsBundle, prepare_tls};
 use crate::wire::{EntityName, QueueConfig};
 use azuniverse_clock::{Clock, SystemClock, TestClock};
 use azuniverse_runtime::{
-    Admin, AdminAccess, RuntimeConfig, Shutdown, TlsListener, bind_admin, exec, serve_admin,
-    serve_arty, shutdown_on_signal,
+    Admin, AdminAccess, RuntimeConfig, Shutdown, TlsListener, bind_admin, exec, prepare_data_dir,
+    serve_admin, serve_arty, shutdown_on_signal,
 };
 use azuniverse_store::{DiskLayout, Location};
 use ohno::{AppError, IntoAppError as _};
@@ -126,7 +126,7 @@ impl RunningServer {
         let _ = self.http_task.await;
         let _ = self.admin_task.await;
         if let Some(rec) = &self.broker.recorder {
-            let _ = rec.flush();
+            rec.flush_or_warn().await;
         }
     }
 }
@@ -222,6 +222,11 @@ async fn start(
             .record_sdk
             .clone()
             .unwrap_or_else(|| "unknown-sdk".to_owned());
+        let folder = dir.clone();
+        exec::spawn_blocking(move || prepare_data_dir(&folder))
+            .await
+            .into_app_err("recording folder task failed")?
+            .into_app_err("failed to prepare the recording folder")?;
         let recorder = Arc::new(CassetteRecorder::new(
             dir.clone(),
             sdk,

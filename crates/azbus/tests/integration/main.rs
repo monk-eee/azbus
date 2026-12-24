@@ -14,6 +14,7 @@ mod host_registration;
 mod http_guard;
 mod http_properties;
 mod partial_frames;
+mod private_files;
 mod quotas_and_autodelete;
 mod random_framing;
 mod sessions_and_dedup;

@@ -401,7 +401,7 @@ where
     let result = serve_connection_inner(&mut io, &broker, &mut held_sessions).await;
     held_sessions.release_all().await;
     if let Some(recorder) = &broker.recorder {
-        let _ = recorder.flush();
+        recorder.flush_or_warn().await;
     }
     result
 }
