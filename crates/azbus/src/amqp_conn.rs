@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -32,6 +33,8 @@ pub(crate) const INITIAL_RECEIVER_CREDIT: u32 = 1000;
 pub(crate) const SESSION_WINDOW: u32 = 2048;
 
 const FIRST_OUTGOING_ID: u32 = 1;
+/// Keeps a client with a tiny idle timeout from getting a flood of empty frames.
+const MIN_SILENCE: Duration = Duration::from_millis(100);
 
 /// Shared broker state accessible by every AMQP connection task.
 #[derive(Clone)]
@@ -112,6 +115,9 @@ pub(crate) struct ConnIo<S> {
     partial: Vec<u8>,
     /// The largest frame the client accepts.
     pub(crate) peer_max_frame_size: u32,
+    last_write: Instant,
+    /// How long Azbus may stay silent. A client drops a connection that is idle for too long.
+    max_silence: Option<Duration>,
 }
 
 impl<S: AsyncRead + Unpin> ConnIo<S> {
@@ -200,6 +206,7 @@ impl<S: AsyncWrite + Unpin> ConnIo<S> {
             .write_all(bytes)
             .await
             .map_err(|_| AmqpError::Truncated)?;
+        self.last_write = Instant::now();
         self.stream.flush().await.map_err(|_| AmqpError::Truncated)
     }
 }
@@ -373,6 +380,8 @@ where
         rec,
         partial: Vec::new(),
         peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+        last_write: Instant::now(),
+        max_silence: None,
     };
     let mut held_sessions = HeldSessions::new(broker.store.clone(), conn_owner);
     let result = serve_connection_inner(&mut io, &broker, &mut held_sessions).await;
@@ -456,12 +465,17 @@ where
                 .any(|l| l.credit > 0 && matches!(l.kind, LinkKind::QueueOutbound { .. }))
         });
 
+        let sign_of_life = io.max_silence.map(|silence| io.last_write + silence);
         let frame_opt = tokio::select! {
             biased;
             result = Storing::result(&mut storing) => {
                 if let Some(stored) = storing.take() {
                     stored.finish(io, broker, &mut sessions, result).await?;
                 }
+                continue;
+            }
+            () = sleep_until(sign_of_life) => {
+                io.write_frame(&Frame::amqp(0, Vec::new())).await?;
                 continue;
             }
             res = io.read_frame_or_eof(negotiated_max_frame) => res?,
@@ -496,6 +510,10 @@ where
                     .clamp(512, MAX_FRAME_SIZE)
                     .min(DEFAULT_MAX_FRAME_SIZE);
                 io.peer_max_frame_size = negotiated_max_frame;
+                io.max_silence = client_open
+                    .idle_timeout_ms
+                    .filter(|timeout| *timeout > 0)
+                    .map(|timeout| Duration::from_millis(u64::from(timeout) / 2).max(MIN_SILENCE));
                 let reply = Performative::Open(Open {
                     container_id: broker.container_id.clone(),
                     hostname: None,
@@ -584,6 +602,13 @@ where
                 return Ok(());
             }
         }
+    }
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -815,16 +840,9 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                 role: server_role,
                 snd_settle_mode: None,
                 rcv_settle_mode: None,
-                source: if server_role == Role::Sender {
-                    None
-                } else {
-                    client_attach.source
-                },
-                target: if server_role == Role::Receiver {
-                    None
-                } else {
-                    client_attach.target
-                },
+                // The Go SDK looks for the error only if both are missing.
+                source: None,
+                target: None,
                 is_coordinator: false,
                 initial_delivery_count: if server_role == Role::Sender {
                     Some(0)
@@ -869,7 +887,9 @@ async fn handle_flow<S: AsyncWrite + Unpin>(
                     let left = i64::from(new_credit) - i64::from(on_the_way);
                     link.credit = u32::try_from(left.max(0)).unwrap_or(u32::MAX);
                 }
-                if flow.drain && link.credit > 0 {
+                // Also without credit: a client that asked before the last message arrived
+                // still waits for the answer.
+                if flow.drain {
                     link.delivery_count = link.delivery_count.wrapping_add(link.credit);
                     link.credit = 0;
                     drained = true;
@@ -950,7 +970,8 @@ async fn attach_outbound_entity(
             "entity `{entity}` requires a session receiver"
         )));
     };
-    let requested = match filter_val {
+    // The Go SDK sends the filter as a described value.
+    let requested = match undescribed(filter_val) {
         Value::Null => None,
         Value::String(s) | Value::Symbol(s) => Some(s),
         _ => {
@@ -977,7 +998,11 @@ async fn attach_outbound_entity(
             .iter_mut()
             .find(|(k, _)| k.as_str() == Some("com.microsoft:session-filter"))
         {
-            *val = Value::String(locked_sid.clone());
+            let locked = Value::String(locked_sid.clone());
+            match val {
+                Value::Described(_, inner) => **inner = locked,
+                plain => *plain = locked,
+            }
         } else {
             src.filter.push((
                 Value::Symbol("com.microsoft:session-filter".to_owned()),
@@ -993,6 +1018,13 @@ async fn attach_outbound_entity(
         session_id: Some(locked_sid),
         session_owner: Some(link_owner),
     })
+}
+
+fn undescribed(value: Value) -> Value {
+    match value {
+        Value::Described(_, inner) => *inner,
+        plain => plain,
+    }
 }
 
 fn extract_transfer_destination(attach: &Attach) -> Option<&str> {

@@ -4,12 +4,16 @@ All notable changes to Azbus will be documented in this file.
 
 ## Unreleased
 
-Upgrade if you use sessions, send large messages, or use `--test-clock` together with `--tls-generate`.
+Upgrade if you use sessions, leave connections idle, send large messages, or use `--test-clock` together with `--tls-generate`.
 
 **If Azbus doesn't start after this update because its certificate has the wrong date,** delete `local-ca.pem` in the data folder, start Azbus and trust the new certificate. That can happen if you used `--test-clock` and `--tls-generate` with `--location`.
 
 ### Fixes
 
+- **The Go SDK can receive from queues and subscriptions with sessions.** Azbus refused its session receivers.
+- **The Go SDK shows why Azbus refused a sender or receiver.** It showed an error about the settlement mode instead.
+- **The .NET SDK no longer waits for 60 seconds and then loses its session.** That happened now and then, when it asked for more messages than it got at once.
+- **Idle connections stay open.** Azbus sent nothing on a quiet connection, so clients such as the .NET SDK closed it after 60 seconds, and a session receiver lost its session.
 - **A session is free again as soon as its receiver is gone.** It could stay locked until the lock ran out: after Azbus restarted with `--location`, or when a client ended its AMQP session but kept the connection open.
 - **The messages of a session stay in order when the receiver changes.** The next receiver could get later messages before those that the first one took but didn't settle. A receiver that had lost its session could also keep taking messages from it. As in Azure, closing a session doesn't raise the delivery count of its messages.
 - **Renewing a session also renews the locks of its messages.** A receiver that worked longer than the lock duration got its messages a second time and couldn't settle them.

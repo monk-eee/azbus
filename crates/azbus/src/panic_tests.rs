@@ -17,8 +17,8 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::Request;
 use azbus_amqp::{
-    AmqpMessage, Attach, Begin, DeliveryState, Detach, Disposition, ErrorCondition, Flow, Frame,
-    MessageBody, MessageProperties, Open, PROTOCOL_AMQP, Performative, Role,
+    AmqpMessage, Attach, Begin, DeliveryState, Descriptor, Detach, Disposition, ErrorCondition,
+    Flow, Frame, MessageBody, MessageProperties, Open, PROTOCOL_AMQP, Performative, Role,
     SERVICE_BUS_BATCH_MESSAGE_FORMAT, Terminus, TransactionCommand, Transfer, Value,
 };
 use azuniverse_clock::TestClock;
@@ -210,6 +210,10 @@ impl Client {
     }
 
     async fn open(&mut self) {
+        self.open_with(None).await;
+    }
+
+    async fn open_with(&mut self, idle_timeout_ms: Option<u32>) {
         let _ = self.io.write_all(&PROTOCOL_AMQP).await;
         self.io.read_exact(&mut [0; 8]).await.expect("header");
         self.write(Performative::Open(Open {
@@ -217,7 +221,7 @@ impl Client {
             hostname: None,
             max_frame_size: 262_144,
             channel_max: 8,
-            idle_timeout_ms: None,
+            idle_timeout_ms,
         }))
         .await;
         self.write(Performative::Begin(Begin {
@@ -853,17 +857,21 @@ fn a_panic_leaves_every_message_whole_and_nothing_held() {
 
 /// Opens a connection to `broker` that no panic will hit.
 async fn client(broker: &BrokerState) -> Client {
+    let mut client = connect(broker);
+    client.open().await;
+    client
+}
+
+fn connect(broker: &BrokerState) -> Client {
     let (io, server) = tokio::io::duplex(1 << 20);
     drop(exec::spawn(serve_connection(server, broker.clone())));
-    let mut client = Client {
+    Client {
         io,
         broker: broker.clone(),
         point: 0,
         next_id: 0,
         before: Vec::new(),
-    };
-    client.open().await;
-    client
+    }
 }
 
 #[test]
@@ -981,6 +989,28 @@ impl Client {
         let id = message.properties.and_then(|p| p.message_id).expect("id");
         let count = message.header.map_or(0, |header| header.delivery_count);
         (id.as_str().expect("text").to_owned(), count)
+    }
+
+    /// Opens a receiver on `by-session` with this session filter, and returns the answer.
+    async fn attach_with(&mut self, filter: Value) -> Option<Performative> {
+        let mut source = Terminus::with_address("by-session");
+        let name = Value::Symbol("com.microsoft:session-filter".to_owned());
+        source.filter = vec![(name, filter)];
+        self.write(Performative::Attach(Attach {
+            name: "filtered".to_owned(),
+            handle: 1,
+            role: Role::Receiver,
+            snd_settle_mode: Some(0),
+            rcv_settle_mode: Some(1),
+            source: Some(source),
+            target: Some(Terminus::with_address("replies")),
+            is_coordinator: false,
+            initial_delivery_count: None,
+            max_message_size: None,
+            properties: Vec::new(),
+        }))
+        .await;
+        self.read().await
     }
 
     /// Opens a receiver on `by-session` and takes everything.
@@ -1112,6 +1142,104 @@ fn a_receiver_without_permission_does_not_lock_the_session() {
             "{reply:?}"
         );
         assert_eq!(held(&broker).await, [""; 0]);
+    })
+    .expect("boot");
+}
+
+#[test]
+fn a_client_that_asks_to_drain_always_gets_an_answer() {
+    block_on_with(&BootOptions::new("azbus-drain"), |_| async {
+        let (broker, _) = broker().await;
+        let mut client = client(&broker).await;
+        client.take("orders", 1).await;
+        // The first request crossed the message on its way, and the second counts it.
+        for (delivery_count, link_credit) in [(0, 1), (1, 0)] {
+            client
+                .write(Performative::Flow(Flow {
+                    next_incoming_id: Some(1),
+                    incoming_window: 2048,
+                    next_outgoing_id: 1,
+                    outgoing_window: 2048,
+                    handle: Some(1),
+                    delivery_count: Some(delivery_count),
+                    link_credit: Some(link_credit),
+                    available: None,
+                    drain: true,
+                    echo: false,
+                }))
+                .await;
+            let reply = client.read().await;
+            let Some(Performative::Flow(flow)) = reply else {
+                panic!("expected a flow, got {reply:?}");
+            };
+            let answer = (flow.drain, flow.delivery_count, flow.link_credit);
+            assert_eq!(answer, (true, Some(1), Some(0)));
+        }
+    })
+    .expect("boot");
+}
+
+/// The Go SDK describes the filter and reads the session from the same place in the answer.
+#[test]
+fn a_session_filter_can_be_a_described_value() {
+    let describe = |value| {
+        let code = Descriptor::Code(0x0000_0013_7000_000C);
+        Value::Described(Box::new(code), Box::new(value))
+    };
+    block_on_with(&BootOptions::new("azbus-session-filter"), |_| async move {
+        for asked in [Value::String("s".to_owned()), Value::Null] {
+            let (broker, _) = broker().await;
+            let mut client = client(&broker).await;
+            let filter = describe(asked);
+            let Some(Performative::Attach(reply)) = client.attach_with(filter).await else {
+                panic!("expected an attach");
+            };
+            let filter = reply.source.expect("not refused").filter;
+            assert_eq!(filter[0].1, describe(Value::String("s".to_owned())));
+            client.credit(1, 1).await;
+            assert_eq!(client.message().await, ("in-session".to_owned(), 0));
+        }
+    })
+    .expect("boot");
+}
+
+#[test]
+fn a_refused_link_names_neither_source_nor_target() {
+    block_on_with(&BootOptions::new("azbus-refused"), |_| async {
+        let (broker, _) = broker().await;
+        let mut client = client(&broker).await;
+        // A number isn't a session.
+        let Some(Performative::Attach(reply)) = client.attach_with(Value::Uint(1)).await else {
+            panic!("expected an attach");
+        };
+        assert_eq!((reply.source, reply.target), (None, None));
+        let reply = client.read().await;
+        assert!(
+            matches!(
+                &reply,
+                Some(Performative::Detach(Detach { error: Some(_), .. }))
+            ),
+            "{reply:?}"
+        );
+    })
+    .expect("boot");
+}
+
+#[test]
+fn a_quiet_connection_shows_that_it_is_alive() {
+    block_on_with(&BootOptions::new("azbus-quiet"), |_| async {
+        let (broker, _) = broker().await;
+        let mut client = connect(&broker);
+        client.open_with(Some(400)).await;
+        for _ in 0..2 {
+            let mut frame = [0; 8];
+            let read = client.io.read_exact(&mut frame);
+            tokio::time::timeout(Duration::from_secs(20), read)
+                .await
+                .expect("silence")
+                .expect("still open");
+            assert_eq!(frame, [0, 0, 0, 8, 2, 0, 0, 0]);
+        }
     })
     .expect("boot");
 }
