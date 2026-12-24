@@ -35,6 +35,7 @@ Upgrade if you use `--in-memory` or sessions, leave connections idle, send large
 - **A client without permission no longer locks a session.** With sign-in turned on, Azbus refused its receiver, but the session stayed locked until that client disconnected.
 - **A send that stops halfway leaves nothing behind.** When a client disconnected while it sent a message above 256 KB over HTTP, parts of the message could take up space until the next start.
 - **HTTPS and AMQPS work with a moved test clock.** The certificate got the date of `--test-clock`. With a date far in the future, clients refused it, and Azbus didn't start again with the real time.
+- **`--tls-generate` names the folder it refuses.** The path of the data directory must not go through a link, for example `/tmp` on a Mac. The error now shows that path and the real one to use.
 - **`/clock` refuses a repeated `at` or `by`.** Azbus used the last one.
 - **`TimeToLive` over HTTP keeps fractions of a second.** A message with less than a second to live showed `0`, and sending that header on failed with `400`.
 

@@ -1172,3 +1172,25 @@ fn a_certificate_authority_with_the_wrong_date_is_named_with_the_remedy() {
     })
     .expect("arty boot");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_data_directory_behind_a_link_is_refused_with_its_real_path() {
+    let folder = tempfile::tempdir().expect("folder");
+    let real = std::fs::canonicalize(folder.path())
+        .expect("real path")
+        .join("data");
+    std::fs::create_dir(&real).expect("data");
+    let link = folder.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("link");
+    let refused = azbus::tls::prepare_tls(
+        &azuniverse_tls::Settings::Generate,
+        Some(&link),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        std::time::SystemTime::now(),
+    );
+    let error = refused.err().expect("refused").to_string();
+    for path in [&link, &real] {
+        assert!(error.contains(path.to_str().expect("UTF-8")), "{error}");
+    }
+}
