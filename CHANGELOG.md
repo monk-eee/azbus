@@ -2,9 +2,9 @@
 
 All notable changes to Azbus will be documented in this file.
 
-## Unreleased
+## [0.2.1] - 2026-12-24
 
-Upgrade if you use sessions, leave connections idle, send large messages, or use `--test-clock` together with `--tls-generate`.
+Upgrade if you use `--in-memory` or sessions, leave connections idle, send large messages, or use `--test-clock` together with `--tls-generate`.
 
 **If Azbus doesn't start after this update because its certificate has the wrong date,** delete `local-ca.pem` in the data folder, start Azbus and trust the new certificate. That can happen if you used `--test-clock` and `--tls-generate` with `--location`.
 
@@ -15,6 +15,7 @@ Upgrade if you use sessions, leave connections idle, send large messages, or use
 
 ### Fixes
 
+- **Requests no longer fail by chance with `--in-memory`.** When several clients used Azbus at once, a request could fail with a 500 and "database is deadlocked" or "database table is locked" ([#48](https://github.com/monk-eee/azbus/issues/48)). Data on disk was never affected.
 - **Sessions now work with the Go SDK. They didn't in any earlier version,** although the README said that Azbus supports sessions with all five SDKs. Azbus refused every session receiver from Go.
 - **The Go SDK shows why Azbus refused a sender or receiver.** It showed an error about the settlement mode instead.
 - **The .NET SDK no longer waits for 60 seconds and then loses its session.** That happened now and then, when it asked for more messages than it got at once.
