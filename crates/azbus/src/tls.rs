@@ -54,6 +54,15 @@ pub fn prepare_tls(
         config: amqp_config,
         ca_certificate_pem,
     } = match settings.build(&dir_path, &extra_sans, now) {
+        Err(TlsError::UnsafePath) if matches!(settings, Settings::Generate) => {
+            let real = std::fs::canonicalize(&dir_path).unwrap_or_else(|_| dir_path.clone());
+            return Err(app_err!(
+                "the data directory {} holds a private key, so its path must not contain a link \
+                 or `..`. Its real path is {}",
+                dir_path.display(),
+                real.display()
+            ));
+        }
         Err(TlsError::InvalidTime) => {
             // Before 0.2.1, the test clock dated it.
             return Err(app_err!(

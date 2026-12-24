@@ -58,7 +58,9 @@ fn others_can_open(path: &Path) -> bool {
 fn other_users_cannot_open_messages_keys_or_recordings() {
     block_on_with(&BootOptions::new("azbus-private-files"), |_| async {
         let shared = shared_folder();
-        let (data, recordings) = (shared.path().join("data"), shared.path().join("recordings"));
+        // On macOS, the temporary folder is behind a link, which `--tls-generate` refuses.
+        let folder = std::fs::canonicalize(shared.path()).expect("real path");
+        let (data, recordings) = (folder.join("data"), folder.join("recordings"));
         // New folders would be closed on Windows, and with them everything inside.
         let recording = recordings.join("cassette.json");
         for folder in [&data, &recordings] {
