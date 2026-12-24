@@ -20,6 +20,11 @@ Upgrade if you use sessions, leave connections idle, send large messages, or use
 - **The .NET SDK no longer waits for 60 seconds and then loses its session.** That happened now and then, when it asked for more messages than it got at once.
 - **Idle connections stay open.** Azbus sent nothing on a quiet connection, so clients such as the .NET SDK closed it after 60 seconds, and a session receiver lost its session.
 - **Other users of the computer can't open your messages and keys.** With `--location`, the database could be readable for others, and on Windows also the private key of the local certificate authority, if the folder was. The same goes for recordings made with `--record-dir`, which contain message bodies. Azbus now closes these files when it starts, existing ones too. On Windows it also closes a data folder that it creates. It leaves an existing folder as it is, and logs a warning with a remedy if others can add files there.
+
+  If you can't update yet, stop Azbus and protect the data directory yourself. Do the same with a recordings folder:
+  - **On Windows**, copy it into your user profile, use the copy and delete the old one. Don't move it, because a moved folder keeps its old permissions. If you don't trust the other users, start with a new, empty data directory there instead, because a copy keeps anything they changed.
+  - **On Linux and macOS**, run `chmod 700` on it. Other users then can't read `azbus-ca.pem` in it either, so give them a copy if they need it.
+
 - **A recording that can't be saved is reported in the log.** Azbus used to say nothing.
 - **A session is free again as soon as its receiver is gone.** It could stay locked until the lock ran out: after Azbus restarted with `--location`, or when a client ended its AMQP session but kept the connection open.
 - **The messages of a session stay in order when the receiver changes.** The next receiver could get later messages before those that the first one took but didn't settle. A receiver that had lost its session could also keep taking messages from it. As in Azure, closing a session doesn't raise the delivery count of its messages.
