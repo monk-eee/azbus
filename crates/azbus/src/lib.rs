@@ -41,7 +41,7 @@ pub mod ws_amqp;
 
 use crate::amqp_conn::{BrokerState, serve_connection};
 use crate::auth::{AuthContext, AuthOptions};
-use crate::cassette::CassetteRecorder;
+use crate::cassette::{CASSETTE_FILE, CassetteRecorder};
 use crate::host_reg::HostRegistration;
 use crate::http_guard::HttpAccess;
 use crate::http_server::{HttpState, build_http_router};
@@ -50,8 +50,8 @@ use crate::tls::{TlsBundle, prepare_tls};
 use crate::wire::{EntityName, QueueConfig};
 use azuniverse_clock::{Clock, SystemClock, TestClock};
 use azuniverse_runtime::{
-    Admin, AdminAccess, RuntimeConfig, Shutdown, TlsListener, bind_admin, exec, prepare_data_dir,
-    serve_admin, serve_arty, shutdown_on_signal,
+    Admin, AdminAccess, RuntimeConfig, Shutdown, TlsListener, bind_admin, exec,
+    keep_private_or_warn, prepare_data_dir, serve_admin, serve_arty, shutdown_on_signal,
 };
 use azuniverse_store::{DiskLayout, Location};
 use ohno::{AppError, IntoAppError as _};
@@ -223,10 +223,15 @@ async fn start(
             .clone()
             .unwrap_or_else(|| "unknown-sdk".to_owned());
         let folder = dir.clone();
-        exec::spawn_blocking(move || prepare_data_dir(&folder))
-            .await
-            .into_app_err("recording folder task failed")?
-            .into_app_err("failed to prepare the recording folder")?;
+        exec::spawn_blocking(move || {
+            prepare_data_dir(&folder)?;
+            // An earlier recording stays there until the first connection ends.
+            keep_private_or_warn(&folder.join(CASSETTE_FILE));
+            Ok::<_, std::io::Error>(())
+        })
+        .await
+        .into_app_err("recording folder task failed")?
+        .into_app_err("failed to prepare the recording folder")?;
         let recorder = Arc::new(CassetteRecorder::new(
             dir.clone(),
             sdk,

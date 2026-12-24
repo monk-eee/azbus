@@ -59,6 +59,19 @@ fn other_users_cannot_open_messages_keys_or_recordings() {
     block_on_with(&BootOptions::new("azbus-private-files"), |_| async {
         let shared = shared_folder();
         let (data, recordings) = (shared.path().join("data"), shared.path().join("recordings"));
+        // New folders would be closed on Windows, and with them everything inside.
+        let recording = recordings.join("cassette.json");
+        for folder in [&data, &recordings] {
+            std::fs::create_dir(folder).expect("folder");
+        }
+        std::fs::write(&recording, "from an earlier version").expect("recording");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let everybody_reads = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(&recording, everybody_reads).expect("share");
+        }
+        assert!(others_can_open(&recording));
         let runtime = RuntimeArgs {
             admin_port: Some(0),
             location: Some(data.clone()),
@@ -89,14 +102,12 @@ fn other_users_cannot_open_messages_keys_or_recordings() {
         let server = start_server(&options, Arc::new(SystemClock))
             .await
             .expect("start");
+        assert!(!others_can_open(&recording), "still open after the start");
         server.stop().await;
 
-        let private = [
-            recordings.join("cassette.json"),
-            data.join("azbus.db"),
-            data.join("local-ca.pem"),
-        ];
-        for file in private {
+        let saved = std::fs::read_to_string(&recording).expect("recording");
+        assert!(saved.starts_with('{'), "not replaced: {saved}");
+        for file in [recording, data.join("azbus.db"), data.join("local-ca.pem")] {
             assert!(!others_can_open(&file), "{}", file.display());
         }
         assert!(data.join("azbus-ca.pem").exists());

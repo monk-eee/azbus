@@ -25,6 +25,9 @@ pub const CASSETTE_SCHEMA_VERSION: u32 = 1;
 /// Hard ceiling on a loaded cassette file (8 MiB).
 pub const MAX_CASSETTE_FILE_BYTES: usize = 8 * 1024 * 1024;
 
+/// The recording in the folder of `--record-dir`.
+pub(crate) const CASSETTE_FILE: &str = "cassette.json";
+
 /// Direction of a recorded wire item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -135,7 +138,7 @@ impl CassetteRecorder {
         queues: Vec<String>,
     ) -> Self {
         Self {
-            output_path: dir.join("cassette.json"),
+            output_path: dir.join(CASSETTE_FILE),
             sdk: sdk.into(),
             description: description.into(),
             recorded_at_ms,
