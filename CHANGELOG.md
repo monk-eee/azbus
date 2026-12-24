@@ -10,7 +10,7 @@ Upgrade if you use sessions, leave connections idle, send large messages, or use
 
 ### What may break
 
-- **A receiver that doesn't renew its session loses it when the lock runs out,** after one minute unless the queue says otherwise. Until now, it could go on as long as nobody else took the session. If you see `SessionLockLost`, renew the session while you work, or raise the lock duration of the queue or subscription.
+- **Azbus closes a session receiver that doesn't renew its session when the lock runs out,** after one minute unless the queue or subscription says otherwise. Until now, it could go on as long as nobody else took the session. If you see `SessionLockLost`, renew the session while you work, or raise the lock duration. The .NET SDK may report it about 60 seconds late if it was waiting for a message at that moment.
 
 ### Fixes
 
