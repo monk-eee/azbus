@@ -804,14 +804,14 @@ async fn take_messages(
             sub_queue,
             mode,
             session_id,
-            ..
+            session_owner,
         } => {
             let (store, bytes) = (&broker.store, window_bytes.min(MAX_BATCH_BYTES));
             let (entity, sub_queue, mode) = (queue.clone(), *sub_queue, *mode);
-            let received = match session_id.clone() {
-                Some(id) => {
+            let received = match session_id.clone().zip(session_owner.clone()) {
+                Some((id, owner)) => {
                     store
-                        .receive_for_session_up_to(entity, sub_queue, id, mode, count, bytes)
+                        .receive_for_session_owner(entity, sub_queue, id, owner, mode, count, bytes)
                         .await
                 }
                 None => {

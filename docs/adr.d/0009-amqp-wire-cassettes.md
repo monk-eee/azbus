@@ -17,7 +17,7 @@ Azbus adds a bounded AMQP 1.0 wire cassette recorder and offline structural repl
   - `SaslInit.initial_response` is redacted so PLAIN/SAS credentials never reach disk.
   - `$cbs` `put-token` message bodies (SAS tokens and Entra Bearer JWTs) are replaced with `"<redacted-token>"`.
   - Any `SharedAccessSignature ...` or `Bearer ...` substrings in recorded summaries are stripped.
-- **Opt-in recording:** `azbus serve --record-dir <DIR>` records sanitized connection transcripts into `<DIR>/cassette.json` on shutdown. Recording is off by default with zero runtime overhead when disabled.
+- **Opt-in recording:** `azbus serve --record-dir <DIR>` records sanitized connection transcripts into `<DIR>/cassette.json` on shutdown. Recording is off by default with zero runtime overhead when disabled. Recordings keep message bodies, so only the user who runs Azbus can open the file.
 - **Offline structural replay (`replay_cassette`):** Replays recorded `c2s` headers/frames directly into `serve_connection` over an in-memory `tokio::io::duplex` stream (no TCP ports, no network, no external SDK runtimes), remapping runtime-minted 16-byte lock tokens between recorded and live executions and structurally comparing every `s2c` frame (protocol headers, SASL frames, performative kinds, error conditions, `$cbs`/`$management` status codes, message bodies, sequence numbers, and `DeadLetterReason`) while tolerating nondeterministic timestamps and fresh lock-token UUIDs.
 - **Boundary rule:** AMQP cassettes stay inside `Azbus` until a second AMQP product (such as Event Hubs) demonstrates reuse per the rule of three.
 

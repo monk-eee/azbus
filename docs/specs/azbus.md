@@ -105,7 +105,7 @@ Never claim parity beyond recorded/tested evidence.
 - **Message Sessions**:
   - `RequiresSession` enforcement (rejects messages without `SessionId`; rejects non-session receivers).
   - Session receiver attach with `com.microsoft:session-filter` (specific session ID or `null` for accept-next-available-session with active messages).
-  - Exclusive session lock with `LockedUntilUtc` driven by `azuniverse-clock` (`com.microsoft:session-cannot-be-locked` on contention).
+  - Exclusive session lock with `LockedUntilUtc` driven by `azuniverse-clock` (`com.microsoft:session-cannot-be-locked` on contention). When the lock runs out or another receiver takes the session, the receiver is closed with `com.microsoft:session-lock-lost`.
   - `$management` session operations: `com.microsoft:get-session-state`, `com.microsoft:set-session-state`, `com.microsoft:renew-session-lock`, `com.microsoft:get-message-sessions`, session-scoped peek/defer/renew.
 - **Duplicate Detection**:
   - `RequiresDuplicateDetection` + `DuplicateDetectionHistoryTimeWindow` (20s – 7d, default 10m) keyed by `(entity, message_id)` and pruned deterministically via `azuniverse-clock`.

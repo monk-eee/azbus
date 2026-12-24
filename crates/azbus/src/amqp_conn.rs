@@ -4,6 +4,7 @@ use crate::amqp_delivery::{Storing, handle_disposition, handle_transfer, pump_de
 use crate::auth::{AuthContext, GrantedAccess, Operation};
 use crate::cassette::{CassetteRecorder, ConnectionRecorder, FrameDir};
 use crate::events::EventEmitter;
+use crate::held_sessions::{HeldSession, HeldSessions};
 use crate::store::BrokerStore;
 use crate::store_tx::StagedTxOp;
 use crate::wire::{
@@ -20,6 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::Notify;
+use tokio::time::Instant;
+use tracing::warn;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -31,6 +34,9 @@ pub(crate) const INITIAL_RECEIVER_CREDIT: u32 = 1000;
 pub(crate) const SESSION_WINDOW: u32 = 2048;
 
 const FIRST_OUTGOING_ID: u32 = 1;
+/// Keeps a client with a tiny idle timeout from getting a flood of empty frames.
+const MIN_SILENCE: Duration = Duration::from_millis(100);
+const RECHECK: Duration = Duration::from_millis(250);
 
 /// Shared broker state accessible by every AMQP connection task.
 #[derive(Clone)]
@@ -111,6 +117,9 @@ pub(crate) struct ConnIo<S> {
     partial: Vec<u8>,
     /// The largest frame the client accepts.
     pub(crate) peer_max_frame_size: u32,
+    last_write: Instant,
+    /// How long Azbus may stay silent. A client drops a connection that is idle for too long.
+    max_silence: Option<Duration>,
 }
 
 impl<S: AsyncRead + Unpin> ConnIo<S> {
@@ -199,6 +208,7 @@ impl<S: AsyncWrite + Unpin> ConnIo<S> {
             .write_all(bytes)
             .await
             .map_err(|_| AmqpError::Truncated)?;
+        self.last_write = Instant::now();
         self.stream.flush().await.map_err(|_| AmqpError::Truncated)
     }
 }
@@ -247,6 +257,36 @@ pub(crate) struct LinkState {
     /// What waits to be sent on this link, in order. Azbus takes no more messages from the
     /// store for it until this is empty.
     pub(crate) outgoing: VecDeque<Outgoing>,
+}
+
+impl LinkState {
+    /// In receive-and-delete mode, what waits to be sent is no longer in the store.
+    fn owes_deleted_messages(&self) -> bool {
+        let deletes = matches!(
+            self.kind,
+            LinkKind::QueueOutbound {
+                mode: ReceiveMode::ReceiveAndDelete,
+                ..
+            }
+        );
+        deletes && !self.outgoing.is_empty()
+    }
+
+    fn held_session(&self) -> Option<HeldSession> {
+        match &self.kind {
+            LinkKind::QueueOutbound {
+                queue,
+                session_id: Some(session),
+                session_owner: Some(owner),
+                ..
+            } => Some(HeldSession {
+                entity: queue.clone(),
+                owner: owner.clone(),
+                session: Some(session.clone()),
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -354,14 +394,14 @@ where
         rec,
         partial: Vec::new(),
         peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+        last_write: Instant::now(),
+        max_silence: None,
     };
-    let mut held_sessions: Vec<(EntityName, String, String)> = Vec::new();
-    let result = serve_connection_inner(&mut io, &broker, &conn_owner, &mut held_sessions).await;
-    for (entity, sid, owner) in held_sessions {
-        let _ = broker.store.release_session_lock(entity, sid, owner).await;
-    }
+    let mut held_sessions = HeldSessions::new(broker.store.clone(), conn_owner);
+    let result = serve_connection_inner(&mut io, &broker, &mut held_sessions).await;
+    held_sessions.release_all().await;
     if let Some(recorder) = &broker.recorder {
-        let _ = recorder.flush();
+        recorder.flush_or_warn().await;
     }
     result
 }
@@ -369,8 +409,7 @@ where
 async fn serve_connection_inner<S>(
     io: &mut ConnIo<S>,
     broker: &BrokerState,
-    conn_owner: &str,
-    held_sessions: &mut Vec<(EntityName, String, String)>,
+    held_sessions: &mut HeldSessions,
 ) -> Result<(), AmqpError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -421,6 +460,7 @@ where
     let mut next_txn_seq: u64 = 1;
     let mut next_delivery_tag_seq: u64 = 1;
     let mut storing: Option<Storing> = None;
+    let mut sessions_checked = Instant::now();
     let mut conn_granted = if broker.auth.as_ref().is_some_and(AuthContext::is_enforced) {
         GrantedAccess::default()
     } else {
@@ -431,15 +471,23 @@ where
         let notified = broker.notify.notified();
         tokio::pin!(notified);
 
+        if sessions_checked.elapsed() >= RECHECK {
+            close_lost_sessions(io, broker, &mut sessions, held_sessions).await?;
+            sessions_checked = Instant::now();
+        }
+
         // Send some ready deliveries before looking at the socket again.
         let more = pump_deliveries(io, broker, &mut sessions, &mut next_delivery_tag_seq).await?;
 
-        let has_waiting_receiver = sessions.values().any(|s| {
-            s.links_by_remote
-                .values()
-                .any(|l| l.credit > 0 && matches!(l.kind, LinkKind::QueueOutbound { .. }))
+        // Scheduled messages become due and locks run out without any event.
+        let must_recheck = sessions.values().any(|s| {
+            s.links_by_remote.values().any(|l| match &l.kind {
+                LinkKind::QueueOutbound { session_id, .. } => l.credit > 0 || session_id.is_some(),
+                _ => false,
+            })
         });
 
+        let sign_of_life = io.max_silence.map(|silence| io.last_write + silence);
         let frame_opt = tokio::select! {
             biased;
             result = Storing::result(&mut storing) => {
@@ -448,13 +496,14 @@ where
                 }
                 continue;
             }
+            () = sleep_until(sign_of_life) => {
+                io.write_frame(&Frame::amqp(0, Vec::new())).await?;
+                continue;
+            }
             res = io.read_frame_or_eof(negotiated_max_frame) => res?,
             () = std::future::ready(()), if more => continue,
             () = &mut notified => continue,
-            () = tokio::time::sleep(Duration::from_millis(250)), if has_waiting_receiver => {
-                // Re-check due scheduled messages and expired locks for waiting receivers.
-                continue;
-            }
+            () = tokio::time::sleep(RECHECK), if must_recheck => continue,
         };
 
         let Some(frame) = frame_opt else {
@@ -480,6 +529,10 @@ where
                     .clamp(512, MAX_FRAME_SIZE)
                     .min(DEFAULT_MAX_FRAME_SIZE);
                 io.peer_max_frame_size = negotiated_max_frame;
+                io.max_silence = client_open
+                    .idle_timeout_ms
+                    .filter(|timeout| *timeout > 0)
+                    .map(|timeout| Duration::from_millis(u64::from(timeout) / 2).max(MIN_SILENCE));
                 let reply = Performative::Open(Open {
                     container_id: broker.container_id.clone(),
                     hostname: None,
@@ -504,16 +557,8 @@ where
             }
             Performative::Attach(attach) => {
                 if let Some(session) = sessions.get_mut(&frame.channel) {
-                    handle_attach(
-                        io,
-                        broker,
-                        session,
-                        attach,
-                        conn_owner,
-                        held_sessions,
-                        &conn_granted,
-                    )
-                    .await?;
+                    handle_attach(io, broker, session, attach, held_sessions, &conn_granted)
+                        .await?;
                 }
             }
             Performative::Flow(flow) => {
@@ -545,18 +590,8 @@ where
                 if let Some(session) = sessions.get_mut(&frame.channel)
                     && let Some(link) = session.links_by_remote.remove(&detach.handle)
                 {
-                    if let LinkKind::QueueOutbound {
-                        queue,
-                        session_id: Some(sid),
-                        session_owner: Some(owner),
-                        ..
-                    } = &link.kind
-                    {
-                        let _ = broker
-                            .store
-                            .release_session_lock(queue.clone(), sid.clone(), owner.clone())
-                            .await;
-                        held_sessions.retain(|(q, s, o)| !(q == queue && s == sid && o == owner));
+                    if let Some(held) = link.held_session() {
+                        held_sessions.release(&held).await;
                     }
                     let reply = Performative::Detach(Detach {
                         handle: link.local_handle,
@@ -568,7 +603,14 @@ where
                 }
             }
             Performative::End { .. } => {
-                sessions.remove(&frame.channel);
+                // The links of the session end with it.
+                let ended = sessions.remove(&frame.channel);
+                let links = ended
+                    .iter()
+                    .flat_map(|session| session.links_by_remote.values());
+                for held in links.filter_map(LinkState::held_session) {
+                    held_sessions.release(&held).await;
+                }
                 let reply = Performative::End { error: None };
                 io.write_frame(&Frame::amqp(frame.channel, reply.encode()))
                     .await?;
@@ -582,13 +624,63 @@ where
     }
 }
 
+/// Closes each receiver whose session lock ran out or went to another receiver, as Azure does.
+/// It would otherwise wait for messages that it can't get any more.
+async fn close_lost_sessions<S: AsyncWrite + Unpin>(
+    io: &mut ConnIo<S>,
+    broker: &BrokerState,
+    sessions: &mut BTreeMap<u16, SessionState>,
+    held_sessions: &mut HeldSessions,
+) -> Result<(), AmqpError> {
+    for session in sessions.values_mut() {
+        let mut lost = Vec::new();
+        for link in session.links_by_remote.values() {
+            if let Some(held) = link.held_session()
+                && let Some(id) = held.session.clone()
+                && !link.owes_deleted_messages()
+            {
+                let (entity, owner) = (held.entity.clone(), held.owner.clone());
+                match broker.store.holds_session(entity, id.clone(), owner).await {
+                    Ok(true) => {}
+                    Ok(false) => lost.push((link.remote_handle, held, id)),
+                    Err(error) => warn!(%error, "could not check a session lock"),
+                }
+            }
+        }
+        for (remote_handle, held, id) in lost {
+            held_sessions.release(&held).await;
+            let Some(link) = session.links_by_remote.remove(&remote_handle) else {
+                continue;
+            };
+            let error = ServiceBusError::SessionLockLost(id);
+            let detach = Performative::Detach(Detach {
+                handle: link.local_handle,
+                closed: true,
+                error: Some(ErrorCondition::new(
+                    error.amqp_condition(),
+                    error.to_string(),
+                )),
+            });
+            io.write_frame(&Frame::amqp(session.local_channel, detach.encode()))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn handle_attach<S: AsyncWrite + Unpin>(
     stream: &mut ConnIo<S>,
     broker: &BrokerState,
     session: &mut SessionState,
     mut client_attach: Attach,
-    conn_owner: &str,
-    held_sessions: &mut Vec<(EntityName, String, String)>,
+    held_sessions: &mut HeldSessions,
     conn_granted: &GrantedAccess,
 ) -> Result<(), AmqpError> {
     let local_handle = session.next_local_handle;
@@ -607,129 +699,124 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
     }
     .unwrap_or_default();
 
-    let kind_res: Result<LinkKind, ServiceBusError> =
-        if client_attach.is_coordinator && server_role == Role::Receiver {
-            Ok(LinkKind::CoordinatorInbound)
-        } else if server_role == Role::Receiver
-            && let Some(dest_raw) = extract_transfer_destination(&client_attach)
-        {
-            attach_transfer_destination(broker, address, dest_raw).await
-        } else {
-            match EntityTarget::parse_amqp_address(address) {
-                Ok(EntityTarget::Cbs) => match server_role {
-                    Role::Receiver => Ok(LinkKind::CbsInbound),
-                    Role::Sender => Ok(LinkKind::CbsOutbound {
-                        reply_to: client_attach
-                            .target
-                            .as_ref()
-                            .and_then(|t| t.address.clone()),
-                        queued: VecDeque::new(),
-                    }),
-                },
-                Ok(EntityTarget::Queue { name, sub_queue }) => {
-                    match broker.store.queue_exists(name.clone()).await {
-                        Ok(true) => match server_role {
-                            Role::Receiver => Ok(LinkKind::QueueInbound { queue: name }),
-                            Role::Sender => {
-                                let mode = if client_attach.snd_settle_mode == Some(1) {
-                                    ReceiveMode::ReceiveAndDelete
-                                } else {
-                                    ReceiveMode::PeekLock
-                                };
-                                attach_outbound_entity(
-                                    broker,
-                                    name,
-                                    sub_queue,
-                                    mode,
-                                    &mut client_attach,
-                                    conn_owner,
-                                    held_sessions,
-                                )
-                                .await
-                            }
-                        },
-                        Ok(false) => {
-                            if server_role == Role::Receiver
-                                && sub_queue == SubQueue::Main
-                                && broker
-                                    .store
-                                    .topic_exists(name.clone())
-                                    .await
-                                    .unwrap_or(false)
-                            {
-                                Ok(LinkKind::TopicInbound { topic: name })
+    let kind_res: Result<LinkKind, ServiceBusError> = if client_attach.is_coordinator
+        && server_role == Role::Receiver
+    {
+        Ok(LinkKind::CoordinatorInbound)
+    } else if server_role == Role::Receiver
+        && let Some(dest_raw) = extract_transfer_destination(&client_attach)
+    {
+        attach_transfer_destination(broker, address, dest_raw).await
+    } else {
+        match EntityTarget::parse_amqp_address(address) {
+            Ok(EntityTarget::Cbs) => match server_role {
+                Role::Receiver => Ok(LinkKind::CbsInbound),
+                Role::Sender => Ok(LinkKind::CbsOutbound {
+                    reply_to: client_attach
+                        .target
+                        .as_ref()
+                        .and_then(|t| t.address.clone()),
+                    queued: VecDeque::new(),
+                }),
+            },
+            Ok(EntityTarget::Queue { name, sub_queue }) => {
+                match broker.store.queue_exists(name.clone()).await {
+                    Ok(true) => match server_role {
+                        Role::Receiver => Ok(LinkKind::QueueInbound { queue: name }),
+                        Role::Sender => {
+                            let mode = if client_attach.snd_settle_mode == Some(1) {
+                                ReceiveMode::ReceiveAndDelete
                             } else {
-                                Err(ServiceBusError::EntityNotFound(name.to_string()))
-                            }
-                        }
-                        Err(err) => Err(err),
-                    }
-                }
-                Ok(EntityTarget::Subscription {
-                    topic,
-                    subscription,
-                    sub_queue,
-                }) => match broker
-                    .store
-                    .subscription_exists(topic.clone(), subscription.clone())
-                    .await
-                {
-                    Ok(true) if server_role == Role::Sender => {
-                        let mode = if client_attach.snd_settle_mode == Some(1) {
-                            ReceiveMode::ReceiveAndDelete
-                        } else {
-                            ReceiveMode::PeekLock
-                        };
-                        attach_outbound_entity(
-                            broker,
-                            subscription_storage_path(&topic, &subscription),
-                            sub_queue,
-                            mode,
-                            &mut client_attach,
-                            conn_owner,
-                            held_sessions,
-                        )
-                        .await
-                    }
-                    Ok(true) => Err(ServiceBusError::InvalidArgument(
-                        "cannot attach sender link directly to a subscription".to_owned(),
-                    )),
-                    Ok(false) => Err(ServiceBusError::EntityNotFound(address.to_owned())),
-                    Err(err) => Err(err),
-                },
-                Ok(EntityTarget::Management {
-                    entity: Some(name),
-                    sub_queue,
-                }) => {
-                    let exists = match broker.store.receiver_entity_exists(name.clone()).await {
-                        Ok(true) => Ok(true),
-                        Ok(false) => broker.store.topic_exists(name.clone()).await,
-                        Err(err) => Err(err),
-                    };
-                    match exists {
-                        Ok(true) => match server_role {
-                            Role::Receiver => Ok(LinkKind::ManagementInbound {
-                                queue: name,
+                                ReceiveMode::PeekLock
+                            };
+                            attach_outbound_entity(
+                                broker,
+                                name,
                                 sub_queue,
-                            }),
-                            Role::Sender => Ok(LinkKind::ManagementOutbound {
-                                reply_to: client_attach
-                                    .target
-                                    .as_ref()
-                                    .and_then(|t| t.address.clone()),
-                                queued: VecDeque::new(),
-                            }),
-                        },
-                        Ok(false) => Err(ServiceBusError::EntityNotFound(name.to_string())),
-                        Err(err) => Err(err),
+                                mode,
+                                &mut client_attach,
+                                held_sessions,
+                                conn_granted,
+                            )
+                            .await
+                        }
+                    },
+                    Ok(false) if server_role == Role::Receiver && sub_queue == SubQueue::Main => {
+                        match broker.store.topic_exists(name.clone()).await {
+                            Ok(true) => Ok(LinkKind::TopicInbound { topic: name }),
+                            Ok(false) => Err(ServiceBusError::EntityNotFound(name.to_string())),
+                            Err(err) => Err(err),
+                        }
                     }
+                    Ok(false) => Err(ServiceBusError::EntityNotFound(name.to_string())),
+                    Err(err) => Err(err),
                 }
-                Ok(EntityTarget::Management { entity: None, .. }) => {
-                    Err(ServiceBusError::EntityNotFound(address.to_owned()))
-                }
-                Err(err) => Err(err),
             }
-        };
+            Ok(EntityTarget::Subscription {
+                topic,
+                subscription,
+                sub_queue,
+            }) => match broker
+                .store
+                .subscription_exists(topic.clone(), subscription.clone())
+                .await
+            {
+                Ok(true) if server_role == Role::Sender => {
+                    let mode = if client_attach.snd_settle_mode == Some(1) {
+                        ReceiveMode::ReceiveAndDelete
+                    } else {
+                        ReceiveMode::PeekLock
+                    };
+                    attach_outbound_entity(
+                        broker,
+                        subscription_storage_path(&topic, &subscription),
+                        sub_queue,
+                        mode,
+                        &mut client_attach,
+                        held_sessions,
+                        conn_granted,
+                    )
+                    .await
+                }
+                Ok(true) => Err(ServiceBusError::InvalidArgument(
+                    "cannot attach sender link directly to a subscription".to_owned(),
+                )),
+                Ok(false) => Err(ServiceBusError::EntityNotFound(address.to_owned())),
+                Err(err) => Err(err),
+            },
+            Ok(EntityTarget::Management {
+                entity: Some(name),
+                sub_queue,
+            }) => {
+                let exists = match broker.store.receiver_entity_exists(name.clone()).await {
+                    Ok(true) => Ok(true),
+                    Ok(false) => broker.store.topic_exists(name.clone()).await,
+                    Err(err) => Err(err),
+                };
+                match exists {
+                    Ok(true) => match server_role {
+                        Role::Receiver => Ok(LinkKind::ManagementInbound {
+                            queue: name,
+                            sub_queue,
+                        }),
+                        Role::Sender => Ok(LinkKind::ManagementOutbound {
+                            reply_to: client_attach
+                                .target
+                                .as_ref()
+                                .and_then(|t| t.address.clone()),
+                            queued: VecDeque::new(),
+                        }),
+                    },
+                    Ok(false) => Err(ServiceBusError::EntityNotFound(name.to_string())),
+                    Err(err) => Err(err),
+                }
+            }
+            Ok(EntityTarget::Management { entity: None, .. }) => {
+                Err(ServiceBusError::EntityNotFound(address.to_owned()))
+            }
+            Err(err) => Err(err),
+        }
+    };
 
     let kind_res = kind_res.and_then(|kind| {
         if !broker.auth.as_ref().is_some_and(AuthContext::is_enforced) {
@@ -753,9 +840,7 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
         if permitted {
             Ok(kind)
         } else {
-            Err(ServiceBusError::Unauthorized(
-                "missing or insufficient CBS token for requested Service Bus link".to_owned(),
-            ))
+            Err(not_permitted())
         }
     });
 
@@ -818,16 +903,9 @@ async fn handle_attach<S: AsyncWrite + Unpin>(
                 role: server_role,
                 snd_settle_mode: None,
                 rcv_settle_mode: None,
-                source: if server_role == Role::Sender {
-                    None
-                } else {
-                    client_attach.source
-                },
-                target: if server_role == Role::Receiver {
-                    None
-                } else {
-                    client_attach.target
-                },
+                // The Go SDK looks for the error only if both are missing.
+                source: None,
+                target: None,
                 is_coordinator: false,
                 initial_delivery_count: if server_role == Role::Sender {
                     Some(0)
@@ -872,7 +950,9 @@ async fn handle_flow<S: AsyncWrite + Unpin>(
                     let left = i64::from(new_credit) - i64::from(on_the_way);
                     link.credit = u32::try_from(left.max(0)).unwrap_or(u32::MAX);
                 }
-                if flow.drain && link.credit > 0 {
+                // Also without credit: a client that asked before the last message arrived
+                // still waits for the answer.
+                if flow.drain {
                     link.delivery_count = link.delivery_count.wrapping_add(link.credit);
                     link.credit = 0;
                     drained = true;
@@ -907,21 +987,28 @@ pub(crate) async fn write_frame<S: AsyncWrite + Unpin>(
     io.write_frame(frame).await
 }
 
+fn not_permitted() -> ServiceBusError {
+    ServiceBusError::Unauthorized(
+        "missing or insufficient CBS token for requested Service Bus link".to_owned(),
+    )
+}
+
 async fn attach_outbound_entity(
     broker: &BrokerState,
     entity: EntityName,
     sub_queue: SubQueue,
     mode: ReceiveMode,
     client_attach: &mut Attach,
-    conn_owner: &str,
-    held_sessions: &mut Vec<(EntityName, String, String)>,
+    held_sessions: &mut HeldSessions,
+    conn_granted: &GrantedAccess,
 ) -> Result<LinkKind, ServiceBusError> {
+    let enforced = broker.auth.as_ref().is_some_and(AuthContext::is_enforced);
+    if enforced && !conn_granted.permits(Operation::Listen) {
+        // Before it could lock a session.
+        return Err(not_permitted());
+    }
     let requires_session = if sub_queue == SubQueue::Main {
-        broker
-            .store
-            .entity_requires_session(entity.clone())
-            .await
-            .unwrap_or(false)
+        broker.store.entity_requires_session(entity.clone()).await?
     } else {
         false
     };
@@ -946,7 +1033,8 @@ async fn attach_outbound_entity(
             "entity `{entity}` requires a session receiver"
         )));
     };
-    let requested = match filter_val {
+    // The Go SDK sends the filter as a described value.
+    let requested = match undescribed(filter_val) {
         Value::Null => None,
         Value::String(s) | Value::Symbol(s) => Some(s),
         _ => {
@@ -955,12 +1043,9 @@ async fn attach_outbound_entity(
             ));
         }
     };
-    let link_owner = format!("{conn_owner}:{}", client_attach.name);
-    let (locked_sid, until_ms) = broker
-        .store
-        .acquire_session_lock(entity.clone(), requested, link_owner.clone())
+    let (locked_sid, link_owner, until_ms) = held_sessions
+        .acquire(entity.clone(), requested, &client_attach.name)
         .await?;
-    held_sessions.push((entity.clone(), locked_sid.clone(), link_owner.clone()));
 
     // Echo resolved session_id in Attach.source.filter and locked-until ticks in Attach.properties.
     let dotnet_ticks = until_ms
@@ -976,7 +1061,11 @@ async fn attach_outbound_entity(
             .iter_mut()
             .find(|(k, _)| k.as_str() == Some("com.microsoft:session-filter"))
         {
-            *val = Value::String(locked_sid.clone());
+            let locked = Value::String(locked_sid.clone());
+            match val {
+                Value::Described(_, inner) => **inner = locked,
+                plain => *plain = locked,
+            }
         } else {
             src.filter.push((
                 Value::Symbol("com.microsoft:session-filter".to_owned()),
@@ -992,6 +1081,13 @@ async fn attach_outbound_entity(
         session_id: Some(locked_sid),
         session_owner: Some(link_owner),
     })
+}
+
+fn undescribed(value: Value) -> Value {
+    match value {
+        Value::Described(_, inner) => *inner,
+        plain => plain,
+    }
 }
 
 fn extract_transfer_destination(attach: &Attach) -> Option<&str> {

@@ -72,7 +72,10 @@ pub fn build_http_router(state: HttpState) -> Router {
     router.layer(from_fn_with_state(access, guard))
 }
 
-async fn handle_http_request(State(state): State<HttpState>, req: Request<Body>) -> Response<Body> {
+pub(crate) async fn handle_http_request(
+    State(state): State<HttpState>,
+    req: Request<Body>,
+) -> Response<Body> {
     let method = req.method().clone();
     let uri = req.uri().clone();
     let headers = req.headers().clone();
@@ -841,8 +844,13 @@ fn build_http_message_response(
         JsonValue::String(format_iso8601_utc(msg.enqueued_at_ms)),
     );
     bp.insert("State".to_owned(), JsonValue::String("Active".to_owned()));
-    let ttl_secs = msg.expires_at_ms.saturating_sub(msg.enqueued_at_ms).max(0) / 1_000;
-    bp.insert("TimeToLive".to_owned(), JsonValue::Number(ttl_secs.into()));
+    let ttl_ms = msg.expires_at_ms.saturating_sub(msg.enqueued_at_ms).max(0);
+    let ttl = if ttl_ms % 1_000 == 0 {
+        JsonValue::from(ttl_ms / 1_000)
+    } else {
+        JsonValue::from(ttl_ms as f64 / 1_000.0)
+    };
+    bp.insert("TimeToLive".to_owned(), ttl);
     if let Some(token) = msg.lock_token {
         bp.insert(
             "LockToken".to_owned(),

@@ -20,6 +20,13 @@ links of one session at once. `--large websocket` starts Azbus with `--tls-gener
 `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `connection_verify` (Python) or a Java trust store (needs `JAVA_HOME`). .NET and
 Go read `SSL_CERT_FILE` on Linux only.
 
+## Sessions (every SDK row)
+
+`--sessions amqp` and `--sessions websocket` take messages from two sessions and break the connection before they are
+settled. The same client must then get the unsettled messages in order, the session state and the next free session. The
+next part closes a receiver without settling and takes the same messages again. The .NET, JavaScript and Go rows also let a
+session lock run out: .NET and JavaScript must report it, and Go takes the session again by itself.
+
 ## Running locally
 
 Build `azbus`, then run any SDK row through [run_sdk.py](run_sdk.py) (stdlib-only Python):
@@ -32,6 +39,7 @@ python tests/sdk/run_sdk.py --azbus target/debug/azbus --sdk js
 python tests/sdk/run_sdk.py --azbus target/debug/azbus --sdk go
 python tests/sdk/run_sdk.py --azbus target/debug/azbus --sdk java
 python tests/sdk/run_sdk.py --azbus target/debug/azbus --sdk js --large websocket
+python tests/sdk/run_sdk.py --azbus target/debug/azbus --sdk go --sessions amqp
 ```
 
 For JavaScript, run `npm install` inside `tests/sdk/js` first. For Python, install `azure-servicebus>=7.14.0` (the first version that knows `UseDevelopmentEmulator=true`) and `websocket-client` inside a virtualenv.

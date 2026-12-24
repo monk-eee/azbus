@@ -352,16 +352,56 @@ fn a_value_that_cannot_be_used_is_refused_by_name() {
 #[test]
 fn a_received_header_can_be_sent_on() {
     with_server("azbus-http-forward", |server, _| async move {
-        let past = r#"{"MessageId":"m1","ScheduledEnqueueTimeUtc":"Sun, 06 Nov 1994 08:49:37 GMT","To":null}"#;
+        let past = r#"{"MessageId":"m1","ScheduledEnqueueTimeUtc":"Sun, 06 Nov 1994 08:49:37 GMT","TimeToLive":0.5,"To":null}"#;
         assert_eq!(send(&server, past).await.status, 201);
         let (_, first) = receive(&server, "orders").await;
         assert!(first["SequenceNumber"].is_i64(), "{first}");
+        assert_eq!(first["TimeToLive"], 0.5);
         assert_eq!(send(&server, &first.to_string()).await.status, 201);
         let (status, second) = receive(&server, "orders").await;
         assert_eq!(status, 200);
         for name in ["MessageId", "ScheduledEnqueueTimeUtc", "TimeToLive"] {
             assert_eq!(first[name], second[name], "{name}");
         }
+        server.stop().await;
+    });
+}
+
+#[test]
+fn after_the_clock_moves_back_everything_keeps_its_own_time() {
+    with_server("azbus-clock-back", |server, clock| async move {
+        let start = clock.now();
+        let http = server.http_addr;
+        let lock = async || http_call(http, "POST", "/orders/messages/head", &[], "").await;
+        assert_eq!(send(&server, r#"{"TimeToLive":60}"#).await.status, 201);
+        let scheduled = format!(r#"{{"MessageId":"m1","ScheduledEnqueueTimeUtc":"{IN_AN_HOUR}"}}"#);
+        assert_eq!(send(&server, &scheduled).await.status, 201);
+        clock.advance(HOUR);
+        assert_eq!(lock().await.status, 201);
+        assert_eq!(lock().await.status, 204, "the first message has expired");
+
+        // What has happened stays: one message is gone, the other has arrived and is locked.
+        clock.set(start);
+        assert_eq!(lock().await.status, 204);
+        clock.advance(HOUR);
+        assert_eq!(lock().await.status, 204);
+        // The lock runs out at the same time as before.
+        clock.advance(Duration::from_secs(300));
+        let locked = lock().await;
+        assert_eq!(locked.status, 201);
+        assert!(locked.headers["brokerproperties"].contains(r#""MessageId":"m1""#));
+
+        // A lock can still be settled, and what hasn't happened yet waits for its time again.
+        clock.set(start - HOUR);
+        let (_, path) = locked.headers["location"]
+            .split_once(&http.to_string())
+            .expect("lock path");
+        assert_eq!(http_call(http, "DELETE", path, &[], "").await.status, 200);
+        assert_eq!(send(&server, &scheduled).await.status, 201);
+        clock.advance(HOUR);
+        assert_eq!(lock().await.status, 204);
+        clock.advance(HOUR);
+        assert_eq!(lock().await.status, 201);
         server.stop().await;
     });
 }

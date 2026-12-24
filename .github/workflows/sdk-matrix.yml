@@ -123,3 +123,9 @@ jobs:
             python tests/sdk/run_sdk.py --azbus "$RUNNER_TEMP/azbus-bin/azbus" --sdk "${{ matrix.sdk }}" \
               --python "$RUNNER_TEMP/sdk-venv/bin/python" --large "$transport"
           done
+      - name: Use sessions with ${{ matrix.sdk }} while the connection breaks
+        run: |
+          for transport in amqp websocket; do
+            python tests/sdk/run_sdk.py --azbus "$RUNNER_TEMP/azbus-bin/azbus" --sdk "${{ matrix.sdk }}" \
+              --python "$RUNNER_TEMP/sdk-venv/bin/python" --sessions "$transport"
+          done

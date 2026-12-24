@@ -8,21 +8,25 @@ use azbus_amqp::{
     ProtocolHeader, SaslFrame, Transfer, Value,
 };
 use azuniverse_clock::{Clock, TestClock, from_unix_millis};
-use azuniverse_runtime::exec;
+use azuniverse_runtime::{exec, write_private_file};
 use azuniverse_store::Location;
 use ohno::{AppError, IntoAppError as _};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tracing::warn;
 
 /// Current AMQP cassette JSON schema version.
 pub const CASSETTE_SCHEMA_VERSION: u32 = 1;
 
 /// Hard ceiling on a loaded cassette file (8 MiB).
 pub const MAX_CASSETTE_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+/// The recording in the folder of `--record-dir`.
+pub(crate) const CASSETTE_FILE: &str = "cassette.json";
 
 /// Direction of a recorded wire item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,20 +98,19 @@ impl AmqpCassette {
         Ok(cassette)
     }
 
-    /// Writes the cassette to `path` as pretty-printed JSON.
+    /// Writes the cassette to `path`, in a folder that exists, as pretty-printed JSON. Only the
+    /// current user can open the file, because it contains message bodies.
+    ///
+    /// Blocks. Call it off the async threads.
     ///
     /// # Errors
     ///
     /// Returns [`AppError`] on serialization or I/O failure.
     pub fn save(&self, path: &Path) -> Result<(), AppError> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).into_app_err("failed to create cassette directory")?;
-        }
         let json =
             serde_json::to_string_pretty(self).into_app_err("failed to serialize AMQP cassette")?;
-        std::fs::write(path, format!("{json}\n")).into_app_err("failed to write AMQP cassette")?;
+        write_private_file(path, format!("{json}\n").as_bytes())
+            .into_app_err("failed to write AMQP cassette")?;
         Ok(())
     }
 }
@@ -120,10 +123,13 @@ pub struct CassetteRecorder {
     recorded_at_ms: i64,
     queues: Vec<String>,
     connections: Mutex<Vec<Arc<Mutex<RecordedConnection>>>>,
+    /// Several connections may end at once.
+    saving: Mutex<()>,
 }
 
 impl CassetteRecorder {
-    /// Creates a recorder that will persist sanitized transcripts to `dir/cassette.json`.
+    /// Creates a recorder that will persist sanitized transcripts to `dir/cassette.json`. `dir`
+    /// must exist when the first one is saved.
     pub fn new(
         dir: PathBuf,
         sdk: impl Into<String>,
@@ -132,12 +138,13 @@ impl CassetteRecorder {
         queues: Vec<String>,
     ) -> Self {
         Self {
-            output_path: dir.join("cassette.json"),
+            output_path: dir.join(CASSETTE_FILE),
             sdk: sdk.into(),
             description: description.into(),
             recorded_at_ms,
             queues,
             connections: Mutex::new(Vec::new()),
+            saving: Mutex::new(()),
         }
     }
 
@@ -174,11 +181,26 @@ impl CassetteRecorder {
 
     /// Flushes the current sanitized cassette snapshot to disk.
     ///
+    /// Blocks. Call it off the async threads.
+    ///
     /// # Errors
     ///
     /// Returns [`AppError`] on filesystem error.
     pub fn flush(&self) -> Result<(), AppError> {
+        let _one_at_a_time = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         self.snapshot().save(&self.output_path)
+    }
+
+    /// Like [`Self::flush`], for async code. A failure is logged.
+    pub(crate) async fn flush_or_warn(self: &Arc<Self>) {
+        let recorder = Arc::clone(self);
+        let saved = exec::spawn_blocking(move || recorder.flush()).await;
+        let error = match saved {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error.to_string(),
+            Err(error) => error.to_string(),
+        };
+        warn!(%error, path = %self.output_path.display(), "could not save the recording");
     }
 }
 

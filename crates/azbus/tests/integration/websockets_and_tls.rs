@@ -8,7 +8,7 @@ use azbus_amqp::{
     MessageProperties, Open, PROTOCOL_AMQP, PROTOCOL_SASL, Performative, Role, SaslCode, SaslFrame,
     Terminus, Transfer, Value,
 };
-use azuniverse_clock::SystemClock;
+use azuniverse_clock::{Clock, SystemClock, TestClock, parse_instant};
 use azuniverse_runtime::boot::{BootOptions, block_on_with};
 use azuniverse_runtime::{LogFormat, LogSettings, RuntimeConfig, TestClockSetting};
 use rustls::pki_types::{CertificateDer, ServerName};
@@ -1118,6 +1118,57 @@ fn a_tls_websocket_outlives_many_other_connections() {
             }
         }
         server.stop().await;
+    })
+    .expect("arty boot");
+}
+
+/// Clients check the certificate with the real time, whatever the test clock says.
+#[test]
+fn a_test_clock_does_not_date_the_certificate() {
+    block_on_with(&BootOptions::new("azbus-tls-clock"), |_| async {
+        let folder = tempfile::tempdir().expect("folder");
+        let mut options = base_options(Some(azuniverse_tls::Settings::Generate), vec![]);
+        // Canonical, because the certificate folder must not be behind a link.
+        options.runtime.location = Some(folder.path().canonicalize().expect("path"));
+        let in_2040 = parse_instant("2040-01-01T00:00:00Z").expect("time");
+        let clocks: [Arc<dyn Clock>; 2] =
+            [Arc::new(TestClock::frozen(in_2040)), Arc::new(SystemClock)];
+        for clock in clocks {
+            let server = start_server(&options, clock).await.expect("start");
+            let connector = build_client_tls(server.ca_certificate_pem.as_deref().expect("CA"));
+            for address in [server.amqp_addr, server.http_addr] {
+                let tcp = TcpStream::connect(address).await.expect("connect");
+                let name = ServerName::try_from("localhost").expect("name");
+                connector.connect(name, tcp).await.expect("handshake");
+            }
+            server.stop().await;
+        }
+    })
+    .expect("arty boot");
+}
+
+#[test]
+fn a_certificate_authority_with_the_wrong_date_is_named_with_the_remedy() {
+    block_on_with(&BootOptions::new("azbus-tls-date"), |_| async {
+        let folder = tempfile::tempdir().expect("folder");
+        let folder = folder.path().canonicalize().expect("path");
+        // As Azbus left it before 0.2.1 with a test clock.
+        let in_2040 = parse_instant("2040-01-01T00:00:00Z").expect("time");
+        azuniverse_tls::Settings::Generate
+            .build(&folder, &[], in_2040)
+            .expect("certificate");
+        let mut options = base_options(Some(azuniverse_tls::Settings::Generate), vec![]);
+        options.runtime.location = Some(folder.clone());
+
+        let refused = start_server(&options, Arc::new(SystemClock)).await;
+        let error = refused.err().expect("a wrong date").to_string();
+        let file = folder.join("local-ca.pem");
+        assert!(error.contains(file.to_str().expect("path")), "{error}");
+        assert!(error.contains("Delete that file"), "{error}");
+
+        std::fs::remove_file(file).expect("delete");
+        let server = start_server(&options, Arc::new(SystemClock)).await;
+        server.expect("start with a new one").stop().await;
     })
     .expect("arty boot");
 }

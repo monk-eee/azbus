@@ -1,14 +1,18 @@
 //! SQLite WAL broker persistence for Azbus over `azuniverse-store` and `azuniverse-clock`.
 
-use crate::store_bodies::{Claim, Taken, take_rows};
+#[cfg(test)]
+use crate::panic_store::PanickingStore as Store;
+use crate::store_bodies::{Claim, StoredBodies, Taken, take_rows};
 use crate::wire::{
     BrokerMessage, EntityName, LargeBody, LockToken, NewMessage, PropertyValue, QueueConfig,
     ReceiveMode, SequenceNumber, ServiceBusError, SubQueue,
 };
 use azuniverse_clock::Clock;
+#[cfg(not(test))]
+use azuniverse_store::Store;
 use azuniverse_store::anyspawn::Spawner;
 use azuniverse_store::rusqlite::{OptionalExtension as _, params};
-use azuniverse_store::{Location, Migration, Schema, Store, StoreError, StoreOptions};
+use azuniverse_store::{Location, Migration, Schema, StoreError, StoreOptions};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -182,10 +186,13 @@ impl BrokerStore {
         let store = Store::open_with(location, BROKER_SCHEMA, StoreOptions::default(), spawner)
             .await
             .map_err(store_err)?;
+        let now_ms = clock.now_millis();
         let next_body_id = store
-            .write(|tx| {
+            .write(move |tx| {
                 // Every statement of a send, receive and settle, so none is parsed again.
                 tx.set_prepared_statement_cache_capacity(64);
+                // The links that held sessions ended with the previous process.
+                crate::store_sessions::release_all_sessions_tx(tx, now_ms)?;
                 tx.execute(
                     "DELETE FROM large_bodies WHERE id NOT IN
                      (SELECT large_body_id FROM messages WHERE large_body_id IS NOT NULL)",
@@ -310,9 +317,10 @@ impl BrokerStore {
         queue: EntityName,
         mut messages: Vec<NewMessage>,
     ) -> Result<Vec<SequenceNumber>, ServiceBusError> {
-        let bodies = self.store_large_bodies(&mut messages).await?;
+        let mut bodies = StoredBodies::new(self);
+        bodies.add(&mut messages).await?;
         let assigned = self.enqueue_stored(queue, messages).await;
-        self.drop_unused_bodies(bodies).await;
+        bodies.finish().await;
         assigned
     }
 

@@ -2,7 +2,41 @@
 
 All notable changes to Azbus will be documented in this file.
 
-## Unreleased
+## [0.2.1] - 2026-12-24
+
+Upgrade if you use `--in-memory` or sessions, leave connections idle, send large messages, or use `--test-clock` together with `--tls-generate`.
+
+**If Azbus doesn't start after this update because its certificate has the wrong date,** delete `local-ca.pem` in the data folder, start Azbus and trust the new certificate. That can happen if you used `--test-clock` and `--tls-generate` with `--location`.
+
+### What may break
+
+- **Azbus closes a session receiver that doesn't renew its session when the lock runs out,** after one minute unless the queue or subscription says otherwise. Until now, it could go on as long as nobody else took the session. If you see `SessionLockLost`, renew the session while you work, or raise the lock duration. The .NET SDK may report it about 60 seconds late if it was waiting for a message at that moment.
+- **Rust code:** `AmqpCassette::save` no longer creates the folder, so create it before you save.
+
+### Fixes
+
+- **Requests no longer fail by chance with `--in-memory`.** When several clients used Azbus at once, a request could fail with a 500 and "database is deadlocked" or "database table is locked" ([#48](https://github.com/monk-eee/azbus/issues/48)). Data on disk was never affected.
+- **Sessions now work with the Go SDK. They didn't in any earlier version,** although the README said that Azbus supports sessions with all five SDKs. Azbus refused every session receiver from Go.
+- **The Go SDK shows why Azbus refused a sender or receiver.** It showed an error about the settlement mode instead.
+- **The .NET SDK no longer waits for 60 seconds and then loses its session.** That happened now and then, when it asked for more messages than it got at once.
+- **Idle connections stay open.** Azbus sent nothing on a quiet connection, so clients such as the .NET SDK closed it after 60 seconds, and a session receiver lost its session.
+- **Other users of the computer can't open your messages and keys.** With `--location`, the database could be readable for others, and on Windows also the private key of the local certificate authority, if the folder was. The same goes for recordings made with `--record-dir`, which contain message bodies. Azbus now closes these files when it starts, existing ones too. On Windows it also closes a data folder that it creates. It leaves an existing folder as it is, and logs a warning with the command that helps if others can add files there. In the default JSON log, that command has extra backslashes on Windows, so use `--log-format text` to copy it.
+
+  If you can't update yet, stop Azbus and protect the data directory yourself. Do the same with a recordings folder:
+  - **On Windows**, copy it into your user profile, use the copy and delete the old one. Don't move it, because a moved folder keeps its old permissions. If you don't trust the other users, start with a new, empty data directory there instead, because a copy keeps anything they changed.
+  - **On Linux and macOS**, run `chmod 700` on it. Other users then can't read `azbus-ca.pem` in it either, so give them a copy if they need it.
+
+- **A recording that can't be saved is reported in the log.** Azbus used to say nothing.
+- **A session is free again as soon as its receiver is gone.** It could stay locked until the lock ran out: after Azbus restarted with `--location`, or when a client ended its AMQP session but kept the connection open.
+- **The messages of a session stay in order when the receiver changes.** The next receiver could get later messages before those that the first one took but didn't settle. A receiver that had lost its session could also keep taking messages from it. As in Azure, closing a session doesn't raise the delivery count of its messages.
+- **A receiver learns that it has lost its session.** When the lock runs out, or another receiver takes the session, Azbus closes the receiver with `com.microsoft:session-lock-lost`, as Azure does. The .NET SDK reports `SessionLockLost`.
+- **Renewing a session also renews the locks of its messages.** A receiver that worked longer than the lock duration got its messages a second time and couldn't settle them.
+- **A queue or subscription with sessions never delivers without locking the session.** Azbus did so if its check of the queue failed. It now refuses the receiver, and the client can try again.
+- **A client without permission no longer locks a session.** With sign-in turned on, Azbus refused its receiver, but the session stayed locked until that client disconnected.
+- **A send that stops halfway leaves nothing behind.** When a client disconnected while it sent a message above 256 KB over HTTP, parts of the message could take up space until the next start.
+- **HTTPS and AMQPS work with a moved test clock.** The certificate got the date of `--test-clock`. With a date far in the future, clients refused it, and Azbus didn't start again with the real time.
+- **`/clock` refuses a repeated `at` or `by`.** Azbus used the last one.
+- **`TimeToLive` over HTTP keeps fractions of a second.** A message with less than a second to live showed `0`, and sending that header on failed with `400`.
 
 ## [0.2.0] - 2026-12-24
 
