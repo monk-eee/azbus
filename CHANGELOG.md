@@ -10,7 +10,7 @@ Upgrade if you use sessions, leave connections idle, send large messages, or use
 
 ### Fixes
 
-- **The Go SDK can receive from queues and subscriptions with sessions.** Azbus refused its session receivers.
+- **Sessions now work with the Go SDK. They didn't in any earlier version,** although the README said that Azbus supports sessions with all five SDKs. Azbus refused every session receiver from Go.
 - **The Go SDK shows why Azbus refused a sender or receiver.** It showed an error about the settlement mode instead.
 - **The .NET SDK no longer waits for 60 seconds and then loses its session.** That happened now and then, when it asked for more messages than it got at once.
 - **Idle connections stay open.** Azbus sent nothing on a quiet connection, so clients such as the .NET SDK closed it after 60 seconds, and a session receiver lost its session.
