@@ -1,23 +1,27 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Audit local Markdown links, anchors and architecture decision records.
+"""Audit local Markdown links, anchors, ADRs, versions and conformance counts.
 
 Adapted from Azuifer's scripts/audit-docs.py at revision 1cfb1c0.
 Copyright (c) 2026 Azuifer contributors and Azuniverse contributors.
 Licensed under MIT OR Apache-2.0.
-Modified for platform-only docs: no storage manifests, counts or wire ledger.
+
+Every check is offline. Versions come from Cargo.toml and CHANGELOG.md, counts
+from the conformance manifest and the archived differential report.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import Counter
+import json
 import os
 from pathlib import Path
 import re
 import sys
+import tomllib
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,8 +47,12 @@ def read_text(path: Path) -> str:
 
 def markdown_files(root: Path) -> list[Path]:
     files = set(root.glob("*.md"))
-    for folder in ("docs", ".github"):
-        files.update((root / folder).glob("**/*.md"))
+    for folder in ("docs", ".github", "crates", "tests"):
+        files.update(
+            path
+            for path in (root / folder).glob("**/*.md")
+            if "target" not in path.relative_to(root).parts
+        )
     return sorted(files)
 
 
@@ -180,9 +188,133 @@ def check_adrs(root: Path) -> list[str]:
     return errors
 
 
+VERSION = r"(\d+\.\d+\.\d+)"
+RELEASE_PIN_RES = (
+    re.compile(r"github\.com/monk-eee/azbus/releases/(?:tag|download)/v" + VERSION),
+    re.compile(r"\bazbus-" + VERSION + r"-[a-z0-9_]+-"),
+    re.compile(r"ghcr\.io/monk-eee/azbus:" + VERSION),
+)
+PLATFORM_PIN_RE = re.compile(r"azuniverse-(\*|[a-z]+)`?\s*\(?`?\s*=\s*" + VERSION)
+CHANGELOG_RELEASE_RE = re.compile(r"^## \[" + VERSION + r"\]", re.M)
+CONFORMANCE_STATES = ("exact", "compatible", "known-difference", "unsupported")
+CONFORMANCE_CLAIM_RE = re.compile(
+    r"rates (\d+) operations: (\d+) `exact`, (\d+) `compatible`, "
+    r"(\d+) `known-difference` and (\d+) `unsupported`"
+)
+DIFFERENTIAL_CLAIM_RE = re.compile(r"\*\*(\d+)/(\d+) `exact`, (\d+) mismatch\*\*")
+
+
+def parse_version(text: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in text.split("."))
+
+
+def versioned_docs(root: Path) -> list[Path]:
+    """Current-state docs: history (CHANGELOG, ADRs) keeps the versions of its time."""
+    return [
+        path
+        for path in markdown_files(root)
+        if path.name != "CHANGELOG.md"
+        and not path.relative_to(root).as_posix().startswith("docs/adr.d/")
+    ]
+
+
+def check_versions(root: Path) -> list[str]:
+    manifest_path = root / "Cargo.toml"
+    if not manifest_path.is_file():
+        return []
+    manifest = tomllib.loads(read_text(manifest_path))
+    workspace = manifest.get("workspace", {})
+    package_version = workspace.get("package", {}).get("version")
+    if not isinstance(package_version, str):
+        return ["Cargo.toml: no [workspace.package] version"]
+    errors: list[str] = []
+    pins: dict[str, str] = {}
+    for name, spec in workspace.get("dependencies", {}).items():
+        if not name.startswith("azuniverse-"):
+            continue
+        requirement = spec.get("version") if isinstance(spec, dict) else spec
+        exact = re.fullmatch("=" + VERSION, requirement) if isinstance(requirement, str) else None
+        if exact:
+            pins[name.removeprefix("azuniverse-")] = exact.group(1)
+        else:
+            errors.append(f"Cargo.toml: {name} must pin an exact release (e.g. =X.Y.Z)")
+    changelog = root / "CHANGELOG.md"
+    released = CHANGELOG_RELEASE_RE.findall(read_text(changelog)) if changelog.is_file() else []
+    # A release is tagged after its CHANGELOG section merges, so docs may lag by one release.
+    allowed = released[:2]
+    seen: dict[str, str] = {}
+    for source in versioned_docs(root):
+        label = source.relative_to(root).as_posix()
+        for number, line in enumerate(read_text(source).splitlines(), start=1):
+            for pattern in RELEASE_PIN_RES:
+                for match in pattern.finditer(line):
+                    version = match.group(1)
+                    seen.setdefault(version, f"{label}:{number}")
+                    if version not in allowed:
+                        errors.append(
+                            f"{label}:{number}: pins Azbus {version}, but CHANGELOG.md's "
+                            f"newest releases are {', '.join(allowed) or 'none'}"
+                        )
+                    elif parse_version(version) > parse_version(package_version):
+                        errors.append(
+                            f"{label}:{number}: pins Azbus {version}, newer than Cargo.toml's {package_version}"
+                        )
+            for match in PLATFORM_PIN_RE.finditer(line):
+                crate, version = match.groups()
+                expected = set(pins.values()) if crate == "*" else {pins.get(crate, "")}
+                if expected != {version}:
+                    stated = ", ".join(sorted(v for v in expected if v)) or "no pin"
+                    errors.append(
+                        f"{label}:{number}: says azuniverse-{crate} ={version}, "
+                        f"but Cargo.toml pins {stated}"
+                    )
+    if len(seen) > 1:
+        where = "; ".join(f"{version} at {place}" for version, place in sorted(seen.items()))
+        errors.append(f"docs pin more than one Azbus release: {where}")
+    return errors
+
+
+def check_conformance_counts(root: Path) -> list[str]:
+    manifest_path = root / "crates" / "azbus" / "conformance" / "servicebus.json"
+    if not manifest_path.is_file():
+        return []
+    errors: list[str] = []
+    states = Counter(entry["state"] for entry in json.loads(read_text(manifest_path))["operations"])
+    unknown = set(states) - set(CONFORMANCE_STATES)
+    if unknown:
+        errors.append(f"crates/azbus/conformance/servicebus.json: unknown states {sorted(unknown)}")
+    expected = (sum(states.values()), *(states.get(state, 0) for state in CONFORMANCE_STATES))
+    readme = read_text(root / "README.md") if (root / "README.md").is_file() else ""
+    match = CONFORMANCE_CLAIM_RE.search(readme)
+    if not match:
+        errors.append("README.md: no longer states the conformance counts; restore the claim")
+    elif tuple(int(group) for group in match.groups()) != expected:
+        errors.append(
+            f"README.md: conformance counts say {match.group(0)!r}, but the manifest records "
+            f"{expected[0]} operations ({', '.join(f'{n} {s}' for s, n in zip(CONFORMANCE_STATES, expected[1:]))})"
+        )
+    report_path = root / "tests" / "differential" / "evidence" / "differential-report.json"
+    readme_path = root / "tests" / "differential" / "README.md"
+    if report_path.is_file() and readme_path.is_file():
+        summary = json.loads(read_text(report_path))["summary"]
+        claim = DIFFERENTIAL_CLAIM_RE.search(read_text(readme_path))
+        recorded = (summary["exact"], summary["total"], summary["mismatch"])
+        if not claim or tuple(int(group) for group in claim.groups()) != recorded:
+            errors.append(
+                "tests/differential/README.md: differential summary does not match "
+                f"evidence/differential-report.json ({recorded[0]}/{recorded[1]} exact, {recorded[2]} mismatch)"
+            )
+    return errors
+
+
 def audit(root: Path) -> list[str]:
     root = root.resolve()
-    return check_links(root) + check_adrs(root)
+    return (
+        check_links(root)
+        + check_adrs(root)
+        + check_versions(root)
+        + check_conformance_counts(root)
+    )
 
 
 def main() -> int:
@@ -191,13 +323,13 @@ def main() -> int:
     args = parser.parse_args()
     try:
         errors = audit(args.root)
-    except (OSError, UnicodeError, ValueError) as error:
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as error:
         print(f"docs audit failed: {error}", file=sys.stderr)
         return 1
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    print("docs ok: local links, anchors and ADR index/status")
+    print("docs ok: local links, anchors, ADR index/status, versions and conformance counts")
     return 0
 
 

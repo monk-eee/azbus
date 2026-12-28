@@ -18,5 +18,5 @@ cargo test --locked --workspace --all-features
 cargo run --locked -p azbus --bin azbus -- serve --in-memory --queue orders
 ```
 
-See [docs/specs/azbus.md](docs/specs/azbus.md) for the milestone roadmap and
+See [docs/specs/azbus.md](docs/specs/azbus.md) for the functional scope and
 [docs/adr.d/README.md](docs/adr.d/README.md) for the architectural decisions.

@@ -55,5 +55,6 @@ docker run --rm -p 127.0.0.1:10040:10040 -p 127.0.0.1:10041:10041 -p 127.0.0.1:1
 4. When that Release run has finished, publish `azbus-amqp` and then `azbus` from the tag:
    `gh workflow run publish-crates.yml --ref vX.Y.Z -f dry_run=false -f auth_mode=bootstrap_token`. The workflow stops unless the
    tag is on `main` and its own Release run succeeded. A dry run can start from any branch.
+5. If the docs pin a download, tag or image version, move them to the new release. [`scripts/audit-docs.py`](../scripts/audit-docs.py) fails if they pin more than one Azbus release, or one older than the two newest CHANGELOG sections. It also checks each `azuniverse-*` version the docs name against the pins in [Cargo.toml](../Cargo.toml).
 
 To test only the container image, on Linux runners, start the Release workflow with `image_only`. Such a run doesn't count as a preview for a tag.

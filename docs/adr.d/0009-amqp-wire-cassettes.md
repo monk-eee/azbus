@@ -4,7 +4,7 @@
 
 ## Context
 
-`azuniverse-testkit` models stateless HTTP request/response cassettes (`RecordedRequest -> RecordedResponse`), which fits REST surfaces such as AtomPub Administration (`v0.4.0`) and HTTP Data Plane. Azure Service Bus's primary data plane, however, is a stateful, bidirectional binary AMQP 1.0 frame stream (SASL negotiation, `Open`/`Begin`/`Attach`/`Flow`, server-pushed `Transfer` deliveries, unsettled `Disposition` echoes, `$cbs`, and `$management`).
+`azuniverse-testkit` models stateless HTTP request/response cassettes (`RecordedRequest -> RecordedResponse`), which fit REST surfaces such as AtomPub Administration and the HTTP data plane. Azure Service Bus's primary data plane, however, is a stateful, bidirectional binary AMQP 1.0 frame stream (SASL negotiation, `Open`/`Begin`/`Attach`/`Flow`, server-pushed `Transfer` deliveries, unsettled `Disposition` echoes, `$cbs`, and `$management`).
 
 Live testing against official `.NET`, `Python`, `JavaScript`, `Java`, and `Go` SDKs already uncovered subtle per-SDK wire quirks (full `amqps://` link URIs in Python `pyamqp`, empty `Rejected()` settlement echoes, and `x-opt-lock-token` in `DeliveryAnnotations` for Go). Without recorded AMQP wire transcripts, reproducing those exact byte-level exchanges offline during `cargo test` requires spinning up five external language toolchains and network access.
 

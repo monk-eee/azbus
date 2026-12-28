@@ -38,4 +38,4 @@ All tokens and SAS keys are wrapped in `data_privacy::Sensitive` and redacted vi
 
 ## Rollout and rollback
 
-The initial AMQP 1.0 spike implements `$cbs` put-token handling in `off` mode. Full HMAC-SHA256 `sas` verification, `jwks` validation, and RBAC enforcement land in `v0.4.0`.
+The initial AMQP 1.0 spike implemented `$cbs` put-token handling in `off` mode. SAS verification, JWKS validation, and role-based authorization shipped in the [initial release](../../CHANGELOG.md).

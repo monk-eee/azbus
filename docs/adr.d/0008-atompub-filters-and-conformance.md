@@ -15,7 +15,7 @@ Additionally, every Azuniverse product backs compatibility claims with machine-r
 
 - **AtomPub Administration Plane:** `azbus` serves the Service Bus AtomPub XML REST API on the HTTP port (`10041`) with `azbus::wire` owning the XML DTOs, `api-version` negotiation (`2021-05`, `2017-04`), `$skip`/`$top` feed paging, `$namespaceinfo`, and live `MessageCountDetails`.
 - **Bounded SQL-92 Filter & Action Engine (`azbus::filter`):** Implements a hand-written, zero-`unsafe` recursive-descent parser and bounded AST evaluator for Azure Service Bus SQL-92 filters and actions, enforcing hard parse-depth and evaluation-step limits so untrusted expressions cannot stack-overflow or hang the broker.
-- **Conformance Manifests:** Canonical JSON manifests under `specs/conformance/` (`amqp-data.json`, `amqp-management.json`, `atompub-admin.json`, `sql-filters.json`, `http-data.json`, `auth.json`) rendered by `azbus conformance export`.
+- **Conformance Manifest:** The canonical [Service Bus manifest](../../crates/azbus/conformance/servicebus.json) is rendered by `azbus conformance export`.
 
 ## Alternatives and consequences
 
@@ -27,8 +27,8 @@ Additionally, every Azuniverse product backs compatibility claims with machine-r
 
 - Official `ServiceBusAdministrationClient` (.NET, Python, JS, Java, Go) creates, reads, lists, updates, and deletes queues, topics, subscriptions, and rules against `http://127.0.0.1:10041`.
 - `azbus::filter` passes SQL-92 filter/action conformance tests and rejects excessively nested expressions cleanly without panicking.
-- `azbus conformance export` renders current conformance tables directly from `specs/conformance/*.json`.
+- `azbus conformance export` renders current conformance tables directly from the manifest.
 
 ## Rollout and rollback
 
-`azbus::filter` SQL-92 evaluation lands in `v0.2.0`; AtomPub Administration REST lands in `v0.4.0`; live Azure differential recordings and conformance manifests expand across `v0.1.0`–`v0.5.0`.
+The [initial release](../../CHANGELOG.md) included SQL-92 evaluation and AtomPub Administration REST. [Differential evidence](../../tests/differential/README.md) records which scenarios were later compared with Azure.
