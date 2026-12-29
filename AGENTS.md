@@ -12,19 +12,20 @@ persistence schemas, or authentication boundaries.
 
 - Dependencies point strictly downward: `azbus` -> `azbus-amqp` (pure `std`, zero dependencies) and `azbus` -> `azuniverse-*`.
 - `azbus-amqp` must stay a pure sans-I/O crate with **zero normal dependencies** (no `tokio`, `axum`, `hyper`, `reqwest`, or `anyhow`). Inside `azbus`, keep `wire`, `filter`, and `store` free of socket/HTTP transport types.
-- Call published `azuniverse-*` (`=0.2.1`) crates directly (`azuniverse_runtime::boot`,
+- Call the published `azuniverse-*` crates pinned in [Cargo.toml](Cargo.toml) directly (`azuniverse_runtime::boot`,
   `azuniverse_runtime::exec`, `azuniverse_clock`, `azuniverse_store`, etc.). Do
   not build thin wrapper modules around them.
 - Keep `Cargo.toml` on exact published crates.io versions (never git dependencies).
 
 ## Rust, Oxidizer, and safety
 
-- Pinned toolchain in [rust-toolchain.toml](rust-toolchain.toml) (`1.100.0`,
-  Rust 2024 edition, MSRV `1.100`), committed `Cargo.lock`, and [deny.toml](deny.toml).
+- Use the toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml), the
+  edition and MSRV in [Cargo.toml](Cargo.toml), the committed [lockfile](Cargo.lock),
+  and [deny.toml](deny.toml).
 - `#![forbid(unsafe_code)]`, `clippy::unwrap_used = "deny"`, and
   `clippy::expect_used = "deny"` outside tests in every crate. Never use
   `panic!()` or `todo!()` on normal execution paths.
-- Boot `azbus-server` with `azuniverse_runtime::boot::block_on_with` (`arty`
+- Boot `azbus` with `azuniverse_runtime::boot::block_on_with` (`arty`
   across all cores, 1-thread passive Tokio reactor, `MonitorPolicy::disabled()`
   by default) and dispatch connections with `azuniverse_runtime::exec::spawn_balanced`.
   Never spawn connections on raw `tokio::spawn` or `axum::serve`.

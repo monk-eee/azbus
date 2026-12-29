@@ -24,8 +24,8 @@ The two-crate Rust workspace (`azbus-amqp` and `azbus`) runs on published `azuni
 - **Queues & `$management`**: SASL (`MSSBCBS`, `PLAIN`, `ANONYMOUS`), `$cbs` `put-token`, single & `0x80013700` batch send, `PeekLock`/`ReceiveAndDelete`, `Complete`/`Abandon`/`DeadLetter`, `$deadletterqueue`, `peek-message`, `renew-lock`, `update-disposition`, `defer` + `receive-by-sequence-number`, `schedule-message`/`cancel-scheduled-message`, SQLite WAL persistence with `TestClock`, idempotent `--seed azbus.toml`, sanitized AMQP wire cassettes (`--record-dir`), and `status`/`doctor`/`reset --yes`/`env` CLI commands.
 - **Topics, Subscriptions & SQL-92**: Atomic topic fan-out, bounded SQL-92 filter & rule action engine (`SET`/`REMOVE`), correlation filters, `$management` rule CRUD (`enumerate-rules`/`add-rule`/`remove-rule`), and 4-hop `ForwardTo` / `ForwardDeadLetteredMessagesTo` with `$transferdeadletterqueue` loop protection.
 - **Sessions, Dedup & Transactions**: Clock-driven duplicate detection windows, exclusive message session locks (`com.microsoft:session-filter`, `com.microsoft:locked-until-utc`, `get/set-session-state`, `renew-session-lock`, `get-message-sessions`), and AMQP 1.0 Part 4 `$coordinator` local + cross-entity send-via transactions (`Declare`/`Discharge`, `com.microsoft:transfer-destination-address`, staged atomic commit/rollback, verified with live `.NET` `TransactionScope` + `EnableCrossEntityTransactions`).
-- **AtomPub, HTTP REST, WebSockets, TLS, Auth & `Config.json`**: Port `10041` served on `arty` via `azuniverse-runtime::serve_arty` with AtomPub XML CRUD (`/$namespaceinfo`, `/$Resources/Queues`, `/$Resources/Topics`, queues, topics, subscriptions, rules, live `CountDetails`, verified with live `.NET` `ServiceBusAdministrationClient`), HTTP Data Plane REST (`POST /messages`, `POST`/`DELETE /messages/head`, complete/unlock/renew), AMQP-over-WebSockets (`/$servicebus/websocket`, subprotocol `amqp`), `--tls-generate` / `--tls-cert/--tls-key` / `--tls-pfx` via `azuniverse-tls` (`=0.3.0`) for AMQPS & HTTPS/WSS, dual SAS HMAC-SHA256 + Entra ID JWKS / `--managed-identity` / `--authz roles` via `azuniverse-identity` (`=0.3.0`), and `--import-ms-config <Config.json>`.
-- **Conformance, Events, Quotas, Lifecycle, Benchmarks & Host Integration**: Canonical conformance manifest ([`crates/azbus/conformance/servicebus.json`](crates/azbus/conformance/servicebus.json), 19/19 `compatible`, zero `known-difference`/`unsupported`) exported via `azbus conformance export --format json|markdown`, opt-in `--events-endpoint` Event Grid delivery (`Microsoft.ServiceBus.ActiveMessagesAvailableWithNoListeners` and `Microsoft.ServiceBus.DeadletterMessagesAvailableWithNoListeners`) via `azuniverse-events` (`=0.3.0`), `MaxSizeInMegabytes` (`QuotaExceeded`) enforcement, clock-driven `AutoDeleteOnIdle` entity lifecycle sweeps, `azuniverse-bench` (`=0.3.0`) load/latency benchmark (`cargo run --release --locked -p azbus --example bench`), and `azuniverse up --with azbus` orchestration (`--shutdown-on-stdin-eof` + `AZUNIVERSE_ADMIN_URL` discovery registration).
+- **AtomPub, HTTP REST, WebSockets, TLS, Auth & `Config.json`**: Port `10041` served on `arty` via `azuniverse-runtime::serve_arty` with AtomPub XML CRUD (`/$namespaceinfo`, `/$Resources/Queues`, `/$Resources/Topics`, queues, topics, subscriptions, rules, live `CountDetails`, verified with live `.NET` `ServiceBusAdministrationClient`), HTTP Data Plane REST (`POST /messages`, `POST`/`DELETE /messages/head`, complete/unlock/renew), AMQP-over-WebSockets (`/$servicebus/websocket`, subprotocol `amqp`), `--tls-generate` / `--tls-cert/--tls-key` / `--tls-pfx` via `azuniverse-tls` for AMQPS & HTTPS/WSS, dual SAS HMAC-SHA256 + Entra ID JWKS / `--managed-identity` / `--authz roles` via `azuniverse-identity`, and `--import-ms-config <Config.json>`.
+- **Conformance, Events, Quotas, Lifecycle, Benchmarks & Host Integration**: Canonical conformance manifest ([`crates/azbus/conformance/servicebus.json`](crates/azbus/conformance/servicebus.json), which rates 19 operations: 8 `exact`, 11 `compatible`, 0 `known-difference` and 0 `unsupported`) exported via `azbus conformance export --format json|markdown`, opt-in `--events-endpoint` Event Grid delivery (`Microsoft.ServiceBus.ActiveMessagesAvailableWithNoListeners` and `Microsoft.ServiceBus.DeadletterMessagesAvailableWithNoListeners`) via `azuniverse-events`, `MaxSizeInMegabytes` (`QuotaExceeded`) enforcement, clock-driven `AutoDeleteOnIdle` entity lifecycle sweeps, `azuniverse-bench` load/latency benchmark (`cargo run --release --locked -p azbus --example bench`), and `azuniverse up --with azbus` orchestration (`--shutdown-on-stdin-eof` + `AZUNIVERSE_ADMIN_URL` discovery registration).
 
 ## Standalone usage
 
@@ -76,7 +76,7 @@ For durable state, pass `--location ./data`. Stop Azbus and copy that directory 
 
 ## Interoperability with Azuniverse
 
-Azbus is part of the **[Azuniverse](https://github.com/monk-eee/azuniverse)** `az*` family (`azuniverse-* =0.3.9`) and composes with the other emulators over standard Azure protocols:
+Azbus is part of the **[Azuniverse](https://github.com/monk-eee/azuniverse)** `az*` family and composes with the other emulators over standard Azure protocols:
 
 - **Entra ID RS256 OAuth + RBAC with [Azguard](https://github.com/monk-eee/azguard):** Point Azbus at Azguard's live JWKS URL so Service Bus SDKs using `DefaultAzureCredential` authenticate with RS256 tokens and auto-refresh across key rotations:
 
@@ -93,15 +93,15 @@ azbus serve --in-memory --queue orders \
 - **One-command multi-service stack:** Run Azbus alongside Azuifer, Azcipher, Azguard, and Azcrate using the [Azuniverse local stack guide](https://github.com/monk-eee/azuniverse/blob/main/docs/local-stack.md).
 - **Event Grid webhooks:** Pass `--events-endpoint http://127.0.0.1:<port>/events` to emit standard Event Grid notifications when active or dead-letter messages accumulate with no listeners.
 
-| Product | Azure service | Default ports | Latest |
+| Product | Azure service | Default ports | Latest release |
 | --- | --- | --- | --- |
-| **[Azuniverse](https://github.com/monk-eee/azuniverse)** | Optional shared host, local CA, `TestClock` fan-out & Workbench `/ui` | `10010` admin/UI, `10011` identity | `v0.3.9` |
-| **[Azuifer](https://github.com/monk-eee/azuifer)** | Azure Storage (Blob, Queue, Table, DFS, Files) | `10000`–`10004` data, `10005` admin | `v0.5.3` |
-| **[Azcipher](https://github.com/monk-eee/azcipher)** | Azure Key Vault (Secrets, Keys, Certificates) | `10020` HTTPS, `10021` admin | `v0.2.4` |
-| **Azbus** *(this repo)* | Azure Service Bus (AMQP 1.0, AtomPub, WebSockets) | `10040` AMQP, `10041` HTTP, `10042` admin | `v0.2.1` |
-| **[Azguard](https://github.com/monk-eee/azguard)** | Microsoft Entra ID (OIDC, OAuth 2.0, Managed Identity, MISE) | `10050` OIDC, `10051` admin | `v0.3.0` |
-| **[Azcrate](https://github.com/monk-eee/azcrate)** | Azure Container Registry (OCI v2 & `/acr/v1/*`) | `10060` HTTPS, `10061` admin | `v0.1.4` |
-| **[Azforge](https://github.com/monk-eee/azforge)** | GitHub and Azure Repos (Git and REST) | `10070` HTTP, `10071` admin | `v0.1.2` |
+| **[Azuniverse](https://github.com/monk-eee/azuniverse)** | Optional shared host, local CA, `TestClock` fan-out & Workbench `/ui` | `10010` admin/UI, `10011` identity | [latest](https://github.com/monk-eee/azuniverse/releases/latest) |
+| **[Azuifer](https://github.com/monk-eee/azuifer)** | Azure Storage (Blob, Queue, Table, DFS, Files) | `10000`–`10004` data, `10005` admin | [latest](https://github.com/monk-eee/azuifer/releases/latest) |
+| **[Azcipher](https://github.com/monk-eee/azcipher)** | Azure Key Vault (Secrets, Keys, Certificates) | `10020` HTTPS, `10021` admin | [latest](https://github.com/monk-eee/azcipher/releases/latest) |
+| **Azbus** *(this repo)* | Azure Service Bus (AMQP 1.0, AtomPub, WebSockets) | `10040` AMQP, `10041` HTTP, `10042` admin | [latest](https://github.com/monk-eee/azbus/releases/latest) |
+| **[Azguard](https://github.com/monk-eee/azguard)** | Microsoft Entra ID (OIDC, OAuth 2.0, Managed Identity, MISE) | `10050` OIDC, `10051` admin | [latest](https://github.com/monk-eee/azguard/releases/latest) |
+| **[Azcrate](https://github.com/monk-eee/azcrate)** | Azure Container Registry (OCI v2 & `/acr/v1/*`) | `10060` HTTPS, `10061` admin | [latest](https://github.com/monk-eee/azcrate/releases/latest) |
+| **[Azforge](https://github.com/monk-eee/azforge)** | GitHub and Azure Repos (Git and REST) | `10070` HTTP, `10071` admin | [latest](https://github.com/monk-eee/azforge/releases/latest) |
 
 ## Use in CI (GitHub Actions & Azure DevOps)
 
@@ -265,7 +265,7 @@ uv run scripts/test_audits.py
 
 | Start here | What you'll find |
 | --- | --- |
-| [Product specification](docs/specs/azbus.md) | Target scope (`v0.1.0`–`v0.5.0+`), AMQP/AtomPub/SQL-92 design, schema, and port contract |
+| [Product specification](docs/specs/azbus.md) | Functional scope, AMQP/AtomPub/SQL-92 design, schema, and port contract |
 | [Architecture decision records](docs/adr.d/README.md) | Design choices, alternatives, and verification criteria |
 | [SDK matrix probes](tests/sdk/README.md) | Official `.NET`, `Python`, `JavaScript`, `Java`, and `Go` verification suites |
 | [Differential harness](tests/differential/README.md) | Offline-first live-Azure vs Azbus 12-scenario differential conformance suite |

@@ -24,7 +24,9 @@ use std::process::ExitCode;
 #[command(
     name = "azbus",
     version,
-    about = "Local Azure Service Bus emulator built on Azuniverse"
+    about = "Local Azure Service Bus emulator built on Azuniverse",
+    // Without this, `--help` shows the flattened `RuntimeArgs` doc comment as the description.
+    long_about = None
 )]
 struct Cli {
     #[command(flatten)]
@@ -449,4 +451,20 @@ fn parse_jwks_url(raw: &str) -> Result<azuniverse_http::Uri, AppError> {
         ));
     }
     azuniverse_http::Uri::try_from(raw).into_app_err("--jwks-url is not a valid URL")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn long_help_describes_azbus() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(
+            help.starts_with("Local Azure Service Bus emulator built on Azuniverse"),
+            "{help}"
+        );
+        assert!(!help.contains("Flags shared by every product"), "{help}");
+    }
 }

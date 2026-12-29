@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -164,6 +165,68 @@ class DocsTests(FixtureTests):
             "| [Second](0002-second.md) | Accepted |\n",
         )
         self.assertEqual(DOCS.audit(self.root), [])
+
+    def write_release_fixture(self) -> None:
+        self.write(
+            "Cargo.toml",
+            '[workspace.package]\nversion = "0.3.0"\n\n[workspace.dependencies]\n'
+            'azuniverse-store = "=0.4.1"\nazuniverse-tls = { version = "=0.4.1" }\n',
+        )
+        self.write("CHANGELOG.md", "## [Unreleased]\n## [0.3.0]\n## [0.2.0]\n## [0.1.0]\n")
+
+    def test_release_and_platform_pins_match_manifest(self) -> None:
+        self.write_release_fixture()
+        self.write(
+            "docs/install.md",
+            "```sh\ncurl -LO https://github.com/monk-eee/azbus/releases/download/v0.2.0/"
+            "azbus-0.2.0-x86_64-unknown-linux-gnu.tar.gz\n```\n"
+            "Pinned to `azuniverse-*` `=0.4.1`; `azuniverse-tls` (`=0.4.1`).\n",
+        )
+        self.write("CHANGELOG.md", "## [0.3.0]\n## [0.2.0]\nShipped azbus-0.0.1-x86_64-linux.\n")
+        self.assertEqual(DOCS.audit(self.root), [])
+
+    def test_platform_dependency_must_be_an_exact_pin(self) -> None:
+        self.write_release_fixture()
+        manifest = self.root / "Cargo.toml"
+        self.write("Cargo.toml", manifest.read_text(encoding="utf-8").replace('"=0.4.1"', '"0.4.1"'))
+        self.assert_error("Cargo.toml: azuniverse-store must pin an exact release")
+
+    def test_stale_mixed_and_unreleased_pins_fail(self) -> None:
+        self.write_release_fixture()
+        for text, fragment in (
+            ("ghcr.io/monk-eee/azbus:0.1.0\n", "newest releases are 0.3.0, 0.2.0"),
+            ("ghcr.io/monk-eee/azbus:0.3.0\ngithub.com/monk-eee/azbus/releases/tag/v0.2.0\n",
+             "more than one Azbus release"),
+            ("`azuniverse-store` (`=0.3.9`)\n", "says azuniverse-store =0.3.9, but Cargo.toml pins 0.4.1"),
+            ("`azuniverse-events` `=0.4.1`\n", "but Cargo.toml pins no pin"),
+        ):
+            with self.subTest(text=text):
+                self.write("docs/install.md", text)
+                self.assert_error(fragment)
+        self.write("Cargo.toml", '[workspace.package]\nversion = "0.2.0"\n')
+        self.write("docs/install.md", "ghcr.io/monk-eee/azbus:0.3.0\n")
+        self.assert_error("newer than Cargo.toml's 0.2.0")
+
+    def test_conformance_counts_match_manifest_and_report(self) -> None:
+        operations = [{"state": "exact"}, {"state": "compatible"}, {"state": "compatible"}]
+        self.write(
+            "crates/azbus/conformance/servicebus.json",
+            json.dumps({"operations": operations}),
+        )
+        claim = "rates 3 operations: 1 `exact`, 2 `compatible`, 0 `known-difference` and 0 `unsupported`"
+        self.write("README.md", f"# Intro\n{claim}\n")
+        self.write(
+            "tests/differential/evidence/differential-report.json",
+            json.dumps({"summary": {"total": 2, "exact": 2, "mismatch": 0}}),
+        )
+        self.write("tests/differential/README.md", "**2/2 `exact`, 0 mismatch**\n")
+        self.assertEqual(DOCS.audit(self.root), [])
+        self.write("README.md", f"# Intro\n{claim.replace('1 `exact`', '3 `exact`')}\n")
+        self.assert_error("but the manifest records 3 operations (1 exact, 2 compatible")
+        self.write("README.md", "# Intro\n")
+        self.assert_error("no longer states the conformance counts")
+        self.write("tests/differential/README.md", "**12/12 `exact`, 0 mismatch**\n")
+        self.assert_error("differential summary does not match")
 
 
 class SizeTests(FixtureTests):

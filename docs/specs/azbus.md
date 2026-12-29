@@ -4,7 +4,7 @@
 
 **Repository:** `monk-eee/azbus`
 **License:** `MIT OR Apache-2.0`
-**Status:** Implemented (`v0.1.0`–`v0.5.0` scope complete on `main`; 5/5 official SDKs passing in CI; ready for initial `v0.1.0` release)
+**Status:** Implemented. All five phases in section 4 shipped in `v0.1.0`. The [changelog](../../CHANGELOG.md) lists later releases.
 
 > Personal open-source project. Not affiliated with, endorsed by, or supported by Microsoft. "Azure" and "Azure Service Bus" are used only to describe wire compatibility. **Never put production secrets, real SAS keys, or sensitive customer payloads into Azbus.** Payloads are stored unencrypted in local SQLite for testing.
 
@@ -16,7 +16,7 @@ Azbus is an open-source, single-binary Rust implementation of Azure Service Bus 
 
 Applications keep their official Azure Service Bus SDKs (.NET `Azure.Messaging.ServiceBus`, Python `azure-servicebus`, JavaScript/TypeScript `@azure/service-bus`, Java `azure-messaging-servicebus`, and Go `azservicebus`) and point their connection string or credential at Azbus.
 
-Azbus builds on pinned `azuniverse-*` (`=0.2.1`) platform crates for CLI plumbing, `arty` runtime bootstrap, admin/health/metrics server, shared test clock, fault injection, seeding, local CA/TLS, identity validation, request tracing/redaction, SQLite WAL storage, discovery, and event delivery. Azbus itself contains only Service Bus protocol and broker semantics.
+Azbus builds on `azuniverse-*` platform crates, pinned to exact versions in the workspace [Cargo.toml](../../Cargo.toml), for CLI plumbing, `arty` runtime bootstrap, admin/health/metrics server, shared test clock, fault injection, seeding, local CA/TLS, identity validation, request tracing/redaction, SQLite WAL storage, discovery, and event delivery. Azbus itself contains only Service Bus protocol and broker semantics.
 
 ---
 
@@ -43,7 +43,7 @@ The compatibility boundary is the Azure Service Bus wire contract across:
 3. **AtomPub XML Administration Plane** (`api-version=2021-05` primary, `2017-04` compatibility).
 4. **HTTP Data Plane REST** (`/messages`, `/messages/head`, lock/delete/renew).
 
-Every operation is classified in canonical JSON manifests under `specs/conformance/`:
+Every operation is classified in the canonical JSON manifest [`crates/azbus/conformance/servicebus.json`](../../crates/azbus/conformance/servicebus.json):
 
 | State | Meaning |
 | --- | --- |
@@ -56,9 +56,11 @@ Never claim parity beyond recorded/tested evidence.
 
 ---
 
-## 4. Functional scope and roadmap
+## 4. Functional scope
 
-### `v0.1.0` — AMQP 1.0 Core, Queues, CBS & Seeding
+The phases record the order in which the scope was built. They aren't release versions: all five shipped in `v0.1.0`.
+
+### Phase 1 — AMQP 1.0 Core, Queues, CBS & Seeding
 
 - **AMQP 1.0 transport (`azbus-amqp`)**:
   - Protocol header negotiation (`AMQP\x00\x01\x00\x00` and SASL `AMQP\x03\x01\x00\x00`).
@@ -84,7 +86,7 @@ Never claim parity beyond recorded/tested evidence.
   - Declarative idempotent `--seed azbus.toml` via `azuniverse-seed`.
   - CLI subcommands from `azuniverse-runtime`: `serve`, `status`, `doctor`, `reset`, `conformance export`, `env`.
 
-### `v0.2.0` — Topics, Subscriptions, Rules & SQL-92 Filter Engine
+### Phase 2 — Topics, Subscriptions, Rules & SQL-92 Filter Engine
 
 - **Topics & Subscriptions**:
   - Publish to topic fans out independent message copies to every matching subscription (atomically within one SQLite write transaction).
@@ -100,7 +102,7 @@ Never claim parity beyond recorded/tested evidence.
   - `ForwardTo` and `ForwardDeadLetteredMessagesTo` on queues and subscriptions.
   - Hop-count / cycle detection (max 4 hops matching Azure Service Bus) and missing-destination routing to `$transferdeadletterqueue`.
 
-### `v0.3.0` — Sessions, Duplicate Detection & Transactions
+### Phase 3 — Sessions, Duplicate Detection & Transactions
 
 - **Message Sessions**:
   - `RequiresSession` enforcement (rejects messages without `SessionId`; rejects non-session receivers).
@@ -116,7 +118,7 @@ Never claim parity beyond recorded/tested evidence.
   - `TransactionalState` on `Transfer` (staged sends, including send-via cross-entity transfer) and `Disposition` (staged complete/abandon/defer/dead-letter).
   - Atomic commit in a single `azuniverse-store` write transaction; clean rollback on `fail=true` or connection disconnect.
 
-### `v0.4.0` — AtomPub Administration REST, WebSockets, HTTP Data Plane, TLS & Entra ID
+### Phase 4 — AtomPub Administration REST, WebSockets, HTTP Data Plane, TLS & Entra ID
 
 - **AtomPub Administration Plane (`ServiceBusAdministrationClient`)**:
   - `GET`/`PUT`/`DELETE` `/<queue>`, `/<topic>`, `/<topic>/subscriptions/<sub>`, `/<topic>/subscriptions/<sub>/rules/<rule>`.
@@ -136,7 +138,7 @@ Never claim parity beyond recorded/tested evidence.
   - Optional `--import-ms-config <Config.json>` loader for Microsoft Service Bus Emulator topology files.
   - Opt-in `--events-endpoint` via `azuniverse-events` publishing `Microsoft.ServiceBus.ActiveMessagesAvailableWithNoListeners` and `Microsoft.ServiceBus.DeadletterMessagesAvailableWithNoListeners`.
 
-### `v0.5.0+` — Conformance, 5-SDK Matrix, Benchmarks & Distribution
+### Phase 5 — Conformance, 5-SDK Matrix, Benchmarks & Distribution
 
 - Sanitized Azure Service Bus conformance recordings and `azbus conformance export`.
 - Official 5-SDK integration matrix (.NET, Python, JavaScript, Java, Go) in CI.
@@ -158,7 +160,7 @@ Azure Service Bus SDKs (.NET, Python, JS, Java, Go) / AtomPub Admin / REST clien
                 |
         +-------+-------+
         |               |
-   azbus-amqp      azuniverse-* (=0.2.1)
+   azbus-amqp      azuniverse-* (exact pins)
   (std-only AMQP)  (runtime, clock, store, tls, identity, faults, trace, seed, discovery, events)
 ```
 
@@ -200,7 +202,7 @@ The HTTP listener answers only to local, private and `*.servicebus.windows.net` 
 
 ## 7. Persistence model (SQLite WAL)
 
-Persistence runs on `azuniverse-store` (`=0.2.1`, single dedicated writer thread + concurrent WAL reader pool, or named shared-cache `:memory:`):
+Persistence runs on `azuniverse-store` (single dedicated writer thread + concurrent WAL reader pool, or named shared-cache `:memory:`):
 
 - `entities`: queues, topics, and subscriptions with full Azure Service Bus metadata (`lock_duration_ms`, `default_ttl_ms`, `max_delivery_count`, `requires_session`, `requires_duplicate_detection`, `dedup_window_ms`, `dead_letter_on_expiration`, `dead_letter_on_filter_exception`, `forward_to`, `forward_dlq_to`, `enable_batched_operations`, `max_size_mb`, `status`, `next_sequence_number`, `created_at_ms`, `updated_at_ms`).
 - `rules`: subscription rules (`topic`, `subscription`, `name`, `filter_kind`, `filter_payload`, `action_sql`, `created_at_ms`).

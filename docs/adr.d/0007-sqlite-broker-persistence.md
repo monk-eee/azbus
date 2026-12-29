@@ -20,7 +20,7 @@ Microsoft's official Service Bus Emulator delegates persistence to an external S
 ## Alternatives and consequences
 
 - **Pure in-memory `HashMap` broker:** Rejected; breaks durable `--location` mode, restart recovery, and Azuniverse's shared storage/checkpoint model.
-- **External Postgres / SQL Server dependency:** Rejected; destroys single-binary simplicity and sub-100ms startup.
+- **External Postgres / SQL Server dependency:** Rejected; adds a separate service to start and manage.
 - **Consequence:** Write throughput is bounded by SQLite WAL single-writer commit rate, mitigated by WAL batching and `azuniverse-store`'s concurrent reader pool for peek/list/admin queries.
 
 ## Verification criteria
@@ -32,4 +32,4 @@ Microsoft's official Service Bus Emulator delegates persistence to an external S
 
 ## Rollout and rollback
 
-Schema v1 (queues and basic messages) starts in `v0.1.0`; topics/subscriptions/rules (`v0.2.0`) and sessions/dedup/transactions (`v0.3.0`) evolve via forward SQLite migrations in `azbus::store`.
+The [initial release](../../CHANGELOG.md) included topics, subscriptions, rules, sessions, deduplication and transactions. SQLite schema versions are separate from product versions. Before upgrading an existing data directory, follow the backup and rollback notes for the target release.
