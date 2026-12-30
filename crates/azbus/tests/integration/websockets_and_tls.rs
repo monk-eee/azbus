@@ -11,7 +11,7 @@ use azbus_amqp::{
 use azuniverse_clock::{Clock, SystemClock, TestClock, parse_instant};
 use azuniverse_runtime::boot::{BootOptions, block_on_with};
 use rustls::pki_types::{CertificateDer, ServerName};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -1161,6 +1161,8 @@ fn a_certificate_authority_with_the_wrong_date_is_named_with_the_remedy() {
 #[cfg(unix)]
 #[test]
 fn a_data_directory_behind_a_link_is_refused_with_its_real_path() {
+    use std::net::{IpAddr, Ipv4Addr};
+
     let folder = tempfile::tempdir().expect("folder");
     let real = std::fs::canonicalize(folder.path())
         .expect("real path")
