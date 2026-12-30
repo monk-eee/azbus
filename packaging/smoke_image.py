@@ -48,9 +48,9 @@ def main() -> None:
     assert docker("run", "--rm", "--network", "none", args.image, "--version") == f"azbus {args.version}"
 
     ports = [flag for port in (10040, 10041, 10042) for flag in ("-p", f"127.0.0.1:{port}:{port}")]
-    # The first run uses the default command; the second keeps data in a volume.
+    # The default in-memory run generates its private admin token in /tmp.
     for options, command in (
-        ([], []),
+        (["--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777"], []),
         (["-v", "azbus-smoke:/data"], ["serve", "--bind", "0.0.0.0", "--location", "/data"]),
     ):
         container = docker("run", "-d", "--read-only", "--cap-drop", "ALL", *ports, *options, args.image, *command)
