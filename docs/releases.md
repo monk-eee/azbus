@@ -47,6 +47,12 @@ docker run --rm -p 127.0.0.1:10040:10040 -p 127.0.0.1:10041:10041 -p 127.0.0.1:1
   serve --bind 0.0.0.0 --in-memory --queue orders
 ```
 
+With a read-only root (`--read-only`), `--in-memory` needs writable ephemeral
+`/tmp` for the generated private admin token. Use
+`--tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777`, or mount a private
+token file readable by user `65532` and point `AZBUS_ADMIN_TOKEN_FILE` at it.
+The in-container `azbus status --ready` probe does not need the token.
+
 ## Cutting a release
 
 1. Add a curated `## [X.Y.Z] - YYYY-MM-DD` section to [CHANGELOG.md](../CHANGELOG.md).
