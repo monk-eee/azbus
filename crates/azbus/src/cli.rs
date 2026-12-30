@@ -3,6 +3,7 @@
 use crate::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE;
 use crate::auth::{AuthMode, AuthOptions, AuthzMode, SasRule};
 use crate::conformance;
+use crate::host_reg::HostRegistration;
 use crate::http_guard::{
     ALLOW_ADMIN_HOST_ENV, ALLOW_HOST_ENV, ALLOW_ORIGIN_ENV, HttpAccess, parse_origins,
 };
@@ -41,7 +42,11 @@ enum Command {
     /// Run the Azbus AMQP 1.0 and admin servers.
     Serve(Box<ServeCmd>),
     /// Check the status of a running Azbus instance via its admin port.
-    Status,
+    Status {
+        /// Check readiness without an admin token; prints nothing.
+        #[arg(long)]
+        ready: bool,
+    },
     /// Inspect the local data directory and SQLite schema version.
     Doctor,
     /// Remove the Azbus SQLite database files under `--location` (requires `--yes`).
@@ -204,6 +209,7 @@ pub fn main() -> ExitCode {
 fn run() -> Result<(), AppError> {
     let cli = Cli::parse();
     let defaults = RuntimeDefaults {
+        product: "azbus",
         admin_port: DEFAULT_ADMIN_PORT,
         location: PathBuf::from("./data"),
     };
@@ -220,11 +226,6 @@ fn run() -> Result<(), AppError> {
                 runtime_cfg.fault_injection,
             )
             .into_app_err("unsafe non-loopback listener configuration")?;
-
-            init_logging(&runtime_cfg.log).into_app_err("could not start the log")?;
-            if !runtime_cfg.seismograph_monitor {
-                disable_seismograph_recording();
-            }
 
             let mut initial_queues = Vec::with_capacity(args.queues.len());
             for raw in &args.queues {
@@ -289,10 +290,12 @@ fn run() -> Result<(), AppError> {
                 })?,
             };
 
-            let host_admin_url = std::env::var(crate::host_reg::ADMIN_URL_ENV)
-                .ok()
-                .filter(|v| !v.trim().is_empty());
+            init_logging(&runtime_cfg.log).into_app_err("could not start the log")?;
+            if !runtime_cfg.seismograph_monitor {
+                disable_seismograph_recording();
+            }
 
+            // The runtime drains the log and reports timeouts when it exits.
             let boot =
                 BootOptions::new("azbus").with_seismograph_monitor(runtime_cfg.seismograph_monitor);
             let options = ServerOptions {
@@ -308,17 +311,36 @@ fn run() -> Result<(), AppError> {
                 admin_access,
                 import_ms_config: args.import_ms_config,
                 events_endpoint: args.events_endpoint,
-                host_admin_url,
+                host_registration: HostRegistration::from_process(),
                 shutdown_on_stdin_eof: args.shutdown_on_stdin_eof,
                 max_message_size,
             };
             block_on_with(&boot, move |_| async move { run_serve(options).await })?
         }
-        Command::Status => {
-            let url = format!("http://{}", runtime_cfg.admin_addr);
-            let resp =
-                admin_get(&url, "/status").into_app_err("could not query Azbus admin server")?;
-            println!("{}", resp.body);
+        Command::Status { ready } => {
+            let resp = if ready {
+                admin_get(&runtime_cfg.admin_url(), "/readyz")
+            } else {
+                let client = runtime_cfg
+                    .admin_client()
+                    .into_app_err("could not read the Azbus admin token")?;
+                if !client.has_token() {
+                    return Err(ohno::app_err!(
+                        "no Azbus admin token found; use the running server's --location or --admin-token-file"
+                    ));
+                }
+                client.get("/status")
+            }
+            .into_app_err("could not query Azbus admin server")?;
+            if !(200..300).contains(&resp.status) {
+                return Err(ohno::app_err!(
+                    "Azbus admin server returned HTTP {}",
+                    resp.status
+                ));
+            }
+            if !ready {
+                println!("{}", resp.body);
+            }
             Ok(())
         }
         Command::Doctor => {

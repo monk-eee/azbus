@@ -14,7 +14,7 @@ LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"
 COPY LICENSE-MIT LICENSE-APACHE /licenses/
 USER 65532:65532
 EXPOSE 10040 10041 10042
-HEALTHCHECK --interval=2s --timeout=2s --retries=20 CMD ["/usr/local/bin/azbus", "status"]
+HEALTHCHECK --interval=2s --timeout=2s --retries=20 CMD ["/usr/local/bin/azbus", "status", "--ready"]
 ENTRYPOINT ["/usr/local/bin/azbus"]
 CMD ["serve", "--bind", "0.0.0.0", "--amqp-port", "10040", "--http-port", "10041", "--admin-port", "10042", "--in-memory"]
 

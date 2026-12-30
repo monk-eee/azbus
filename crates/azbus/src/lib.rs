@@ -87,8 +87,8 @@ pub struct ServerOptions {
     pub admin_access: AdminAccess,
     pub import_ms_config: Option<PathBuf>,
     pub events_endpoint: Option<String>,
-    /// Optional supervising `azuniverse` host admin URL (`AZUNIVERSE_ADMIN_URL`).
-    pub host_admin_url: Option<String>,
+    /// Optional authenticated registration with a supervising `azuniverse` host.
+    pub host_registration: Option<HostRegistration>,
     /// Shut down cleanly when standard input reaches EOF (used by `azuniverse up --with azbus`).
     pub shutdown_on_stdin_eof: bool,
     /// The largest message or batch that a client may send over AMQP, in bytes. Azure Service
@@ -172,6 +172,12 @@ async fn start(
     let store = BrokerStore::open(location, Arc::clone(&clock), exec::spawner())
         .await
         .into_app_err("failed to open Azbus SQLite broker store")?;
+
+    let runtime = options.runtime.clone();
+    let admin_auth = exec::spawn_blocking(move || runtime.load_admin_token())
+        .await
+        .into_app_err("admin token setup task failed")?
+        .into_app_err("could not load the Azbus admin token")?;
 
     if let Some(seed_path) = &options.runtime.seed {
         let count = crate::seed::apply_seed_file(&store, seed_path).await?;
@@ -345,7 +351,8 @@ async fn start(
     let admin_addr = admin_listener
         .local_addr()
         .into_app_err("failed to inspect Azuniverse admin listener address")?;
-    let mut admin = Admin::new("azbus", env!("CARGO_PKG_VERSION"))
+    options.runtime.log_admin_address(admin_addr);
+    let mut admin = Admin::new("azbus", env!("CARGO_PKG_VERSION"), admin_auth.clone())
         .with_clock(clock)
         .with_access(options.admin_access.clone())
         .with_routes(crate::admin_peek::admin_peek_router(store.clone()));
@@ -398,9 +405,11 @@ async fn start(
     });
 
     readiness.set_ready(true);
-    let host_reg = match &options.host_admin_url {
-        Some(url) => {
-            HostRegistration::register(url, admin_addr, http_addr, amqp_addr, is_tls).await
+    let host_reg = match options.host_registration.clone() {
+        Some(registration) => {
+            registration
+                .register(admin_addr, http_addr, amqp_addr, is_tls, admin_auth.token())
+                .await
         }
         None => None,
     };

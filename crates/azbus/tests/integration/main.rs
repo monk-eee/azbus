@@ -24,6 +24,35 @@ mod topics_and_rules;
 mod transactions;
 mod websockets_and_tls;
 
+use azuniverse_runtime::{AdminToken, AdminTokenSource, LogFormat, LogSettings, RuntimeConfig};
+use std::net::Ipv4Addr;
+
+const TEST_ADMIN_TOKEN: &str = "synthetic-azbus-admin-test-token-only";
+
+fn test_runtime() -> RuntimeConfig {
+    RuntimeConfig {
+        product: "azbus".to_owned(),
+        bind: Ipv4Addr::LOCALHOST.into(),
+        admin_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+        admin_bind: None,
+        admin_token: AdminTokenSource::Variable {
+            name: "AZBUS_ADMIN_TOKEN".to_owned(),
+            token: AdminToken::parse(TEST_ADMIN_TOKEN).expect("fixture token"),
+        },
+        location: None,
+        seed: None,
+        test_clock: Default::default(),
+        fault_injection: false,
+        fault_seed: None,
+        seismograph_monitor: false,
+        log: LogSettings {
+            level: azuniverse_runtime::LevelFilter::WARN,
+            format: LogFormat::Text,
+            file: None,
+        },
+    }
+}
+
 /// A test file that isn't listed above compiles nowhere and silently tests nothing.
 #[test]
 fn every_test_file_is_listed_here() {

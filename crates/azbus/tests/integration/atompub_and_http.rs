@@ -3,10 +3,9 @@
 use azbus::{ServerOptions, start_server};
 use azuniverse_clock::TestClock;
 use azuniverse_runtime::boot::{BootOptions, block_on_with};
-use azuniverse_runtime::{LogFormat, LogSettings, RuntimeConfig, TestClockSetting};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -66,21 +65,7 @@ pub(crate) async fn http_call(
 
 pub(crate) fn test_server_options() -> ServerOptions {
     ServerOptions {
-        runtime: RuntimeConfig {
-            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            admin_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            location: None,
-            seed: None,
-            test_clock: TestClockSetting::Off,
-            fault_injection: false,
-            fault_seed: None,
-            seismograph_monitor: false,
-            log: LogSettings {
-                level: azuniverse_runtime::LevelFilter::WARN,
-                format: LogFormat::Text,
-                file: None,
-            },
-        },
+        runtime: crate::test_runtime(),
         amqp_port: 0,
         http_port: 0,
         initial_queues: vec![],
@@ -92,7 +77,7 @@ pub(crate) fn test_server_options() -> ServerOptions {
         admin_access: azuniverse_runtime::AdminAccess::new(),
         import_ms_config: None,
         events_endpoint: None,
-        host_admin_url: None,
+        host_registration: None,
         shutdown_on_stdin_eof: false,
         max_message_size: azbus::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE,
     }

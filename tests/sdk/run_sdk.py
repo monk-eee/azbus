@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import subprocess
@@ -17,7 +18,7 @@ import tempfile
 import threading
 import time
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
 SDK_DIR = ROOT / "tests" / "sdk"
@@ -186,8 +187,13 @@ def run_probe(
     ]
     if record_dir is not None:
         cmd.extend(["--record-dir", str(record_dir), "--record-sdk", sdk])
+    admin_token = secrets.token_urlsafe(32)
+    azbus_env = os.environ.copy()
+    azbus_env.pop("AZBUS_ADMIN_TOKEN_FILE", None)
+    azbus_env["AZBUS_ADMIN_TOKEN"] = admin_token
     proc = subprocess.Popen(
         cmd,
+        env=azbus_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -225,7 +231,11 @@ def run_probe(
             print(f"{sdk} probe did not finish within {PROBE_TIMEOUT_S}s", file=sys.stderr)
             returncode = 1
         if sessions:
-            with urlopen(f"http://127.0.0.1:{admin_port}/admin/peek/session-orders", timeout=5) as resp:
+            request = Request(
+                f"http://127.0.0.1:{admin_port}/admin/peek/session-orders",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            with urlopen(request, timeout=5) as resp:
                 print("left in the queue:", resp.read().decode()[:400])
         if returncode != 0:
             proc.terminate()

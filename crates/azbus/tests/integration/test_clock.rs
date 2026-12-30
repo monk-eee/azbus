@@ -4,7 +4,7 @@ use crate::http_guard::serve_command;
 use serde_json::{Value as JsonValue, json};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
-use std::process::Child;
+use std::process::{Child, Command};
 
 const START_MS: i64 = 1_700_000_000_000;
 
@@ -56,9 +56,12 @@ impl Azbus {
 
     fn admin(&self, line: &str) -> (u16, String) {
         // What the azuniverse host sends when its own clock moves.
-        let headers = "x-azuniverse-ui: 1\r\nContent-Type: application/json\r\n";
+        let token = crate::TEST_ADMIN_TOKEN;
+        let headers = format!(
+            "Authorization: Bearer {token}\r\nx-azuniverse-ui: 1\r\nContent-Type: application/json\r\n"
+        );
         let body = if line.starts_with("POST") { "{}" } else { "" };
-        Self::call(self.admin, line, headers, body)
+        Self::call(self.admin, line, &headers, body)
     }
 
     fn clock(&self, line: &str) -> JsonValue {
@@ -87,6 +90,47 @@ impl Drop for Azbus {
     fn drop(&mut self) {
         let _ = self.child.kill();
     }
+}
+
+#[test]
+fn cli_readiness_needs_no_token_but_status_does() {
+    let azbus = Azbus::start(&["--bind", "0.0.0.0"]);
+    assert!(azbus.http.ip().is_unspecified());
+    assert!(azbus.admin.ip().is_loopback());
+    let command = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_azbus"));
+        command
+            .args(["status", "--in-memory", "--admin-port"])
+            .arg(azbus.admin.port().to_string())
+            .env_remove("AZBUS_ADMIN_BIND")
+            .env_remove("AZBUS_ADMIN_TOKEN")
+            .env_remove("AZBUS_ADMIN_TOKEN_FILE");
+        command
+    };
+    let ready = command().arg("--ready").output().expect("check readiness");
+    assert!(ready.status.success());
+    assert!(ready.stdout.is_empty());
+    let missing = command().output().expect("status without token");
+    assert!(!missing.status.success());
+    let wrong = command()
+        .env("AZBUS_ADMIN_TOKEN", "synthetic-incorrect-admin-test-token")
+        .output()
+        .expect("status with a different token");
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("HTTP 401"));
+
+    let folder = tempfile::tempdir().expect("token folder");
+    let token_file = folder.path().join("admin-token");
+    std::fs::write(&token_file, crate::TEST_ADMIN_TOKEN).expect("write fixture token");
+    let status = command()
+        .arg("--admin-token-file")
+        .arg(token_file)
+        .output()
+        .expect("status using the token file");
+    assert!(status.status.success());
+    let status: JsonValue = serde_json::from_slice(&status.stdout).expect("status JSON");
+    assert_eq!(status["product"], "azbus");
+    azbus.stop();
 }
 
 #[test]

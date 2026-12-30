@@ -8,11 +8,11 @@ use azbus_amqp::{
     PROTOCOL_SASL, Performative, Role, SaslFrame, Terminus, Transfer,
 };
 use azuniverse_clock::SystemClock;
+use azuniverse_runtime::RuntimeConfig;
 use azuniverse_runtime::boot::{BootOptions, block_on_with};
-use azuniverse_runtime::{LogFormat, LogSettings, RuntimeConfig, TestClockSetting};
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -22,10 +22,16 @@ async fn http_req(
     method: &str,
     path: &str,
     body: &str,
+    admin: bool,
 ) -> (u16, BTreeMap<String, String>, String) {
     let mut stream = TcpStream::connect(addr).await.expect("connect HTTP");
+    let authorization = if admin {
+        format!("Authorization: Bearer {}\r\n", crate::TEST_ADMIN_TOKEN)
+    } else {
+        String::new()
+    };
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{authorization}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(req.as_bytes()).await.expect("write");
@@ -69,19 +75,9 @@ async fn write_amqp_frame(stream: &mut TcpStream, frame: &Frame) {
 fn make_opts(fault_injection: bool, queues: Vec<EntityName>) -> ServerOptions {
     ServerOptions {
         runtime: RuntimeConfig {
-            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            admin_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            location: None,
-            seed: None,
-            test_clock: TestClockSetting::Off,
             fault_injection,
             fault_seed: Some(42),
-            seismograph_monitor: false,
-            log: LogSettings {
-                level: azuniverse_runtime::LevelFilter::WARN,
-                format: LogFormat::Text,
-                file: None,
-            },
+            ..crate::test_runtime()
         },
         amqp_port: 0,
         http_port: 0,
@@ -94,7 +90,7 @@ fn make_opts(fault_injection: bool, queues: Vec<EntityName>) -> ServerOptions {
         admin_access: azuniverse_runtime::AdminAccess::new(),
         import_ms_config: None,
         events_endpoint: None,
-        host_admin_url: None,
+        host_registration: None,
         shutdown_on_stdin_eof: false,
         max_message_size: azbus::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE,
     }
@@ -107,7 +103,7 @@ fn fault_routes_are_disabled_by_default_without_opt_in() {
         let server = start_server(&make_opts(false, vec![]), Arc::new(SystemClock))
             .await
             .expect("start server");
-        let (status, _, _) = http_req(server.admin_addr, "GET", "/faults", "").await;
+        let (status, _, _) = http_req(server.admin_addr, "GET", "/faults", "", true).await;
         assert_eq!(status, 404);
         server.stop().await;
     })
@@ -127,24 +123,25 @@ fn fault_injection_applies_http_and_amqp_rules_deterministically() {
 
         // 1. Add a 1-hit HTTP 429 rule with Retry-After: 2 on `/flaky-q`.
         let rule_http = r#"{"service":"servicebus","method":"POST","path_prefix":"/flaky-q","remaining":1,"status":429,"error_code":"ServerBusy","message":"throttled","retry_after_secs":2}"#;
-        let (st_add, _, body_add) = http_req(server.admin_addr, "POST", "/faults", rule_http).await;
+        let (st_add, _, body_add) =
+            http_req(server.admin_addr, "POST", "/faults", rule_http, true).await;
         assert_eq!(st_add, 201, "body={body_add}");
         let added: JsonValue = serde_json::from_str(&body_add).expect("json");
         assert!(added["id"].as_u64().is_some());
 
         // First HTTP send returns 429 + Retry-After: 2.
         let (st1, hdrs1, body1) =
-            http_req(server.http_addr, "POST", "/flaky-q/messages", "try-1").await;
+            http_req(server.http_addr, "POST", "/flaky-q/messages", "try-1", false).await;
         assert_eq!(st1, 429, "body={body1}");
         assert_eq!(hdrs1.get("retry-after").map(String::as_str), Some("2"));
 
         // Second HTTP send succeeds (201) because remaining=1 expired.
-        let (st2, _, _) = http_req(server.http_addr, "POST", "/flaky-q/messages", "try-2").await;
+        let (st2, _, _) = http_req(server.http_addr, "POST", "/flaky-q/messages", "try-2", false).await;
         assert_eq!(st2, 201);
 
         // 2. Add an AMQP 503 rule (`method = "SEND"`) and verify Rejection with `amqp:resource-limit-exceeded`.
         let rule_amqp = r#"{"service":"servicebus","method":"SEND","path_prefix":"/flaky-q","remaining":1,"status":503,"error_code":"ServiceUnavailable","message":"overloaded"}"#;
-        let (st_a, _, _) = http_req(server.admin_addr, "POST", "/faults", rule_amqp).await;
+        let (st_a, _, _) = http_req(server.admin_addr, "POST", "/faults", rule_amqp, true).await;
         assert_eq!(st_a, 201);
 
         let mut amqp = TcpStream::connect(server.amqp_addr)
@@ -261,7 +258,7 @@ fn fault_injection_applies_http_and_amqp_rules_deterministically() {
         }
 
         // Clear all faults via DELETE /faults.
-        let (st_clr, _, _) = http_req(server.admin_addr, "DELETE", "/faults", "").await;
+        let (st_clr, _, _) = http_req(server.admin_addr, "DELETE", "/faults", "", true).await;
         assert_eq!(st_clr, 200);
 
         server.stop().await;

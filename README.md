@@ -19,7 +19,7 @@ Run official Azure Service Bus SDKs (.NET, Python, JavaScript, Java, and Go) loc
 ## Status
 
 **[`v0.2.1`](https://github.com/monk-eee/azbus/releases/tag/v0.2.1) published (`azbus-amqp` and `azbus` on [crates.io](https://crates.io/crates/azbus), Homebrew `monk-eee/tap/azbus`, and 6 signed native binaries on GitHub Releases).**
-The two-crate Rust workspace (`azbus-amqp` and `azbus`) runs on published `azuniverse-*` `=0.3.9` crates and the Microsoft Oxidizer/`arty` runtime. All five official Azure Service Bus SDKs (`.NET`, `Python`, `JavaScript`, `Java`, and `Go`) pass CI (`sdk-matrix.yml`) over `127.0.0.1:10040` (`UseDevelopmentEmulator=true`):
+The source workspace (`azbus-amqp` and `azbus`) uses published `azuniverse-*` `=0.4.0` crates and the Microsoft Oxidizer/`arty` runtime. The SDK matrix exercises all five official Azure Service Bus SDKs (`.NET`, `Python`, `JavaScript`, `Java`, and `Go`) over `127.0.0.1:10040` (`UseDevelopmentEmulator=true`):
 
 - **Queues & `$management`**: SASL (`MSSBCBS`, `PLAIN`, `ANONYMOUS`), `$cbs` `put-token`, single & `0x80013700` batch send, `PeekLock`/`ReceiveAndDelete`, `Complete`/`Abandon`/`DeadLetter`, `$deadletterqueue`, `peek-message`, `renew-lock`, `update-disposition`, `defer` + `receive-by-sequence-number`, `schedule-message`/`cancel-scheduled-message`, SQLite WAL persistence with `TestClock`, idempotent `--seed azbus.toml`, sanitized AMQP wire cassettes (`--record-dir`), and `status`/`doctor`/`reset --yes`/`env` CLI commands.
 - **Topics, Subscriptions & SQL-92**: Atomic topic fan-out, bounded SQL-92 filter & rule action engine (`SET`/`REMOVE`), correlation filters, `$management` rule CRUD (`enumerate-rules`/`add-rule`/`remove-rule`), and 4-hop `ForwardTo` / `ForwardDeadLetteredMessagesTo` with `$transferdeadletterqueue` loop protection.
@@ -46,7 +46,7 @@ Or use the container image, for amd64 and arm64:
 
 ```sh
 docker run --rm \
-  -p 127.0.0.1:10040:10040 -p 127.0.0.1:10041:10041 -p 127.0.0.1:10042:10042 \
+  -p 127.0.0.1:10040:10040 -p 127.0.0.1:10041:10041 \
   ghcr.io/monk-eee/azbus:latest \
   serve --bind 0.0.0.0 --in-memory --queue orders
 ```
@@ -89,7 +89,7 @@ azbus serve --in-memory --queue orders \
   --jwks-audience <servicebus-audience>
 ```
 
-- **Supervision & Workbench UI with [Azuniverse](https://github.com/monk-eee/azuniverse):** Run `azuniverse up --with azbus --in-memory` or export `AZUNIVERSE_ADMIN_URL=http://127.0.0.1:10010` before `azbus serve` to auto-register into the Workbench UI Service Bus Explorer (`http://127.0.0.1:10010/ui` — send/peek messages, inspect/requeue DLQs, advance `TestClock` for scheduled delivery & TTLs, and inject faults).
+- **Supervision & Workbench UI with [Azuniverse](https://github.com/monk-eee/azuniverse):** Run `azuniverse up --with azbus --in-memory` with a 0.4.0 host to register Azbus with the Workbench Service Bus Explorer (`http://127.0.0.1:10010/ui`). When launching Azbus separately, set `AZUNIVERSE_ADMIN_URL=http://127.0.0.1:10010` and `AZUNIVERSE_ADMIN_TOKEN_FILE` to the host's private token file. These settings authenticate registration to the host; they don't set Azbus's own admin token.
 - **One-command multi-service stack:** Run Azbus alongside Azuifer, Azcipher, Azguard, and Azcrate using the [Azuniverse local stack guide](https://github.com/monk-eee/azuniverse/blob/main/docs/local-stack.md).
 - **Event Grid webhooks:** Pass `--events-endpoint http://127.0.0.1:<port>/events` to emit standard Event Grid notifications when active or dead-letter messages accumulate with no listeners.
 
@@ -176,6 +176,14 @@ Repeat a flag for each value, or use the comma-separated environment variables `
 
 Only add names and web apps you trust. They get the same access as any local program. `--allow-origin` lets a web app open the WebSocket endpoint. Azbus doesn't send CORS headers, so browsers still block web apps from reading its HTTP responses.
 
+### Admin access
+
+With the 0.4.0 platform, only `/healthz` and `/readyz` work without credentials. Send `Authorization: Bearer <admin token>` to the other endpoints on `10042`. This is separate from authentication for AMQP, WebSockets and Azure REST on the data ports.
+
+Azbus generates a private `admin-token` file in the data directory, or in a private temporary directory with `--in-memory`. The startup log gives the path, not the token. To supply your own token, set `AZBUS_ADMIN_TOKEN_FILE` (or `--admin-token-file`) to a private file, or set `AZBUS_ADMIN_TOKEN` instead. `azbus status` reads the token from the same data directory or configured source. For an in-memory server, pass its logged file path with `azbus status --admin-token-file <path>`. Use `azbus status --ready` for a credential-free readiness check.
+
+Even when `--bind` exposes the data listeners, the admin listener stays on loopback by default. This includes containers, where the image checks readiness from inside. Only if you need to reach admin from outside the container, explicitly choose `--admin-bind same` and publish `10042` to a trusted interface.
+
 ### AMQP over WebSocket
 
 Every official SDK can use `AmqpWebSockets` (or its equivalent) on port `10041`. The SDKs use `wss://`, so start Azbus with `--tls-generate` and trust the CA file it prints. The JavaScript SDK takes the port from `Endpoint`, Go connects in your `NewWebSocketConn` function, and the others take a custom endpoint address such as `https://localhost:10041`. See the [SDK probes](tests/sdk) for a working example in each language.
@@ -188,7 +196,10 @@ With `--test-clock` you can test scheduled messages, expiry and locks without wa
 
 ```sh
 azbus serve --in-memory --queue orders --test-clock
-curl -X POST 'http://127.0.0.1:10042/clock/advance?by=PT1H'
+
+# From another shell, set token_file to the admin-token path reported at startup.
+printf 'Authorization: Bearer %s\n' "$(cat "$token_file")" |
+  curl --noproxy 127.0.0.1 --fail --header @- -X POST 'http://127.0.0.1:10042/clock/advance?by=PT1H'
 ```
 
 | Request to the admin port | Effect |

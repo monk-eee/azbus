@@ -51,6 +51,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             ..RuntimeArgs::default()
         }
         .resolve(&RuntimeDefaults {
+            product: "azbus",
             admin_port: 0,
             location: PathBuf::from("./data"),
         })
@@ -69,7 +70,7 @@ fn amqp_sasl_mssbcbs_cbs_and_queue_roundtrip_on_arty() {
             admin_access: azuniverse_runtime::AdminAccess::new(),
             import_ms_config: None,
             events_endpoint: None,
-            host_admin_url: None,
+            host_registration: None,
             shutdown_on_stdin_eof: false,
             max_message_size: azbus::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE,
         };

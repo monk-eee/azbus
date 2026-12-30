@@ -1,14 +1,14 @@
 //! The HTTP and WebSocket listener refuses requests from other websites.
 
+use crate::TEST_ADMIN_TOKEN;
 use azbus::auth::{AuthMode, AuthOptions};
 use azbus::http_guard::HttpAccess;
 use azbus::wire::EntityName;
 use azbus::{ServerOptions, start_server};
 use azuniverse_clock::SystemClock;
 use azuniverse_runtime::boot::{BootOptions, block_on_with};
-use azuniverse_runtime::{LogFormat, LogSettings, RuntimeConfig, TestClockSetting};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -19,21 +19,7 @@ const FOREIGN_ORIGIN: &str = "https://app.example";
 
 fn options(auth: AuthOptions, http_access: HttpAccess) -> ServerOptions {
     ServerOptions {
-        runtime: RuntimeConfig {
-            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            admin_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            location: None,
-            seed: None,
-            test_clock: TestClockSetting::Off,
-            fault_injection: false,
-            fault_seed: None,
-            seismograph_monitor: false,
-            log: LogSettings {
-                level: azuniverse_runtime::LevelFilter::WARN,
-                format: LogFormat::Text,
-                file: None,
-            },
-        },
+        runtime: crate::test_runtime(),
         amqp_port: 0,
         http_port: 0,
         initial_queues: vec![EntityName::parse("orders").expect("queue name")],
@@ -45,7 +31,7 @@ fn options(auth: AuthOptions, http_access: HttpAccess) -> ServerOptions {
         admin_access: azuniverse_runtime::AdminAccess::new(),
         import_ms_config: None,
         events_endpoint: None,
-        host_admin_url: None,
+        host_registration: None,
         shutdown_on_stdin_eof: false,
         max_message_size: azbus::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE,
     }
@@ -292,6 +278,20 @@ fn the_admin_listener_refuses_other_websites_too() {
         }
 
         let local = [("Host", own.as_str())];
+        for (line, body) in [
+            ("GET /status", ""),
+            ("GET /admin/peek/orders", ""),
+            ("POST /faults", rule),
+        ] {
+            let (status, text) = send(addr, line, &local, body).await;
+            assert_eq!(status, 401, "{line}");
+            assert!(!text.contains("private"), "{line}");
+        }
+        let wrong = [local[0], ("Authorization", "Bearer a-different-token")];
+        assert_eq!(send(addr, "GET /status", &wrong, "").await.0, 401);
+
+        let bearer = format!("Bearer {TEST_ADMIN_TOKEN}");
+        let local = [local[0], ("Authorization", bearer.as_str())];
         let (status, rules) = send(addr, "GET /faults", &local, "").await;
         assert_eq!(status, 200);
         assert!(!rules.contains("503"), "a rule was added: {rules}");
@@ -313,6 +313,9 @@ pub(crate) fn serve_command() -> Command {
         .args(["serve", "--in-memory", "--shutdown-on-stdin-eof"])
         .args(["--amqp-port", "0", "--http-port", "0", "--admin-port", "0"])
         .env_remove("AZUNIVERSE_ADMIN_URL")
+        .env_remove("AZBUS_ADMIN_BIND")
+        .env_remove("AZBUS_ADMIN_TOKEN_FILE")
+        .env("AZBUS_ADMIN_TOKEN", TEST_ADMIN_TOKEN)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -356,7 +359,8 @@ fn flags_and_environment_add_names_together() {
         text.split_whitespace().nth(1).map(str::to_owned)
     };
     let status = |host: &str, origin: &str| status_at(addr, "/$namespaceinfo", host, origin);
-    let admin_status = |host: &str| status_at(admin, "/status", host, "");
+    let bearer = format!("Authorization: Bearer {TEST_ADMIN_TOKEN}\r\n");
+    let admin_status = |host: &str| status_at(admin, "/status", host, &bearer);
     let results = [
         status("flag.example", ""),
         status("env1.example", ""),

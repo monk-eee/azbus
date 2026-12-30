@@ -185,6 +185,8 @@ Azbus reserves the **`10040` block** in the Azuniverse port registry (every port
 
 The HTTP listener answers only to local, private and `*.servicebus.windows.net` host names, IP addresses and names added with `--allow-host`. An `Origin`, when present, must be the address the request was sent to or one added with `--allow-origin` ([ADR-0010](../adr.d/0010-check-host-and-origin-on-the-http-listener.md)).
 
+The admin listener stays on loopback when the data listeners bind to a non-loopback address, unless `--admin-bind same` is selected. Only `/healthz` and `/readyz` are open. All other admin routes require the Azbus bearer token, separate from Service Bus data credentials. A supervising Azuniverse 0.4.0 host receives that token in authenticated loopback registration for its admin callbacks.
+
 ### Official SDK connection strings
 
 - **Local emulator mode (zero TLS setup, honors explicit port in all 5 SDKs):**
