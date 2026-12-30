@@ -6,9 +6,8 @@ use azbus::wire::EntityName;
 use azbus::{ServerOptions, start_server};
 use azuniverse_clock::SystemClock;
 use azuniverse_runtime::boot::{BootOptions, block_on_with};
-use azuniverse_runtime::{LogFormat, LogSettings, RuntimeConfig, TestClockSetting, exec};
+use azuniverse_runtime::exec;
 use serde_json::Value as JsonValue;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -87,21 +86,7 @@ fn events_endpoint_receives_service_bus_event_grid_notifications() {
 
         // 2. Start Azbus with `--events-endpoint` pointing at the loopback collector.
         let opts = ServerOptions {
-            runtime: RuntimeConfig {
-                bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                admin_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-                location: None,
-                seed: None,
-                test_clock: TestClockSetting::Off,
-                fault_injection: false,
-                fault_seed: None,
-                seismograph_monitor: false,
-                log: LogSettings {
-                    level: azuniverse_runtime::LevelFilter::WARN,
-                    format: LogFormat::Text,
-                    file: None,
-                },
-            },
+            runtime: crate::test_runtime(),
             amqp_port: 0,
             http_port: 0,
             initial_queues: vec![EntityName::parse("evt-q").expect("q")],
@@ -113,7 +98,7 @@ fn events_endpoint_receives_service_bus_event_grid_notifications() {
             admin_access: azuniverse_runtime::AdminAccess::new(),
             import_ms_config: None,
             events_endpoint: Some(format!("http://{webhook_addr}/events")),
-            host_admin_url: None,
+            host_registration: None,
             shutdown_on_stdin_eof: false,
             max_message_size: azbus::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE,
         };

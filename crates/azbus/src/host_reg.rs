@@ -1,45 +1,72 @@
 //! Opt-in service registration with a supervising `azuniverse` host (`AZUNIVERSE_ADMIN_URL`).
 //!
 //! When `azbus serve` is launched by `azuniverse up --with azbus`, the host sets
-//! `AZUNIVERSE_ADMIN_URL` (for example `http://127.0.0.1:10010`). Azbus registers its
-//! endpoints and `SERVICEBUS_CONNECTION_STRING` at `POST /discovery/register` and
-//! deregisters at `DELETE /discovery/register/azbus` on graceful shutdown. Only
-//! loopback `http://` host URLs are contacted.
+//! `AZUNIVERSE_ADMIN_URL` and its own admin credential source. Azbus authenticates
+//! to that loopback host to register its endpoints and callback token and to
+//! deregister on graceful shutdown.
 
+use azuniverse_runtime::{AdminClient, AdminToken, RuntimeArgs, RuntimeDefaults, exec};
+use ohno::{AppError, IntoAppError as _};
 use serde_json::json;
-use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
+use std::net::{Ipv4Addr, SocketAddr};
 use tracing::warn;
 
 /// Environment variable set by `azuniverse up` pointing to its loopback admin API.
 pub const ADMIN_URL_ENV: &str = "AZUNIVERSE_ADMIN_URL";
-/// Required header for mutating `azuniverse` host admin endpoints (`azuniverse_ui::MUTATION_HEADER`).
-const MUTATION_HEADER: &str = "x-azuniverse-ui";
-const HOST_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Active registration handle held by [`crate::RunningServer`] to deregister on shutdown.
+/// Authenticated registration and shutdown handle for one loopback host.
 #[derive(Debug, Clone)]
 pub struct HostRegistration {
-    host_addr: SocketAddr,
-    host_header: String,
-    service_name: String,
+    client: AdminClient,
 }
 
 impl HostRegistration {
-    /// Registers `azbus` with a loopback `azuniverse` host at `admin_url`.
+    /// Prepares registration with a loopback `http://` host using the host's token.
+    pub fn new(host_admin_url: &str, host_token: AdminToken) -> Option<Self> {
+        parse_loopback_http(host_admin_url).map(|address| Self::for_addr(address, host_token))
+    }
+
+    fn for_addr(address: SocketAddr, host_token: AdminToken) -> Self {
+        Self {
+            client: AdminClient::new(format!("http://{address}"), Some(host_token)),
+        }
+    }
+
+    pub(crate) fn from_process() -> Option<Self> {
+        let url = std::env::var(ADMIN_URL_ENV).ok()?;
+        if url.trim().is_empty() {
+            return None;
+        }
+        let Some(address) = parse_loopback_http(&url) else {
+            warn!("ignoring AZUNIVERSE_ADMIN_URL: registration requires a loopback HTTP address");
+            return None;
+        };
+        match host_token(address.port()) {
+            Ok(Some(token)) => Some(Self::for_addr(address, token)),
+            Ok(None) => {
+                warn!(
+                    "skipping discovery registration: set AZUNIVERSE_ADMIN_TOKEN_FILE or AZUNIVERSE_ADMIN_TOKEN"
+                );
+                None
+            }
+            Err(error) => {
+                warn!(%error, "skipping discovery registration");
+                None
+            }
+        }
+    }
+
+    /// Registers Azbus and provides its admin token for callbacks from the host.
     ///
-    /// Returns `None` (without failing startup) if `admin_url` is not a valid loopback
-    /// `http://` URL or if the host is unreachable.
-    pub async fn register(
-        host_admin_url: &str,
+    /// Returns `None` if the host rejects or does not answer the request.
+    pub(crate) async fn register(
+        self,
         azbus_admin_addr: SocketAddr,
         azbus_http_addr: SocketAddr,
         azbus_amqp_addr: SocketAddr,
         is_tls: bool,
+        azbus_token: &AdminToken,
     ) -> Option<Self> {
-        let (host_addr, host_header) = parse_loopback_http(host_admin_url)?;
         let http_scheme = if is_tls { "https" } else { "http" };
         let conn_str = format!(
             "Endpoint=sb://{azbus_amqp_addr};SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;"
@@ -47,6 +74,7 @@ impl HostRegistration {
         let payload = json!({
             "name": "azbus",
             "admin_url": format!("http://{azbus_admin_addr}"),
+            "admin_token": azbus_token.expose(),
             "endpoints": [
                 {
                     "name": "servicebus-http",
@@ -60,102 +88,62 @@ impl HostRegistration {
                     "value": conn_str,
                 }
             ],
+        });
+        let client = self.client.clone();
+        match exec::spawn_blocking(move || {
+            client.send_json("POST", "/discovery/register", &payload)
         })
-        .to_string();
-
-        match send_host_request(
-            host_addr,
-            &host_header,
-            "POST",
-            "/discovery/register",
-            Some(&payload),
-        )
         .await
         {
-            Ok(status) if (200..300).contains(&status) => Some(Self {
-                host_addr,
-                host_header,
-                service_name: "azbus".to_owned(),
-            }),
-            Ok(status) => {
-                warn!(status, url = %host_admin_url, "azuniverse host rejected discovery registration");
-                None
+            Ok(Ok(response)) if (200..300).contains(&response.status) => return Some(self),
+            Ok(Ok(response)) => {
+                warn!(
+                    status = response.status,
+                    "azuniverse host rejected discovery registration"
+                );
             }
-            Err(err) => {
-                warn!(error = %err, url = %host_admin_url, "could not reach azuniverse host for discovery registration");
-                None
-            }
+            Ok(Err(error)) => warn!(%error, "azuniverse discovery request failed"),
+            Err(error) => warn!(%error, "azuniverse discovery task failed"),
         }
+        None
     }
 
     /// Best-effort deregistration called during graceful shutdown.
     pub async fn deregister(&self) {
-        let path = format!("/discovery/register/{}", self.service_name);
-        let _ = send_host_request(self.host_addr, &self.host_header, "DELETE", &path, None).await;
+        let client = self.client.clone();
+        let _ = exec::spawn_blocking(move || {
+            client.send_json("DELETE", "/discovery/register/azbus", &json!({}))
+        })
+        .await;
     }
 }
 
-/// Parses a loopback `http://` URL into `(SocketAddr, host_header)`. Refuses non-loopback hosts.
-pub(crate) fn parse_loopback_http(url: &str) -> Option<(SocketAddr, String)> {
-    let rest = url.trim().strip_prefix("http://")?;
-    let authority = rest.split('/').next()?.trim();
-    if authority.is_empty() || authority.contains('@') {
-        return None;
+fn host_token(admin_port: u16) -> Result<Option<AdminToken>, AppError> {
+    let runtime = RuntimeArgs {
+        in_memory: Some(true), // Never infer the host's token from the product's data directory.
+        ..RuntimeArgs::default()
     }
+    .resolve(&RuntimeDefaults {
+        product: "azuniverse",
+        admin_port,
+        location: Default::default(),
+    })
+    .into_app_err("invalid Azuniverse host admin configuration")?;
+    runtime
+        .find_admin_token()
+        .into_app_err("could not read the Azuniverse host admin token")
+}
+
+fn parse_loopback_http(url: &str) -> Option<SocketAddr> {
+    let authority = url.trim().strip_prefix("http://")?.trim_end_matches('/');
     if let Ok(addr) = authority.parse::<SocketAddr>() {
-        return addr
-            .ip()
-            .is_loopback()
-            .then(|| (addr, authority.to_owned()));
+        return (addr.ip().is_loopback() && addr.port() != 0).then_some(addr);
     }
-    if let Some((host, port_raw)) = authority.rsplit_once(':')
-        && host.eq_ignore_ascii_case("localhost")
-        && let Ok(port) = port_raw.parse::<u16>()
-        && port != 0
-    {
-        let addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
-        return Some((addr, authority.to_owned()));
-    }
-    None
-}
-
-async fn send_host_request(
-    addr: SocketAddr,
-    host_header: &str,
-    method: &str,
-    path: &str,
-    json_body: Option<&str>,
-) -> Result<u16, String> {
-    let fut = async {
-        let mut stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
-        let body = json_body.unwrap_or("");
-        let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\n{MUTATION_HEADER}: 1\r\nConnection: close\r\nContent-Length: {}\r\n",
-            body.len()
-        );
-        if json_body.is_some() {
-            req.push_str("Content-Type: application/json\r\n");
-        }
-        req.push_str("\r\n");
-        req.push_str(body);
-        stream
-            .write_all(req.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut buf = vec![0u8; 4096];
-        let n = stream.read(&mut buf).await.map_err(|e| e.to_string())?;
-        let head = String::from_utf8_lossy(&buf[..n]);
-        let status = head
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| "malformed HTTP status from azuniverse host".to_owned())?;
-        Ok(status)
-    };
-    tokio::time::timeout(HOST_IO_TIMEOUT, fut)
-        .await
-        .map_err(|_| "azuniverse host request timed out".to_owned())?
+    let (host, port) = authority.rsplit_once(':')?;
+    let port = port.parse::<u16>().ok()?;
+    // Use a literal address so a name lookup cannot send the host credential elsewhere.
+    (host.eq_ignore_ascii_case("localhost") && port != 0)
+        .then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
 }
 
 #[cfg(test)]
@@ -171,5 +159,6 @@ mod tests {
         assert!(parse_loopback_http("http://example.com:10010").is_none());
         assert!(parse_loopback_http("https://127.0.0.1:10010").is_none());
         assert!(parse_loopback_http("http://user:pass@127.0.0.1:10010").is_none());
+        assert!(parse_loopback_http("http://127.0.0.1:10010/register").is_none());
     }
 }

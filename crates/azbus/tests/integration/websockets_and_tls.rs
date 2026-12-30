@@ -10,9 +10,8 @@ use azbus_amqp::{
 };
 use azuniverse_clock::{Clock, SystemClock, TestClock, parse_instant};
 use azuniverse_runtime::boot::{BootOptions, block_on_with};
-use azuniverse_runtime::{LogFormat, LogSettings, RuntimeConfig, TestClockSetting};
 use rustls::pki_types::{CertificateDer, ServerName};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -20,21 +19,7 @@ use tokio_rustls::TlsConnector;
 
 fn base_options(tls: Option<azuniverse_tls::Settings>, queues: Vec<EntityName>) -> ServerOptions {
     ServerOptions {
-        runtime: RuntimeConfig {
-            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            admin_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            location: None,
-            seed: None,
-            test_clock: TestClockSetting::Off,
-            fault_injection: false,
-            fault_seed: None,
-            seismograph_monitor: false,
-            log: LogSettings {
-                level: azuniverse_runtime::LevelFilter::WARN,
-                format: LogFormat::Text,
-                file: None,
-            },
-        },
+        runtime: crate::test_runtime(),
         amqp_port: 0,
         http_port: 0,
         initial_queues: queues,
@@ -46,7 +31,7 @@ fn base_options(tls: Option<azuniverse_tls::Settings>, queues: Vec<EntityName>) 
         admin_access: azuniverse_runtime::AdminAccess::new(),
         import_ms_config: None,
         events_endpoint: None,
-        host_admin_url: None,
+        host_registration: None,
         shutdown_on_stdin_eof: false,
         max_message_size: azbus::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE,
     }
@@ -1176,6 +1161,8 @@ fn a_certificate_authority_with_the_wrong_date_is_named_with_the_remedy() {
 #[cfg(unix)]
 #[test]
 fn a_data_directory_behind_a_link_is_refused_with_its_real_path() {
+    use std::net::{IpAddr, Ipv4Addr};
+
     let folder = tempfile::tempdir().expect("folder");
     let real = std::fs::canonicalize(folder.path())
         .expect("real path")

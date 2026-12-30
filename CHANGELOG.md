@@ -2,6 +2,11 @@
 
 All notable changes to Azbus will be documented in this file.
 
+## Unreleased
+
+- **The admin API now requires a bearer token.** The startup log gives the private token file's path. Use the same `--location` or `--admin-token-file` for `azbus status`. `/healthz`, `/readyz`, and `azbus status --ready` don't need a token. AMQP, WebSockets and Azure REST authentication are unchanged.
+- **The admin listener stays on loopback by default,** even when the data listeners aren't on loopback. Use `--admin-bind same` only if you need to expose admin. Supervised registration uses the authenticated Azuniverse 0.4.0 contract.
+
 ## [0.2.1] - 2026-12-24
 
 Upgrade if you use `--in-memory` or sessions, leave connections idle, send large messages, or use `--test-clock` together with `--tls-generate`.

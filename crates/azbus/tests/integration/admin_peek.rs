@@ -8,12 +8,11 @@ use azbus::wire::{
 use azbus::{ServerOptions, start_server};
 use azuniverse_clock::TestClock;
 use azuniverse_runtime::boot::{BootOptions, block_on_with};
-use azuniverse_runtime::{LogFormat, LogSettings, RuntimeConfig, TestClockSetting};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::Value as JsonValue;
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -27,7 +26,10 @@ async fn admin_http(
     let mut stream = TcpStream::connect(addr)
         .await
         .expect("connect admin listener");
-    let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    let token = crate::TEST_ADMIN_TOKEN;
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
     stream.write_all(req.as_bytes()).await.expect("write req");
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.expect("read resp");
@@ -53,21 +55,7 @@ async fn admin_http(
 
 fn test_options(initial_queues: Vec<EntityName>) -> ServerOptions {
     ServerOptions {
-        runtime: RuntimeConfig {
-            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            admin_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-            location: None,
-            seed: None,
-            test_clock: TestClockSetting::Off,
-            fault_injection: false,
-            fault_seed: None,
-            seismograph_monitor: false,
-            log: LogSettings {
-                level: azuniverse_runtime::LevelFilter::WARN,
-                format: LogFormat::Text,
-                file: None,
-            },
-        },
+        runtime: crate::test_runtime(),
         amqp_port: 0,
         http_port: 0,
         initial_queues,
@@ -79,7 +67,7 @@ fn test_options(initial_queues: Vec<EntityName>) -> ServerOptions {
         admin_access: azuniverse_runtime::AdminAccess::new(),
         import_ms_config: None,
         events_endpoint: None,
-        host_admin_url: None,
+        host_registration: None,
         shutdown_on_stdin_eof: false,
         max_message_size: azbus::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE,
     }

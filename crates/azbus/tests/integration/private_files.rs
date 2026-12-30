@@ -3,7 +3,7 @@
 use azbus::{ServerOptions, start_server};
 use azuniverse_clock::SystemClock;
 use azuniverse_runtime::boot::{BootOptions, block_on_with};
-use azuniverse_runtime::{RuntimeArgs, RuntimeDefaults};
+use azuniverse_runtime::{ADMIN_TOKEN_FILE, ProductEnv, RuntimeArgs, RuntimeDefaults};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -79,10 +79,14 @@ fn other_users_cannot_open_messages_keys_or_recordings() {
             location: Some(data.clone()),
             ..RuntimeArgs::default()
         }
-        .resolve(&RuntimeDefaults {
-            admin_port: 0,
-            location: PathBuf::from("./data"),
-        })
+        .resolve_in(
+            &RuntimeDefaults {
+                product: "azbus",
+                admin_port: 0,
+                location: PathBuf::from("./data"),
+            },
+            &ProductEnv::default(),
+        )
         .expect("runtime");
         let options = ServerOptions {
             runtime,
@@ -97,7 +101,7 @@ fn other_users_cannot_open_messages_keys_or_recordings() {
             admin_access: azuniverse_runtime::AdminAccess::new(),
             import_ms_config: None,
             events_endpoint: None,
-            host_admin_url: None,
+            host_registration: None,
             shutdown_on_stdin_eof: false,
             max_message_size: azbus::amqp_conn::DEFAULT_MAX_MESSAGE_SIZE,
         };
@@ -109,7 +113,12 @@ fn other_users_cannot_open_messages_keys_or_recordings() {
 
         let saved = std::fs::read_to_string(&recording).expect("recording");
         assert!(saved.starts_with('{'), "not replaced: {saved}");
-        for file in [recording, data.join("azbus.db"), data.join("local-ca.pem")] {
+        for file in [
+            recording,
+            data.join("azbus.db"),
+            data.join("local-ca.pem"),
+            data.join(ADMIN_TOKEN_FILE),
+        ] {
             assert!(!others_can_open(&file), "{}", file.display());
         }
         assert!(data.join("azbus-ca.pem").exists());
