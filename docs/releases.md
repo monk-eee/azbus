@@ -59,8 +59,13 @@ The in-container `azbus status --ready` probe does not need the token.
 2. Preview the commit you will tag: **Actions -> Release -> Run workflow**. It runs all checks, builds the 6 archives and the image, tests them, verifies the SPDX SBOM and `SHA256SUMS`, and generates `azbus.rb`. Nothing is published. If a job fails, choose **Re-run failed jobs**. After **Re-run all jobs** it's unclear which files were tested, so a tag refuses them.
 3. Push tag `vX.Y.Z` on exactly that commit. [release.yml](../.github/workflows/release.yml) publishes the preview's files and image in a few minutes and needs no Mac. It stops if that commit has no passed preview, if the preview's files have expired (after 90 days) or if the version is already released. The release page links to the preview, because the signed provenance names the tag's run, which only fetched the files.
 4. When that Release run has finished, publish `azbus-amqp` and then `azbus` from the tag:
-   `gh workflow run publish-crates.yml --ref vX.Y.Z -f dry_run=false -f auth_mode=bootstrap_token`. The workflow stops unless the
+   `gh workflow run publish-crates.yml --ref vX.Y.Z -f dry_run=false`. The workflow stops unless the
    tag is on `main` and its own Release run succeeded. A dry run can start from any branch.
+   It signs in with [crates.io Trusted Publishing](https://crates.io/docs/trusted-publishing) (`auth_mode: oidc`, the default).
+   Both crates trust repository `monk-eee/azbus`, workflow `publish-crates.yml` and environment `release`;
+   no registry token is stored. `auth_mode: bootstrap_token` is only for creating a new crate: add a short-lived
+   `CARGO_REGISTRY_TOKEN` to the `release` environment, publish, register Trusted Publishing for the crate, then
+   delete the secret and revoke the token.
 5. If the docs pin a download, tag or image version, move them to the new release. [`scripts/audit-docs.py`](../scripts/audit-docs.py) fails if they pin more than one Azbus release, or one older than the two newest CHANGELOG sections. It also checks each `azuniverse-*` version the docs name against the pins in [Cargo.toml](../Cargo.toml).
 
 To test only the container image, on Linux runners, start the Release workflow with `image_only`. Such a run doesn't count as a preview for a tag.
