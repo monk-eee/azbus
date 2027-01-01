@@ -2,6 +2,16 @@
 
 All notable changes to Azbus will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- CI replays the README's `<!-- replay -->` blocks (`azbus --version`, `azbus --help`, and an
+  in-memory `serve` probed on `/readyz` and `/healthz`) against the build on every system the
+  Rust checks run on, with Azuniverse's shared `replay-docs.py` and a new
+  [replay.toml](replay.toml); see
+  [CONTRIBUTING](CONTRIBUTING.md#replaying-documented-commands) (Azuniverse ADR-0032).
+
 ## [0.3.0] - 2026-12-30
 
 Azbus now uses [Azuniverse 0.4.0](https://github.com/monk-eee/azuniverse/releases/tag/v0.4.0). Update scripts that call the admin API when you upgrade. AMQP, WebSockets and Azure REST authentication are unchanged.

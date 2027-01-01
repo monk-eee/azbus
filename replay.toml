@@ -1,0 +1,25 @@
+# Replays the `<!-- replay -->` console blocks in this repository's pages against the
+# workspace build with Azuniverse's shared scripts/replay-docs.py (Azuniverse ADR-0032).
+program = "azbus"
+package = "azbus"
+env_prefix = "AZBUS_"
+host_subcommands = ["serve"]
+# `serve` announces all three listeners on one line, then prints the connection string last.
+ready = '^Connection string: '
+
+# AMQP 1.0, or AMQPS with TLS.
+[[ports]]
+port = 10040
+announce = '^Azbus listening \S+ AMQPS?(?: 1\.0)?: [^,]*:(\d+), '
+flag = "--amqp-port"
+
+# HTTP/AtomPub, HTTP data plane and AMQP over WebSockets.
+[[ports]]
+port = 10041
+announce = '^Azbus listening .*, AtomPub/WS: https?://[^,]*:(\d+), '
+flag = "--http-port"
+
+[[ports]]
+port = 10042
+announce = '^Azbus listening .*, Admin: http://[^,]*:(\d+)$'
+flag = "--admin-port"

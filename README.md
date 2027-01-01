@@ -57,6 +57,47 @@ Or run from source:
 cargo run --locked -p azbus --bin azbus -- serve --in-memory --queue orders
 ```
 
+Check what you installed. CI runs these against the build and compares the output ([CONTRIBUTING](CONTRIBUTING.md#replaying-documented-commands)):
+
+<!-- replay -->
+```console
+$ azbus --version
+azbus [version]
+```
+
+<!-- replay -->
+```console
+$ azbus --help
+Local Azure Service Bus emulator built on Azuniverse
+
+Usage: azbus [OPTIONS] <COMMAND>
+
+Commands:
+  serve        Run the Azbus AMQP 1.0 and admin servers
+  status       Check the status of a running Azbus instance via its admin port
+  doctor       Inspect the local data directory and SQLite schema version
+  reset        Remove the Azbus SQLite database files under `--location` (requires `--yes`)
+  env          Print ready-to-use local Service Bus environment variables
+  conformance  Export the canonical Azbus Service Bus conformance manifest (`json` or `markdown`)
+  help         Print this message or the help of the given subcommand(s)
+
+Options:
+...
+```
+
+`serve` prints its three listeners and the connection string. The admin token's location goes to the log on standard error, and `/readyz` and `/healthz` on the admin port need no token:
+
+<!-- replay -->
+```console
+$ azbus serve --in-memory --queue orders &
+Azbus listening — AMQP 1.0: 127.0.0.1:10040, AtomPub/WS: http://127.0.0.1:10041, Admin: http://127.0.0.1:10042
+Connection string: Endpoint=sb://127.0.0.1:10040;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;
+$ curl -s http://127.0.0.1:10042/readyz
+ready
+$ curl -s http://127.0.0.1:10042/healthz
+ok
+```
+
 ### Connect an SDK and verify
 
 Connect with any official Azure Service Bus SDK using the standard development-emulator connection string:
