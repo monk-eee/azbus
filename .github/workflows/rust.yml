@@ -28,6 +28,12 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --locked --workspace --all-features
+      # Replays the README's `<!-- replay -->` blocks against the binary the tests just built
+      # (Azuniverse ADR-0032).
+      - name: Replay documented commands
+        uses: monk-eee/azuniverse/.github/actions/replay-docs@242d415a8dc68de64cd3573f4098f30339ea68f6
+        with:
+          binary: target/debug/azbus
 
   # Macs are scarce. Pull requests skip this unless they have the mac label; main
   # and releases always run it. The name stays because main requires that check.
