@@ -4,7 +4,7 @@
 
 **Repository:** `monk-eee/azbus`
 **License:** `MIT OR Apache-2.0`
-**Status:** Implemented. All five phases in section 4 shipped in `v0.1.0`. The [changelog](../../CHANGELOG.md) lists later releases.
+**Status:** Implemented. All five phases in section 4 shipped in `v0.1.0`, except the container image, first published in `v0.1.4`. The [changelog](../../CHANGELOG.md) lists later releases.
 
 > Personal open-source project. Not affiliated with, endorsed by, or supported by Microsoft. "Azure" and "Azure Service Bus" are used only to describe wire compatibility. **Never put production secrets, real SAS keys, or sensitive customer payloads into Azbus.** Payloads are stored unencrypted in local SQLite for testing.
 
@@ -16,7 +16,7 @@ Azbus is an open-source, single-binary Rust implementation of Azure Service Bus 
 
 Applications keep their official Azure Service Bus SDKs (.NET `Azure.Messaging.ServiceBus`, Python `azure-servicebus`, JavaScript/TypeScript `@azure/service-bus`, Java `azure-messaging-servicebus`, and Go `azservicebus`) and point their connection string or credential at Azbus.
 
-Azbus builds on `azuniverse-*` platform crates, pinned to exact versions in the workspace [Cargo.toml](../../Cargo.toml), for CLI plumbing, `arty` runtime bootstrap, admin/health/metrics server, shared test clock, fault injection, seeding, local CA/TLS, identity validation, request tracing/redaction, SQLite WAL storage, discovery, and event delivery. Azbus itself contains only Service Bus protocol and broker semantics.
+Azbus builds on `azuniverse-*` platform crates, pinned to exact versions in the workspace [Cargo.toml](../../Cargo.toml), for CLI plumbing, `arty` runtime bootstrap, admin/health server, shared test clock, fault injection, seeding, local CA/TLS, identity validation, outbound HTTP, SQLite WAL storage, host registration, and event delivery. Azbus itself contains only Service Bus protocol and broker semantics.
 
 ---
 
@@ -58,7 +58,7 @@ Never claim parity beyond recorded/tested evidence.
 
 ## 4. Functional scope
 
-The phases record the order in which the scope was built. They aren't release versions: all five shipped in `v0.1.0`.
+The phases record the order in which the scope was built. They aren't release versions: all five shipped in `v0.1.0`, except the container image, which `v0.1.4` first published.
 
 ### Phase 1 — AMQP 1.0 Core, Queues, CBS & Seeding
 
@@ -161,7 +161,7 @@ Azure Service Bus SDKs (.NET, Python, JS, Java, Go) / AtomPub Admin / REST clien
         +-------+-------+
         |               |
    azbus-amqp      azuniverse-* (exact pins)
-  (std-only AMQP)  (runtime, clock, store, tls, identity, faults, trace, seed, discovery, events)
+  (std-only AMQP)  (runtime, clock, store, tls, identity, faults, http, seed, events)
 ```
 
 Dependencies strictly point downward. `azbus-amqp` has **zero normal dependencies** (pure `std`, zero `tokio`, zero `unsafe`). Inside `azbus`, `wire`, `filter`, and `store` stay decoupled from socket/HTTP transport types.
@@ -181,7 +181,7 @@ Azbus reserves the **`10040` block** in the Azuniverse port registry (every port
 | --- | --- | --- |
 | `10040` | `--amqp-port` | AMQP 1.0 over TCP (plaintext by default for `UseDevelopmentEmulator=true`; AMQPS/TLS when `--tls-generate` / `--tls-cert` / `--tls-pfx` is configured). |
 | `10041` | `--http-port` | AtomPub Administration REST (`ServiceBusAdministrationClient`), HTTP Data Plane REST, and AMQP-over-WebSockets (`/$servicebus/websocket`). |
-| `10042` | `--admin-port` | Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/metrics`, `/admin/peek`, `/clock` with `--test-clock`, `/faults` with `--fault-injection`). |
+| `10042` | `--admin-port` | Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/admin/peek`, `/clock` with `--test-clock`, `/faults` with `--fault-injection`). |
 
 The HTTP listener answers only to local, private and `*.servicebus.windows.net` host names, IP addresses and names added with `--allow-host`. An `Origin`, when present, must be the address the request was sent to or one added with `--allow-origin` ([ADR-0010](../adr.d/0010-check-host-and-origin-on-the-http-listener.md)).
 
@@ -254,5 +254,5 @@ default_message_ttl = "P14D"
 ## 9. Local safety and non-goals
 
 - **Loopback default:** Binds `127.0.0.1` unless explicitly configured. `--test-clock` and `--fault-injection` refuse non-loopback binds via `azuniverse_runtime::validate_bind_safety`.
-- **Sanitization:** SAS keys, SAS tokens, and JWTs are wrapped in `data_privacy::Sensitive` and redacted via `azuniverse-trace` before logging or recording.
+- **Sanitization:** SAS keys, SAS tokens, and JWTs must not be logged or recorded. Wire cassettes redact `SaslInit` credentials and `$cbs` `put-token` bodies before they reach disk ([ADR-0009](../adr.d/0009-amqp-wire-cassettes.md)).
 - **Explicit non-goals for `v0.x`:** Geo-disaster recovery pairing, multi-node cluster replication, Azure Resource Manager (ARM) control-plane provisioning APIs, and Premium dedicated messaging-unit quota billing.

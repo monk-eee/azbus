@@ -21,7 +21,8 @@ Linux binaries target `gnu` because `seismograph` (required by `arty`) calls
 ## Verifying a GitHub release
 
 Every tagged release includes `SHA256SUMS`, an SPDX 2.3 Cargo SBOM
-(`azbus-<version>-cargo.spdx.json`), `azbus.rb`, and signed GitHub build
+(`azbus-<version>-cargo.spdx.json`), a source archive
+(`azbus-<version>-src.tar.gz`), `azbus.rb`, and signed GitHub build
 provenance attestations:
 
 ```sh
@@ -66,6 +67,9 @@ The in-container `azbus status --ready` probe does not need the token.
    no registry token is stored. `auth_mode: bootstrap_token` is only for creating a new crate: add a short-lived
    `CARGO_REGISTRY_TOKEN` to the `release` environment, publish, register Trusted Publishing for the crate, then
    delete the secret and revoke the token.
-5. If the docs pin a download, tag or image version, move them to the new release. [`scripts/audit-docs.py`](../scripts/audit-docs.py) fails if they pin more than one Azbus release, or one older than the two newest CHANGELOG sections. It also checks each `azuniverse-*` version the docs name against the pins in [Cargo.toml](../Cargo.toml).
+5. The release workflow doesn't update Homebrew. Open a pull request on
+   [monk-eee/homebrew-tap](https://github.com/monk-eee/homebrew-tap) that replaces `Formula/azbus.rb` with the
+   release's `azbus.rb` asset, and check that every URL names the new tag and every digest matches its `SHA256SUMS`.
+6. If the docs pin a download, tag or image version, move them to the new release. [`scripts/audit-docs.py`](../scripts/audit-docs.py) fails if they pin more than one Azbus release, or one older than the two newest CHANGELOG sections. It also checks each `azuniverse-*` version the docs name against the pins in [Cargo.toml](../Cargo.toml).
 
 To test only the container image, on Linux runners, start the Release workflow with `image_only`. Such a run doesn't count as a preview for a tag.
