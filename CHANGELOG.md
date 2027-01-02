@@ -11,6 +11,9 @@ All notable changes to Azbus will be documented in this file.
   Rust checks run on, with Azuniverse's shared `replay-docs.py` and a new
   [replay.toml](replay.toml); see
   [CONTRIBUTING](CONTRIBUTING.md#replaying-documented-commands) (Azuniverse ADR-0032).
+- `azbus.exe` has Windows version details. Its product name, version, description and
+  copyright now show in Windows and in code-signing checks; see
+  [Releases and packaging](docs/releases.md#release-targets).
 
 ### Fixed
 

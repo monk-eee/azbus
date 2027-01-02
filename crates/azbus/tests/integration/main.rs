@@ -22,6 +22,8 @@ mod store_lifecycle;
 mod test_clock;
 mod topics_and_rules;
 mod transactions;
+#[cfg(windows)]
+mod version_resource;
 mod websockets_and_tls;
 
 use azuniverse_runtime::{AdminToken, AdminTokenSource, LogFormat, LogSettings, RuntimeConfig};
