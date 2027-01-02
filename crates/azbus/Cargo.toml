@@ -40,6 +40,10 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tracing = { workspace = true }
 
+# Embeds the Windows version resource; build.rs does nothing for other targets.
+[build-dependencies]
+winresource = { workspace = true }
+
 [dev-dependencies]
 azuniverse-bench = { workspace = true }
 
