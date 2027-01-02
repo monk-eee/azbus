@@ -18,7 +18,7 @@ Run official Azure Service Bus SDKs (.NET, Python, JavaScript, Java, and Go) loc
 
 ## Status
 
-**[`v0.2.1`](https://github.com/monk-eee/azbus/releases/tag/v0.2.1) published (`azbus-amqp` and `azbus` on [crates.io](https://crates.io/crates/azbus), Homebrew `monk-eee/tap/azbus`, and 6 signed native binaries on GitHub Releases).**
+**[`v0.3.0`](https://github.com/monk-eee/azbus/releases/tag/v0.3.0) published (`azbus-amqp` and `azbus` on [crates.io](https://crates.io/crates/azbus), Homebrew `monk-eee/tap/azbus`, the `ghcr.io/monk-eee/azbus` container image for amd64 and arm64, and 6 signed native binaries on GitHub Releases).**
 The source workspace (`azbus-amqp` and `azbus`) uses published `azuniverse-*` `=0.4.0` crates and the Microsoft Oxidizer/`arty` runtime. The SDK matrix exercises all five official Azure Service Bus SDKs (`.NET`, `Python`, `JavaScript`, `Java`, and `Go`) over `127.0.0.1:10040` (`UseDevelopmentEmulator=true`):
 
 - **Queues & `$management`**: SASL (`MSSBCBS`, `PLAIN`, `ANONYMOUS`), `$cbs` `put-token`, single & `0x80013700` batch send, `PeekLock`/`ReceiveAndDelete`, `Complete`/`Abandon`/`DeadLetter`, `$deadletterqueue`, `peek-message`, `renew-lock`, `update-disposition`, `defer` + `receive-by-sequence-number`, `schedule-message`/`cancel-scheduled-message`, SQLite WAL persistence with `TestClock`, idempotent `--seed azbus.toml`, sanitized AMQP wire cassettes (`--record-dir`), and `status`/`doctor`/`reset --yes`/`env` CLI commands.
@@ -130,8 +130,8 @@ azbus serve --in-memory --queue orders \
   --jwks-audience <servicebus-audience>
 ```
 
-- **Supervision & Workbench UI with [Azuniverse](https://github.com/monk-eee/azuniverse):** Run `azuniverse up --with azbus --in-memory` with a 0.4.0 host to register Azbus with the Workbench Service Bus Explorer (`http://127.0.0.1:10010/ui`). When launching Azbus separately, set `AZUNIVERSE_ADMIN_URL=http://127.0.0.1:10010` and `AZUNIVERSE_ADMIN_TOKEN_FILE` to the host's private token file. These settings authenticate registration to the host; they don't set Azbus's own admin token.
-- **One-command multi-service stack:** Run Azbus alongside Azuifer, Azcipher, Azguard, and Azcrate using the [Azuniverse local stack guide](https://github.com/monk-eee/azuniverse/blob/main/docs/local-stack.md).
+- **Supervision & Workbench UI with [Azuniverse](https://github.com/monk-eee/azuniverse):** Run `azuniverse up --with azbus --in-memory` with an Azuniverse 0.4 host to register Azbus with the Workbench Service Bus Explorer (`http://127.0.0.1:10010/ui`). When launching Azbus separately, set `AZUNIVERSE_ADMIN_URL=http://127.0.0.1:10010` and either `AZUNIVERSE_ADMIN_TOKEN_FILE` (the host's private token file) or `AZUNIVERSE_ADMIN_TOKEN`; without one of them, Azbus skips registration. These settings authenticate registration to the host; they don't set Azbus's own admin token.
+- **One-command multi-service stack:** Run Azbus alongside the other family emulators using the [Azuniverse local stack guide](https://github.com/monk-eee/azuniverse/blob/main/docs/local-stack.md).
 - **Event Grid webhooks:** Pass `--events-endpoint http://127.0.0.1:<port>/events` to emit standard Event Grid notifications when active or dead-letter messages accumulate with no listeners.
 
 | Product | Azure service | Default ports | Latest release |
@@ -143,6 +143,7 @@ azbus serve --in-memory --queue orders \
 | **[Azguard](https://github.com/monk-eee/azguard)** | Microsoft Entra ID (OIDC, OAuth 2.0, Managed Identity, MISE) | `10050` OIDC, `10051` admin | [latest](https://github.com/monk-eee/azguard/releases/latest) |
 | **[Azcrate](https://github.com/monk-eee/azcrate)** | Azure Container Registry (OCI v2 & `/acr/v1/*`) | `10060` HTTPS, `10061` admin | [latest](https://github.com/monk-eee/azcrate/releases/latest) |
 | **[Azforge](https://github.com/monk-eee/azforge)** | GitHub and Azure Repos (Git and REST) | `10070` HTTP, `10071` admin | [latest](https://github.com/monk-eee/azforge/releases/latest) |
+| **[Azredit](https://github.com/monk-eee/azredit)** | Azure Cache for Redis (Redis 6.0.20 with Entra sign-in; container `ghcr.io/monk-eee/azredit`) | `6380` TLS | [latest](https://github.com/monk-eee/azredit/releases/latest) |
 
 ## Use in CI (GitHub Actions & Azure DevOps)
 
@@ -158,7 +159,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Start Azbus
         run: |
-          curl -fsSL https://github.com/monk-eee/azbus/releases/download/v0.2.1/azbus-0.2.1-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$RUNNER_TEMP" azbus
+          curl -fsSL https://github.com/monk-eee/azbus/releases/download/v0.3.0/azbus-0.3.0-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$RUNNER_TEMP" azbus
           "$RUNNER_TEMP/azbus" serve --in-memory --queue orders &
           curl --noproxy 127.0.0.1 --fail --retry 15 --retry-connrefused http://127.0.0.1:10042/readyz
       - name: Run integration tests
@@ -181,7 +182,7 @@ pool:
 steps:
   - script: |
       set -e
-      curl -fsSL https://github.com/monk-eee/azbus/releases/download/v0.2.1/azbus-0.2.1-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$(Agent.TempDirectory)" azbus
+      curl -fsSL https://github.com/monk-eee/azbus/releases/download/v0.3.0/azbus-0.3.0-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$(Agent.TempDirectory)" azbus
       "$(Agent.TempDirectory)/azbus" serve --in-memory --queue orders &
       trap 'kill %1' EXIT
       curl --noproxy 127.0.0.1 --fail --retry 15 --retry-connrefused http://127.0.0.1:10042/readyz
@@ -199,7 +200,7 @@ Every port can be overridden via CLI flags (`--amqp-port`, `--http-port`, `--adm
 | --- | --- |
 | `10040` | AMQP 1.0 TCP listener (plaintext for `UseDevelopmentEmulator=true`, AMQPS when TLS is enabled) |
 | `10041` | HTTP/HTTPS listener (AtomPub Administration REST, HTTP Data Plane, AMQP-over-WebSockets) |
-| `10042` | Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/metrics`, `/admin/peek/<entity>`, `/clock` with `--test-clock`, `/faults` with `--fault-injection`) |
+| `10042` | Azuniverse admin server (`/healthz`, `/readyz`, `/status`, `/admin/peek/<entity>`, `/clock` with `--test-clock`, `/faults` with `--fault-injection`) |
 
 ## Host names and web apps
 

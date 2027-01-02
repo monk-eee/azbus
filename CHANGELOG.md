@@ -12,6 +12,11 @@ All notable changes to Azbus will be documented in this file.
   [replay.toml](replay.toml); see
   [CONTRIBUTING](CONTRIBUTING.md#replaying-documented-commands) (Azuniverse ADR-0032).
 
+### Fixed
+
+- **The docs no longer list a `/metrics` admin route.** Azbus doesn't serve one:
+  `GET /metrics` on the admin port answers `404`.
+
 ## [0.3.0] - 2026-12-30
 
 Azbus now uses [Azuniverse 0.4.0](https://github.com/monk-eee/azuniverse/releases/tag/v0.4.0). Update scripts that call the admin API when you upgrade. AMQP, WebSockets and Azure REST authentication are unchanged.
